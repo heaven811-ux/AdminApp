@@ -2332,8 +2332,11 @@ export async function fetchAllUsers(): Promise<{
     const dRow = entry.row;
     const ownerValues = new Set<string>();
     DOC_OWNER_ID_COLS.forEach((col) => {
-      const v = asString(dRow[col], '').trim();
-      if (v) ownerValues.add(v);
+      const rawVal = dRow[col];
+      if (rawVal !== undefined && rawVal !== null) {
+        const v = String(rawVal).trim().toLowerCase();
+        if (v) ownerValues.add(v);
+      }
     });
     ownerValues.forEach((ownerId) => {
       const list = docsByExactOwnerId.get(ownerId) || [];
@@ -2363,10 +2366,14 @@ export async function fetchAllUsers(): Promise<{
   userRows.forEach((row, idx) => {
     const user = users[idx];
     const exactIds = new Set<string>();
-    if (user.id.trim()) exactIds.add(user.id.trim());
+    const cleanUserId = String(user.id || '').trim().toLowerCase();
+    if (cleanUserId) exactIds.add(cleanUserId);
     USER_EXACT_ID_COLS.forEach((col) => {
-      const v = asString(row[col], '').trim();
-      if (v) exactIds.add(v);
+      const rawVal = row[col];
+      if (rawVal !== undefined && rawVal !== null) {
+        const v = String(rawVal).trim().toLowerCase();
+        if (v) exactIds.add(v);
+      }
     });
 
     const hits: DocIndexEntry[] = [];
@@ -2651,6 +2658,52 @@ export async function fetchAllUsers(): Promise<{
     }
 
     user.vehiculos_registrados = vehicleRecords;
+
+    const isUserDriverCandidate = (u: MoxiUser): boolean => {
+      return (
+        u.rol === 'conductor' ||
+        (u.vehiculos_registrados && u.vehiculos_registrados.length > 0) ||
+        (u.vehiculo_placa && u.vehiculo_placa !== 'Sin placa') ||
+        Boolean(u.licencia_url) ||
+        Boolean(u.tarjeta_propiedad_url)
+      );
+    };
+
+    // Ensure all 3 vehicle categories (moto, carro, taxi) are always present for drivers so the 3 tabs appear
+    if (isUserDriverCandidate(user) && user.rol !== 'pasajero') {
+      const existingCats = new Set(vehicleRecords.map((v) => v.categoria));
+      const makeDefaultRecord = (cat: VehicleCategory, label: string): DriverVehicleRecord => ({
+        id: `default_${user.id}_${cat}`,
+        filterColumn: user.vehiculo_doc_filter_column || 'usuario_id',
+        filterValue: user.vehiculo_doc_filter_value || user.id,
+        categoria: cat,
+        tipoLabel: label,
+        placa: cat === vehicleRecords[0]?.categoria ? user.vehiculo_placa : 'Sin placa',
+        marca: user.vehiculo_marca,
+        modelo: user.vehiculo_modelo,
+        color: user.vehiculo_color,
+        anio: user.vehiculo_anio,
+        estado_verificacion: user.estado_verificacion,
+        motivo_rechazo: user.motivo_rechazo,
+        placa_url: cat === vehicleRecords[0]?.categoria ? user.placa_url : null,
+        tarjeta_propiedad_url: cat === vehicleRecords[0]?.categoria ? user.tarjeta_propiedad_url : null,
+        soat_url: cat === vehicleRecords[0]?.categoria ? user.soat_url : null,
+        vehiculo_url: cat === vehicleRecords[0]?.categoria ? user.vehiculo_url : null,
+        documentos: [],
+        rawRow: user.raw_vehiculo_doc || {},
+      });
+
+      if (!existingCats.has('moto')) {
+        vehicleRecords.push(makeDefaultRecord('moto', 'Moto'));
+      }
+      if (!existingCats.has('carro')) {
+        vehicleRecords.push(makeDefaultRecord('carro', 'Carro'));
+      }
+      if (!existingCats.has('taxi')) {
+        vehicleRecords.push(makeDefaultRecord('taxi', 'Taxi'));
+      }
+    }
+
     user.placas_registradas = Array.from(platesSet);
 
     const fallbackPhotoStatus: DocumentPhotoStatus =
@@ -4410,24 +4463,32 @@ export async function resolveUserStorageKycFiles(
       )
     : CANONICAL_KYC_STORAGE_FILES;
 
-  const candidateFolders = [primaryFolder];
+  const candidateFolders = [
+    primaryFolder,
+    `${primaryFolder}/moto`,
+    `${primaryFolder}/carro`,
+    `${primaryFolder}/taxi`,
+  ];
   const result: Partial<Record<KycDocumentSlotKey, ResolvedCanonicalKycFile>> = {};
 
-  // Check exact "{userId}/{nombre_archivo}" via createSignedUrl in parallel
+  // Check exact paths via createSignedUrl in parallel across root and category subfolders
   await Promise.allSettled(
     specsToCheck.map(async (spec) => {
-      const storagePath = `${primaryFolder}/${spec.filename}`;
-      const signedUrl = await createSignedUrlIfExists(storagePath, options);
-      if (signedUrl) {
-        result[spec.slotKey] = {
-          slotKey: spec.slotKey,
-          category: spec.category,
-          label: spec.label,
-          subtitle: spec.subtitle,
-          filename: spec.filename,
-          storagePath,
-          url: signedUrl,
-        };
+      for (const folder of candidateFolders) {
+        const storagePath = `${folder}/${spec.filename}`;
+        const signedUrl = await createSignedUrlIfExists(storagePath, options);
+        if (signedUrl) {
+          result[spec.slotKey] = {
+            slotKey: spec.slotKey,
+            category: spec.category,
+            label: spec.label,
+            subtitle: spec.subtitle,
+            filename: spec.filename,
+            storagePath,
+            url: signedUrl,
+          };
+          return;
+        }
       }
     })
   );
