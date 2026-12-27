@@ -5,25 +5,38 @@ import {
   Camera,
   Car,
   CheckCircle2,
+  Clock,
+  FileCheck2,
   FileText,
   IdCard,
   Loader2,
+  Mail,
+  MapPin,
+  MessageSquare,
   Pencil,
+  Phone,
   Search,
+  Send,
+  ShieldCheck,
+  Trash2,
   Unlock,
   User,
+  Users,
+  X,
   XCircle,
 } from 'lucide-react';
 import {
-  approveDriverAccount,
-  rejectDriverAccount,
+  deleteUserCompletely,
   saveUserAndDocsChanges,
+  sendMoxiNotification,
+  setUserVerificationStatus,
   unblockUserWithResetRating,
 } from '../lib/moxiService';
 import {
   PRESET_REJECTION_REASONS,
   UserDocumentsGallery,
   buildUserGalleryCards,
+  getDocumentChecklistSummary,
 } from './UserDocumentsGallery';
 import { UserDetailEditor } from './UserDetailEditor';
 import {
@@ -37,7 +50,9 @@ import {
 interface DriverApprovalModuleProps {
   users: MoxiUser[];
   loading: boolean;
+  currentUserEmail?: string;
   onDriverUpdated: (driverId: string, patch: Partial<MoxiUser>) => void;
+  onDriverDeleted?: (driverId: string) => void;
 }
 
 type MainAudienceTab = 'conductores' | 'pasajeros';
@@ -46,7 +61,9 @@ type StatusFilter = 'all' | 'pendiente' | 'aprobado' | 'rechazado';
 export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
   users,
   loading,
+  currentUserEmail = 'Centro de Control',
   onDriverUpdated,
+  onDriverDeleted,
 }) => {
   const [activeTab, setActiveTab] = useState<MainAudienceTab>('conductores');
   // Default to 'all' so every user in the active tab is visible immediately
@@ -56,10 +73,19 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
 
   const [rejectComposerOpen, setRejectComposerOpen] = useState(false);
   const [editModeOpen, setEditModeOpen] = useState(false);
+  const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const [savingEdits, setSavingEdits] = useState(false);
   const [rejectionReason, setRejectionReason] = useState('');
+  const [directMessage, setDirectMessage] = useState('');
+  const [sendingMessage, setSendingMessage] = useState(false);
   const [actionLoading, setActionLoading] = useState<
-    'approve' | 'reject' | 'unblock' | null
+    | 'approve'
+    | 'pending_allow'
+    | 'pending_block'
+    | 'reject'
+    | 'unblock'
+    | 'delete'
+    | null
   >(null);
   const [feedback, setFeedback] = useState<{
     type: 'success' | 'error';
@@ -116,7 +142,9 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
       if (statusFilter === 'pendiente') {
         if (
           d.estado_verificacion !== 'pendiente' &&
-          d.estado_verificacion !== 'en_revision'
+          d.estado_verificacion !== 'en_revision' &&
+          d.estado_verificacion !== 'pendiente_con_permiso' &&
+          d.estado_verificacion !== 'pendiente_sin_permiso'
         ) {
           return false;
         }
@@ -148,32 +176,74 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
     return buildUserGalleryCards(selectedDriver, false, galleryMode).length;
   }, [selectedDriver, galleryMode]);
 
-  const handleApprove = async () => {
+  const checklistSummary = useMemo(() => {
+    if (!selectedDriver) return null;
+    return getDocumentChecklistSummary(selectedDriver, galleryMode);
+  }, [selectedDriver, galleryMode]);
+
+  const handleSetStatus = async (
+    nextStatus: VerificationStatus,
+    loadingKey: 'approve' | 'pending_allow' | 'pending_block' | 'reject',
+    successMessage: string,
+    reason?: string
+  ) => {
     if (!selectedDriver) return;
     setFeedback(null);
-    setActionLoading('approve');
+    setActionLoading(loadingKey);
     try {
-      await approveDriverAccount(selectedDriver.id);
-      onDriverUpdated(selectedDriver.id, {
-        estado_verificacion: 'aprobado',
-        motivo_rechazo: null,
-      });
+      const { patch, updatedTables } = await setUserVerificationStatus(
+        selectedDriver.id,
+        nextStatus,
+        { reason }
+      );
+      onDriverUpdated(selectedDriver.id, patch);
       setRejectComposerOpen(false);
+      if (nextStatus === 'rechazado') setRejectionReason('');
       setFeedback({
         type: 'success',
-        text: `${selectedDriver.nombre} ha sido aprobado en usuarios y vehiculos_documentos.`,
+        text:
+          updatedTables.length > 0
+            ? `${successMessage} (${updatedTables.join(' y ')}).`
+            : successMessage,
       });
     } catch (err) {
       setFeedback({
         type: 'error',
         text:
           err instanceof Error
-            ? `Error al aprobar conductor: ${err.message}`
-            : 'No se pudo aprobar el conductor.',
+            ? `Error al actualizar estado: ${err.message}`
+            : 'No se pudo actualizar el estado del usuario.',
       });
     } finally {
       setActionLoading(null);
     }
+  };
+
+  const handleApprove = async () => {
+    if (!selectedDriver) return;
+    await handleSetStatus(
+      'aprobado',
+      'approve',
+      `${selectedDriver.nombre} quedó marcado como Aprobado completo`
+    );
+  };
+
+  const handlePendingWithPermission = async () => {
+    if (!selectedDriver) return;
+    await handleSetStatus(
+      'pendiente_con_permiso',
+      'pending_allow',
+      `${selectedDriver.nombre} quedó Pendiente CON permiso para trabajar`
+    );
+  };
+
+  const handlePendingWithoutPermission = async () => {
+    if (!selectedDriver) return;
+    await handleSetStatus(
+      'pendiente_sin_permiso',
+      'pending_block',
+      `${selectedDriver.nombre} quedó Pendiente SIN permiso para trabajar`
+    );
   };
 
   const executeReject = async (reason: string) => {
@@ -185,28 +255,81 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
       });
       return;
     }
+    await handleSetStatus(
+      'rechazado',
+      'reject',
+      `Solicitud de ${selectedDriver.nombre} rechazada con motivo registrado`,
+      reason.trim()
+    );
+  };
+
+  const handleSendDirectMessage = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedDriver) return;
+    const clean = directMessage.trim();
+    if (!clean) {
+      setFeedback({
+        type: 'error',
+        text: 'Escribe un mensaje directo antes de pulsar Enviar mensaje.',
+      });
+      return;
+    }
 
     setFeedback(null);
-    setActionLoading('reject');
+    setSendingMessage(true);
     try {
-      await rejectDriverAccount(selectedDriver.id, reason.trim());
-      onDriverUpdated(selectedDriver.id, {
-        estado_verificacion: 'rechazado',
-        motivo_rechazo: reason.trim(),
+      await sendMoxiNotification({
+        titulo: `Mensaje de administración (${formatRoleLabel(selectedDriver.rol)})`,
+        mensaje: clean,
+        tipo: 'directo',
+        audiencia: isDriverTab ? 'conductores' : 'pasajeros',
+        destinatario_id: selectedDriver.id,
+        destinatario_nombre: selectedDriver.nombre,
+        prioridad: 'importante',
+        enviado_por: currentUserEmail,
       });
-      setRejectComposerOpen(false);
-      setRejectionReason('');
+      setDirectMessage('');
       setFeedback({
         type: 'success',
-        text: `Solicitud de ${selectedDriver.nombre} rechazada con motivo registrado.`,
+        text: `Mensaje directo enviado a ${selectedDriver.nombre} sin modificar su estado.`,
       });
     } catch (err) {
       setFeedback({
         type: 'error',
         text:
           err instanceof Error
-            ? `Error al rechazar documentos: ${err.message}`
-            : 'No se pudo registrar el rechazo.',
+            ? `No se pudo enviar el mensaje directo: ${err.message}`
+            : 'Error al enviar la notificación.',
+      });
+    } finally {
+      setSendingMessage(false);
+    }
+  };
+
+  const handleConfirmDeleteUser = async () => {
+    if (!selectedDriver) return;
+    setFeedback(null);
+    setActionLoading('delete');
+    try {
+      const { deletedTables } = await deleteUserCompletely(selectedDriver);
+      const removedName = selectedDriver.nombre;
+      const removedId = selectedDriver.id;
+      setDeleteModalOpen(false);
+      setSelectedDriverId(null);
+      if (onDriverDeleted) {
+        onDriverDeleted(removedId);
+      }
+      setFeedback({
+        type: 'success',
+        text: `Usuario "${removedName}" eliminado definitivamente de ${deletedTables.join(' y ')}.`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? `No se pudo eliminar el usuario: ${err.message}`
+            : 'Error al eliminar usuario en Supabase.',
       });
     } finally {
       setActionLoading(null);
@@ -279,7 +402,11 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
   const getStatusLabel = (status: VerificationStatus) => {
     switch (status) {
       case 'aprobado':
-        return { text: 'Aprobado', color: 'text-emerald-400' };
+        return { text: 'Aprobado completo', color: 'text-emerald-400' };
+      case 'pendiente_con_permiso':
+        return { text: 'Pend. CON permiso', color: 'text-[#FACC15]' };
+      case 'pendiente_sin_permiso':
+        return { text: 'Pend. SIN permiso', color: 'text-orange-400' };
       case 'rechazado':
         return { text: 'Rechazado', color: 'text-red-400' };
       case 'en_revision':
@@ -559,152 +686,362 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
             </div>
           ) : (
             <div className="space-y-6">
-              {/* Driver Header */}
-              <div className="flex flex-wrap items-start justify-between gap-4 border-b border-white/10 pb-5">
-                <div className="flex items-start gap-4">
-                  {(selectedDriver.avatar_url || selectedDriver.selfie_url) && (
-                    <img
-                      src={
-                        selectedDriver.avatar_url ||
-                        selectedDriver.selfie_url ||
-                        ''
-                      }
-                      alt={selectedDriver.nombre}
-                      referrerPolicy="no-referrer"
-                      className="h-14 w-14 shrink-0 rounded-xl border border-white/15 object-cover bg-[#0B1120]"
-                    />
-                  )}
-                  <div className="space-y-1">
-                    <div className="flex flex-wrap items-center gap-2.5">
-                      <h3 className="text-xl font-bold text-white">
-                        {selectedDriver.nombre}
-                      </h3>
-                      <span className="text-xs font-medium text-[#CBD5E1]">
-                        · {formatRoleLabel(selectedDriver.rol)}
-                      </span>
-                      <span
-                        className={`text-xs font-semibold ${
-                          getStatusLabel(selectedDriver.estado_verificacion)
-                            .color
-                        }`}
-                      >
-                        ·{' '}
-                        {
-                          getStatusLabel(selectedDriver.estado_verificacion)
-                            .text
+              {/* Driver / Passenger Header + Full Mobile-Parity Profile Card */}
+              <div className="space-y-5 border-b border-white/10 pb-5">
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div className="flex items-start gap-4 min-w-0">
+                    {(selectedDriver.avatar_url || selectedDriver.selfie_url) && (
+                      <img
+                        src={
+                          selectedDriver.avatar_url ||
+                          selectedDriver.selfie_url ||
+                          ''
                         }
-                      </span>
-                      <span className="font-mono text-xs text-[#94A3B8] tabular-nums">
-                        · {selectedDriver.calificacion.toFixed(1)} ★ ·{' '}
-                        {uploadedPhotosCount} fotos
-                      </span>
-                    </div>
-                    {/* Prominent Cedula & Registered Plate Badges */}
-                    <div className="flex flex-wrap items-center gap-2 pt-1">
-                      <div
-                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold ${
-                          selectedDriver.numero_cedula
-                            ? 'border-[#FACC15]/45 bg-[#FACC15]/12 text-[#FACC15]'
-                            : 'border-amber-500/35 bg-amber-500/10 text-amber-300'
-                        }`}
-                      >
-                        <IdCard className="h-3.5 w-3.5 shrink-0" />
-                        <span>Cédula / Doc:</span>
-                        <span className="font-mono tracking-wide text-white">
-                          {selectedDriver.numero_cedula || 'Sin registrar'}
+                        alt={selectedDriver.nombre}
+                        referrerPolicy="no-referrer"
+                        className="h-16 w-16 shrink-0 rounded-xl border border-white/15 object-cover bg-[#0B1120]"
+                      />
+                    )}
+                    <div className="space-y-1.5 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <h3 className="text-xl font-bold text-white">
+                          {selectedDriver.nombre}
+                        </h3>
+                        <span className="text-xs font-medium text-[#CBD5E1]">
+                          · {formatRoleLabel(selectedDriver.rol)}
+                        </span>
+                        <span
+                          className={`text-xs font-semibold ${
+                            getStatusLabel(selectedDriver.estado_verificacion)
+                              .color
+                          }`}
+                        >
+                          ·{' '}
+                          {
+                            getStatusLabel(selectedDriver.estado_verificacion)
+                              .text
+                          }
+                        </span>
+                        <span className="font-mono text-xs text-[#94A3B8] tabular-nums">
+                          · {selectedDriver.calificacion.toFixed(1)} ★ ·{' '}
+                          {uploadedPhotosCount} fotos
                         </span>
                       </div>
 
-                      {isDriverTab &&
-                        (selectedDriver.placas_registradas &&
-                        selectedDriver.placas_registradas.length > 0
-                          ? selectedDriver.placas_registradas
-                          : [selectedDriver.vehiculo_placa]
-                        ).map((plate) => (
-                          <div
-                            key={plate}
-                            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold ${
-                              plate !== 'Sin placa'
-                                ? 'border-[#0B1120] bg-[#FACC15] text-[#0B1120]'
-                                : 'border-white/15 bg-[#0B1120] text-[#94A3B8]'
-                            }`}
-                          >
-                            <Car className="h-3.5 w-3.5 shrink-0" />
-                            <span className="font-mono font-bold tracking-wider uppercase">
-                              {plate}
-                            </span>
-                          </div>
-                        ))}
-                    </div>
-
-                    <p className="text-xs text-[#94A3B8]">
-                      {selectedDriver.email || 'Sin correo'} ·{' '}
-                      {selectedDriver.telefono}
-                      {isDriverTab && (
-                        <>
-                          {' '}
-                          · Vehículo:{' '}
-                          <span className="text-[#E2E8F0]">
-                            {selectedDriver.vehiculo_marca || 'Sin marca'}{' '}
-                            {selectedDriver.vehiculo_modelo}
-                            {selectedDriver.vehiculo_color
-                              ? ` (${selectedDriver.vehiculo_color})`
-                              : ''}
+                      {/* Prominent Cedula, Registered Plates & Delivered Summary */}
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditModeOpen(true);
+                            setRejectComposerOpen(false);
+                          }}
+                          title="Haz clic para editar el número de cédula"
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold transition cursor-pointer ${
+                            selectedDriver.numero_cedula
+                              ? 'border-[#FACC15]/45 bg-[#FACC15]/12 text-[#FACC15] hover:bg-[#FACC15]/20'
+                              : 'border-amber-500/35 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
+                          }`}
+                        >
+                          <IdCard className="h-3.5 w-3.5 shrink-0" />
+                          <span>Cédula:</span>
+                          <span className="font-mono tracking-wide text-white">
+                            {selectedDriver.numero_cedula || 'Sin registrar'}
                           </span>
-                        </>
-                      )}
-                    </p>
-                    <p className="text-[11px] font-mono text-[#64748B]">
-                      Fuente: usuarios
-                      {selectedDriver.has_vehiculo_doc
-                        ? ` + ${(selectedDriver.raw_vehiculo_docs?.length || 1)} fila(s) en vehiculos_documentos`
-                        : ' (sin fila vinculada en vehiculos_documentos)'}
-                    </p>
-                    {selectedDriver.motivo_rechazo && (
-                      <p className="pt-1 text-xs text-red-300">
-                        Motivo de rechazo / observación:{' '}
-                        <span className="font-medium">
-                          {selectedDriver.motivo_rechazo}
-                        </span>
+                          <Pencil className="h-3 w-3 opacity-75" />
+                        </button>
+
+                        {isDriverTab &&
+                          (selectedDriver.placas_registradas &&
+                          selectedDriver.placas_registradas.length > 0
+                            ? selectedDriver.placas_registradas
+                            : [selectedDriver.vehiculo_placa]
+                          ).map((plate) => (
+                            <div
+                              key={plate}
+                              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold ${
+                                plate !== 'Sin placa'
+                                  ? 'border-[#0B1120] bg-[#FACC15] text-[#0B1120]'
+                                  : 'border-white/15 bg-[#0B1120] text-[#94A3B8]'
+                              }`}
+                            >
+                              <Car className="h-3.5 w-3.5 shrink-0" />
+                              <span className="font-mono font-bold tracking-wider uppercase">
+                                {plate}
+                              </span>
+                            </div>
+                          ))}
+
+                        {checklistSummary && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span
+                              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold ${
+                                checklistSummary.missingLabels.length === 0
+                                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                                  : 'border-white/15 bg-[#0B1120] text-white'
+                              }`}
+                            >
+                              <FileCheck2 className="h-3.5 w-3.5 shrink-0" />
+                              Entregados ({checklistSummary.uploadedCount}/
+                              {checklistSummary.totalRequired})
+                            </span>
+                            {checklistSummary.missingLabels.length > 0 && (
+                              <span className="inline-flex items-center rounded-lg border border-[#FACC15]/40 bg-[#FACC15]/12 px-2.5 py-1 text-[11px] font-semibold text-[#FACC15]">
+                                Falta: {checklistSummary.missingLabels.join(', ')}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      <p className="text-[11px] font-mono text-[#64748B]">
+                        Fuente: usuarios
+                        {selectedDriver.has_vehiculo_doc
+                          ? ` + ${selectedDriver.raw_vehiculo_docs?.length || 1} fila(s) en vehiculos_documentos`
+                          : ' (sin fila vinculada en vehiculos_documentos)'}
                       </p>
+                    </div>
+                  </div>
+
+                  {/* Quick Edit / Unblock Buttons */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditModeOpen((prev) => !prev);
+                        setRejectComposerOpen(false);
+                      }}
+                      className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
+                        editModeOpen
+                          ? 'border-[#FACC15] bg-[#FACC15]/15 text-[#FACC15]'
+                          : 'border-white/15 bg-[#0B1120] text-[#CBD5E1] hover:border-[#FACC15]/50 hover:text-white'
+                      }`}
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                      Editar datos
+                    </button>
+
+                    {(selectedDriver.bloqueado ||
+                      selectedDriver.calificacion <= 1.4) && (
+                      <button
+                        type="button"
+                        onClick={() => void handleUnblock()}
+                        disabled={actionLoading !== null}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-[#FACC15]/40 bg-[#FACC15]/10 px-3.5 py-2 text-xs font-semibold text-[#FACC15] transition hover:bg-[#FACC15]/20 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                      >
+                        {actionLoading === 'unblock' ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Unlock className="h-3.5 w-3.5" />
+                        )}
+                        Desbloquear (2.0 ★)
+                      </button>
                     )}
                   </div>
                 </div>
 
-                {/* Quick Decision Buttons */}
-                <div className="flex flex-wrap items-center gap-2.5">
+                {/* Complete Personal Data Sheet (identical parity with Mobile Admin) */}
+                <div className="grid grid-cols-1 gap-3 rounded-xl border border-white/10 bg-[#0B1120] p-4 sm:grid-cols-2 xl:grid-cols-3">
+                  <div className="flex items-start gap-2.5">
+                    <Phone className="mt-0.5 h-4 w-4 shrink-0 text-[#FACC15]" />
+                    <div className="min-w-0">
+                      <p className="text-[11px] font-medium text-[#94A3B8]">
+                        Celular
+                      </p>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono text-xs font-semibold text-white">
+                          {selectedDriver.telefono}
+                        </span>
+                        <span
+                          className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
+                            selectedDriver.telefono_otp_verificado
+                              ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                              : 'border-white/15 bg-white/5 text-[#94A3B8]'
+                          }`}
+                        >
+                          {selectedDriver.telefono_otp_verificado
+                            ? 'OTP OK'
+                            : 'Sin verificar OTP'}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-start gap-2.5">
+                    <Mail className="mt-0.5 h-4 w-4 shrink-0 text-[#FACC15]" />
+                    <div className="min-w-0">
+                      <p className="text-[11px] font-medium text-[#94A3B8]">
+                        Correo electrónico
+                      </p>
+                      <p className="truncate text-xs font-semibold text-white">
+                        {selectedDriver.email || 'No registrado'}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-start gap-2.5">
+                    <MapPin className="mt-0.5 h-4 w-4 shrink-0 text-[#FACC15]" />
+                    <div className="min-w-0">
+                      <p className="text-[11px] font-medium text-[#94A3B8]">
+                        Ciudad
+                      </p>
+                      <p className="truncate text-xs font-semibold text-white">
+                        {selectedDriver.ciudad || 'Sin registrar'}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-start gap-2.5">
+                    <Users className="mt-0.5 h-4 w-4 shrink-0 text-[#FACC15]" />
+                    <div className="min-w-0">
+                      <p className="text-[11px] font-medium text-[#94A3B8]">
+                        Contacto de emergencia
+                      </p>
+                      <p className="truncate text-xs font-semibold text-white">
+                        {selectedDriver.contacto_emergencia_nombre ||
+                        selectedDriver.contacto_emergencia_telefono
+                          ? `${selectedDriver.contacto_emergencia_nombre || 'Contacto'}${
+                              selectedDriver.contacto_emergencia_telefono
+                                ? ` · ${selectedDriver.contacto_emergencia_telefono}`
+                                : ''
+                            }`
+                          : 'Sin registrar'}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-start gap-2.5">
+                    <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#FACC15]" />
+                    <div className="min-w-0">
+                      <p className="text-[11px] font-medium text-[#94A3B8]">
+                        Términos y Ley 1581
+                      </p>
+                      <span
+                        className={`mt-0.5 inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
+                          selectedDriver.terminos_ley_1581_aceptados
+                            ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                            : 'border-amber-500/35 bg-amber-500/10 text-amber-300'
+                        }`}
+                      >
+                        {selectedDriver.terminos_ley_1581_aceptados
+                          ? 'Aceptados'
+                          : 'Sin registro previo'}
+                      </span>
+                    </div>
+                  </div>
+
+                  {isDriverTab && (
+                    <div className="flex items-start gap-2.5">
+                      <Car className="mt-0.5 h-4 w-4 shrink-0 text-[#FACC15]" />
+                      <div className="min-w-0">
+                        <p className="text-[11px] font-medium text-[#94A3B8]">
+                          Vehículo registrado
+                        </p>
+                        <p className="truncate text-xs font-semibold text-white">
+                          {selectedDriver.vehiculo_marca || 'Sin marca'}{' '}
+                          {selectedDriver.vehiculo_modelo}
+                          {selectedDriver.vehiculo_color
+                            ? ` (${selectedDriver.vehiculo_color})`
+                            : ''}
+                        </p>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {selectedDriver.motivo_rechazo && (
+                  <p className="rounded-lg border border-red-500/30 bg-red-500/10 px-3.5 py-2 text-xs text-red-200">
+                    Motivo de rechazo / observación:{' '}
+                    <span className="font-semibold">
+                      {selectedDriver.motivo_rechazo}
+                    </span>
+                  </p>
+                )}
+
+                {/* Direct Message Box (does NOT change verification status) */}
+                <form
+                  onSubmit={(e) => void handleSendDirectMessage(e)}
+                  className="flex flex-wrap items-center gap-2.5 rounded-xl border border-white/10 bg-[#0B1120] p-3"
+                >
+                  <MessageSquare className="h-4 w-4 shrink-0 text-[#FACC15]" />
+                  <input
+                    type="text"
+                    value={directMessage}
+                    onChange={(e) => setDirectMessage(e.target.value)}
+                    placeholder="Escribe un mensaje directo, motivo u observación..."
+                    className="flex-1 min-w-[220px] rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 text-xs text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={sendingMessage || !directMessage.trim()}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#151E32] border border-[#FACC15]/45 px-3.5 py-2 text-xs font-semibold text-[#FACC15] transition hover:bg-[#FACC15]/15 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                  >
+                    {sendingMessage ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Send className="h-3.5 w-3.5" />
+                    )}
+                    Enviar mensaje
+                  </button>
+                </form>
+
+                {/* Exact 5 Status & Management Action Buttons */}
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-5">
                   <button
                     type="button"
-                    onClick={() => {
-                      setEditModeOpen((prev) => !prev);
-                      setRejectComposerOpen(false);
-                    }}
-                    className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
-                      editModeOpen
-                        ? 'border-[#FACC15] bg-[#FACC15]/15 text-[#FACC15]'
-                        : 'border-white/15 bg-[#0B1120] text-[#CBD5E1] hover:border-[#FACC15]/50 hover:text-white'
+                    onClick={() => void handleApprove()}
+                    disabled={actionLoading !== null}
+                    className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-2.5 text-xs font-semibold transition cursor-pointer disabled:opacity-50 ${
+                      selectedDriver.estado_verificacion === 'aprobado'
+                        ? 'bg-emerald-500 text-[#0B1120]'
+                        : 'border border-emerald-500/45 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
                     }`}
                   >
-                    <Pencil className="h-3.5 w-3.5" />
-                    Editar datos
+                    {actionLoading === 'approve' ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                    )}
+                    <span className="truncate">Aprobado completo</span>
                   </button>
 
-                  {(selectedDriver.bloqueado ||
-                    selectedDriver.calificacion <= 1.4) && (
-                    <button
-                      type="button"
-                      onClick={() => void handleUnblock()}
-                      disabled={actionLoading !== null}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-[#FACC15]/40 bg-[#FACC15]/10 px-3.5 py-2 text-xs font-semibold text-[#FACC15] transition hover:bg-[#FACC15]/20 disabled:opacity-50 whitespace-nowrap cursor-pointer"
-                    >
-                      {actionLoading === 'unblock' ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Unlock className="h-3.5 w-3.5" />
-                      )}
-                      Desbloquear (2.0 ★)
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handlePendingWithPermission()}
+                    disabled={actionLoading !== null}
+                    className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-2.5 text-xs font-semibold transition cursor-pointer disabled:opacity-50 ${
+                      selectedDriver.estado_verificacion ===
+                      'pendiente_con_permiso'
+                        ? 'bg-[#FACC15] text-[#0B1120]'
+                        : 'border border-[#FACC15]/45 bg-[#FACC15]/12 text-[#FACC15] hover:bg-[#FACC15]/22'
+                    }`}
+                  >
+                    {actionLoading === 'pending_allow' ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Clock className="h-3.5 w-3.5 shrink-0" />
+                    )}
+                    <span className="truncate">Pend. CON permiso</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void handlePendingWithoutPermission()}
+                    disabled={actionLoading !== null}
+                    className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-2.5 text-xs font-semibold transition cursor-pointer disabled:opacity-50 ${
+                      selectedDriver.estado_verificacion ===
+                      'pendiente_sin_permiso'
+                        ? 'bg-orange-500 text-[#0B1120]'
+                        : 'border border-orange-500/45 bg-orange-500/15 text-orange-300 hover:bg-orange-500/25'
+                    }`}
+                  >
+                    {actionLoading === 'pending_block' ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                    )}
+                    <span className="truncate">Pend. SIN permiso</span>
+                  </button>
 
                   <button
                     type="button"
@@ -713,29 +1050,24 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
                       setEditModeOpen(false);
                     }}
                     disabled={actionLoading !== null}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-red-500/40 bg-red-500/10 px-3.5 py-2 text-xs font-semibold text-red-300 transition hover:bg-red-500/20 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                    className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-2.5 text-xs font-semibold transition cursor-pointer disabled:opacity-50 ${
+                      selectedDriver.estado_verificacion === 'rechazado'
+                        ? 'bg-red-500 text-white'
+                        : 'border border-red-500/45 bg-red-500/12 text-red-300 hover:bg-red-500/22'
+                    }`}
                   >
-                    <XCircle className="h-4 w-4" />
-                    Rechazar
+                    <XCircle className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">Rechazar</span>
                   </button>
 
                   <button
                     type="button"
-                    onClick={() => void handleApprove()}
+                    onClick={() => setDeleteModalOpen(true)}
                     disabled={actionLoading !== null}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#FACC15] px-4 py-2 text-xs font-semibold text-[#0B1120] transition hover:bg-[#FDE047] disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-red-500/50 bg-[#0B1120] px-3 py-2.5 text-xs font-semibold text-red-400 transition hover:bg-red-500/20 hover:text-red-200 disabled:opacity-50 cursor-pointer"
                   >
-                    {actionLoading === 'approve' ? (
-                      <>
-                        <Loader2 className="h-4 w-4 animate-spin" />
-                        Aprobando...
-                      </>
-                    ) : (
-                      <>
-                        <CheckCircle2 className="h-4 w-4" />
-                        Aprobar
-                      </>
-                    )}
+                    <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">Eliminar usuario</span>
                   </button>
                 </div>
               </div>
@@ -829,6 +1161,103 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
           )}
         </div>
       </div>
+      {/* In-app Confirmation Modal for Permanent User Deletion */}
+      {deleteModalOpen && selectedDriver && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirmar eliminación de usuario"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B1120]/85 p-4 backdrop-blur-sm"
+        >
+          <div className="w-full max-w-md space-y-5 rounded-2xl border border-red-500/40 bg-[#151E32] p-6 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-red-500/15 text-red-400">
+                  <Trash2 className="h-5 w-5" />
+                </div>
+                <div>
+                  <h4 className="text-base font-bold text-white">
+                    ¿Eliminar usuario por completo?
+                  </h4>
+                  <p className="text-xs text-[#94A3B8]">
+                    Esta acción no se puede deshacer.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDeleteModalOpen(false)}
+                className="text-[#94A3B8] hover:text-white cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-white/10 bg-[#0B1120] p-4 text-xs text-[#CBD5E1] space-y-1">
+              <p>
+                <span className="text-[#94A3B8]">Usuario:</span>{' '}
+                <span className="font-semibold text-white">
+                  {selectedDriver.nombre}
+                </span>
+              </p>
+              <p>
+                <span className="text-[#94A3B8]">Correo:</span>{' '}
+                <span className="font-mono">
+                  {selectedDriver.email || 'Sin correo'}
+                </span>
+              </p>
+              {selectedDriver.numero_cedula && (
+                <p>
+                  <span className="text-[#94A3B8]">Cédula:</span>{' '}
+                  <span className="font-mono">
+                    {selectedDriver.numero_cedula}
+                  </span>
+                </p>
+              )}
+              <p className="pt-2 text-red-300">
+                Se borrará su registro de <span className="font-mono">usuarios</span>
+                {selectedDriver.has_vehiculo_doc ? (
+                  <>
+                    {' '}
+                    y sus filas vinculadas en{' '}
+                    <span className="font-mono">vehiculos_documentos</span>
+                  </>
+                ) : null}
+                .
+              </p>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setDeleteModalOpen(false)}
+                disabled={actionLoading === 'delete'}
+                className="rounded-lg border border-white/10 bg-[#0B1120] px-4 py-2 text-xs font-medium text-[#CBD5E1] hover:text-white cursor-pointer disabled:opacity-50"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmDeleteUser()}
+                disabled={actionLoading === 'delete'}
+                className="inline-flex items-center gap-2 rounded-lg bg-red-500 px-4 py-2 text-xs font-semibold text-white transition hover:bg-red-600 cursor-pointer disabled:opacity-60"
+              >
+                {actionLoading === 'delete' ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    Eliminando...
+                  </>
+                ) : (
+                  <>
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Sí, eliminar definitivamente
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -331,6 +331,10 @@ export default function App() {
     );
   };
 
+  const handleUserDeleted = (userId: string) => {
+    setUsers((prev) => prev.filter((u) => u.id !== userId));
+  };
+
   const handleRoleUpdated = (userId: string, newRole: UserRole) => {
     setUsers((prev) =>
       prev.map((u) => (u.id === userId ? { ...u, rol: newRole } : u))
@@ -343,7 +347,9 @@ export default function App() {
         (u) =>
           isUserDriverCandidate(u) &&
           (u.estado_verificacion === 'pendiente' ||
-            u.estado_verificacion === 'en_revision')
+            u.estado_verificacion === 'en_revision' ||
+            u.estado_verificacion === 'pendiente_con_permiso' ||
+            u.estado_verificacion === 'pendiente_sin_permiso')
       ).length,
     [users]
   );
@@ -576,7 +582,9 @@ export default function App() {
             <DriverApprovalModule
               users={users}
               loading={dataLoading}
+              currentUserEmail={currentUser.email}
               onDriverUpdated={handleUserUpdated}
+              onDriverDeleted={handleUserDeleted}
             />
           )}
 

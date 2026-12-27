@@ -3,7 +3,13 @@ export type UserRole = TeamRole | 'conductor' | 'pasajero';
 
 export type TrustTier = 'confiable' | 'moderado' | 'precaucion' | 'bloqueado';
 
-export type VerificationStatus = 'pendiente' | 'en_revision' | 'aprobado' | 'rechazado';
+export type VerificationStatus =
+  | 'pendiente'
+  | 'en_revision'
+  | 'pendiente_con_permiso'
+  | 'pendiente_sin_permiso'
+  | 'aprobado'
+  | 'rechazado';
 
 export type ModuleId =
   | 'overview'
@@ -59,7 +65,13 @@ export interface MoxiUser {
   nombre: string;
   email: string;
   telefono: string;
+  telefono_otp_verificado: boolean;
   numero_cedula: string;
+  ciudad: string;
+  contacto_emergencia_nombre: string;
+  contacto_emergencia_telefono: string;
+  terminos_ley_1581_aceptados: boolean;
+  terminos_ley_1581_fecha: string | null;
   rol: UserRole;
   calificacion: number;
   bloqueado: boolean;
@@ -99,6 +111,9 @@ export interface UserDetailsUpdatePayload {
   email: string;
   telefono: string;
   numero_cedula?: string;
+  ciudad?: string;
+  contacto_emergencia_nombre?: string;
+  contacto_emergencia_telefono?: string;
   rol: UserRole;
   calificacion: number;
   bloqueado: boolean;

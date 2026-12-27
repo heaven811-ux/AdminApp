@@ -370,6 +370,26 @@ function normalizeVerification(row: RawRow): VerificationStatus {
     .trim();
 
   if (
+    raw === 'pendiente_con_permiso' ||
+    raw === 'pendiente con permiso' ||
+    raw === 'con_permiso' ||
+    raw === 'pending_allowed' ||
+    raw === 'pending_with_permission' ||
+    raw === 'habilitado_provisional'
+  ) {
+    return 'pendiente_con_permiso';
+  }
+  if (
+    raw === 'pendiente_sin_permiso' ||
+    raw === 'pendiente sin permiso' ||
+    raw === 'sin_permiso' ||
+    raw === 'pending_blocked' ||
+    raw === 'pending_without_permission' ||
+    raw === 'bloqueado_documentos'
+  ) {
+    return 'pendiente_sin_permiso';
+  }
+  if (
     raw === 'aprobado' ||
     raw === 'aprobada' ||
     raw === 'approved' ||
@@ -390,7 +410,19 @@ function normalizeVerification(row: RawRow): VerificationStatus {
   ) {
     return 'en_revision';
   }
-  if (raw === 'pendiente' || raw === 'pending') return 'pendiente';
+  if (raw === 'pendiente' || raw === 'pending') {
+    const canWorkExplicit =
+      row.permiso_trabajar ??
+      row.puede_operar ??
+      row.habilitado_operar ??
+      row.con_permiso;
+    if (canWorkExplicit !== undefined && canWorkExplicit !== null) {
+      return isTruthyFlag(canWorkExplicit)
+        ? 'pendiente_con_permiso'
+        : 'pendiente_sin_permiso';
+    }
+    return 'pendiente';
+  }
   if (
     isTruthyFlag(row.verificado) ||
     isTruthyFlag(row.verified) ||
@@ -1297,6 +1329,129 @@ function pickImageUrlCandidate(...values: unknown[]): string | null {
   return null;
 }
 
+function extractPhoneOtpVerified(row: RawRow): boolean {
+  const candidates = [
+    row.telefono_verificado,
+    row.celular_verificado,
+    row.otp_verificado,
+    row.phone_verified,
+    row.is_phone_verified,
+    row.verificado_otp,
+    row.sms_verificado,
+    row.phone_confirmed_at,
+    row.telefono_otp_ok,
+    row.otp_ok,
+    row.telefono_confirmado,
+  ];
+  return candidates.some((val) => {
+    if (typeof val === 'string' && DATE_ONLY_VALUE_RE.test(val.trim())) {
+      return true;
+    }
+    return isTruthyFlag(val);
+  });
+}
+
+function extractCiudad(row: RawRow): string {
+  return asString(
+    row.ciudad ??
+      row.city ??
+      row.municipio ??
+      row.localidad ??
+      row.zona ??
+      row.ciudad_residencia ??
+      row.ubicacion_ciudad,
+    ''
+  ).trim();
+}
+
+function extractEmergencyContact(row: RawRow): {
+  nombre: string;
+  telefono: string;
+} {
+  let nombre = asString(
+    row.contacto_emergencia_nombre ??
+      row.emergencia_nombre ??
+      row.nombre_emergencia ??
+      row.nombre_contacto_emergencia ??
+      row.emergency_contact_name ??
+      row.contacto_nombre,
+    ''
+  ).trim();
+  let telefono = asString(
+    row.contacto_emergencia_telefono ??
+      row.emergencia_telefono ??
+      row.telefono_emergencia ??
+      row.telefono_contacto_emergencia ??
+      row.contacto_emergencia_celular ??
+      row.emergencia_celular ??
+      row.emergency_contact_phone ??
+      row.contacto_telefono,
+    ''
+  ).trim();
+
+  const nested = parseMaybeJsonObject(
+    row.contacto_emergencia ?? row.emergency_contact
+  );
+  if (nested) {
+    if (!nombre) {
+      nombre = asString(nested.nombre ?? nested.name, '').trim();
+    }
+    if (!telefono) {
+      telefono = asString(
+        nested.telefono ?? nested.celular ?? nested.phone ?? nested.tel,
+        ''
+      ).trim();
+    }
+  } else if (
+    !nombre &&
+    typeof row.contacto_emergencia === 'string' &&
+    row.contacto_emergencia.trim()
+  ) {
+    nombre = row.contacto_emergencia.trim();
+  }
+
+  return { nombre, telefono };
+}
+
+function extractTermsLey1581(row: RawRow): {
+  aceptados: boolean;
+  fecha: string | null;
+} {
+  const fechaRaw =
+    row.fecha_aceptacion_terminos ??
+    row.terminos_aceptados_en ??
+    row.terminos_fecha ??
+    row.ley_1581_fecha ??
+    row.habeas_data_fecha ??
+    row.politica_datos_fecha ??
+    row.terms_accepted_at ??
+    row.privacy_accepted_at ??
+    row.consentimiento_fecha;
+  const fecha = asNullableString(fechaRaw);
+
+  const acceptedFlag = [
+    row.terminos_aceptados,
+    row.acepto_terminos,
+    row.acepta_terminos,
+    row.ley_1581,
+    row.ley_1581_aceptada,
+    row.acepto_ley_1581,
+    row.habeas_data,
+    row.acepto_habeas_data,
+    row.politica_datos_aceptada,
+    row.datos_personales_aceptados,
+    row.terminos_condiciones,
+    row.terms_accepted,
+    row.privacy_accepted,
+    row.consentimiento_datos,
+  ].some((val) => isTruthyFlag(val));
+
+  return {
+    aceptados: acceptedFlag || Boolean(fecha),
+    fecha,
+  };
+}
+
 function firstPhotoUrlByPredicate(
   photos: UserDocumentPhoto[],
   predicate: (p: UserDocumentPhoto) => boolean
@@ -1541,7 +1696,13 @@ export function normalizeMoxiUser(
         row.tel,
       'No registrado'
     ),
+    telefono_otp_verificado: extractPhoneOtpVerified(row),
     numero_cedula: extractCedulaNumber(row),
+    ciudad: extractCiudad(row),
+    contacto_emergencia_nombre: extractEmergencyContact(row).nombre,
+    contacto_emergencia_telefono: extractEmergencyContact(row).telefono,
+    terminos_ley_1581_aceptados: extractTermsLey1581(row).aceptados,
+    terminos_ley_1581_fecha: extractTermsLey1581(row).fecha,
     rol: extractAuthorizedRole(row, authEmail, defaultRole),
     calificacion,
     bloqueado,
@@ -1770,7 +1931,13 @@ function buildPrimaryAdminFallback(userId: string, email: string): MoxiUser {
     nombre: 'Administrador Principal',
     email,
     telefono: 'No registrado',
+    telefono_otp_verificado: false,
     numero_cedula: '',
+    ciudad: '',
+    contacto_emergencia_nombre: '',
+    contacto_emergencia_telefono: '',
+    terminos_ley_1581_aceptados: false,
+    terminos_ley_1581_fecha: null,
     rol: 'admin',
     calificacion: 5.0,
     bloqueado: false,
@@ -2230,11 +2397,12 @@ export async function fetchAllUsers(): Promise<{
     }
   });
 
-  // Tier 1.5: Match unmatched vehiculos_documentos rows if serialized row contains a user ID, email, cedula, or registered plate
+  // Tier 1.5: Match unmatched vehiculos_documentos rows if serialized row contains a user ID, email, cedula, plate, phone, or name
   for (const entry of docEntries) {
     if (matchedDocIndices.has(entry.index)) continue;
     const serialized = JSON.stringify(entry.row).toLowerCase();
     const serializedAlphaNum = serialized.replace(/[^a-z0-9]/g, '');
+    const serializedDigits = serialized.replace(/\D/g, '');
     const matchedUser = users.find((u) => {
       const uid = u.id.trim().toLowerCase();
       if (uid.length >= 8 && serialized.includes(uid)) return true;
@@ -2244,6 +2412,14 @@ export async function fetchAllUsers(): Promise<{
       if (docKey.length >= 6 && serializedAlphaNum.includes(docKey)) return true;
       const plateKey = normalizePlateKey(u.vehiculo_placa).toLowerCase();
       if (plateKey.length >= 5 && plateKey !== 'sinplaca' && serializedAlphaNum.includes(plateKey)) {
+        return true;
+      }
+      const phoneDigits = normalizePhoneDigits(u.telefono);
+      if (phoneDigits.length >= 7 && serializedDigits.includes(phoneDigits.slice(-10))) {
+        return true;
+      }
+      const normName = normalizeMatchText(u.nombre);
+      if (normName.length >= 6 && normalizeMatchText(serialized).includes(normName)) {
         return true;
       }
       return false;
@@ -2277,6 +2453,18 @@ export async function fetchAllUsers(): Promise<{
     matchedEntriesByUserId.set(targetUser.id, list);
     matchedDocIndices.add(orphanDoc.index);
     matchReasonByDocIdx.set(orphanDoc.index, 'single_row_fallback');
+  }
+
+  if (unmatchedDocs.length > 0) {
+    console.info(
+      `[Moxi KYC Sync] Filas sin vincular en ${VEHICLE_DOCS_TABLE}: ${unmatchedDocs.length}`,
+      unmatchedDocs.map((d) => ({
+        index: d.index,
+        columns: Object.keys(d.row),
+        placa: extractPlateText(d.row),
+        ownerVal: d.filterValue,
+      }))
+    );
   }
 
   // Merge ALL matched vehiculos_documentos rows & photo statuses into each user
@@ -2322,6 +2510,30 @@ export async function fetchAllUsers(): Promise<{
         if (!user.numero_cedula && docNormalized.numero_cedula) {
           user.numero_cedula = docNormalized.numero_cedula;
         }
+        if (!user.ciudad && docNormalized.ciudad) {
+          user.ciudad = docNormalized.ciudad;
+        }
+        if (!user.contacto_emergencia_nombre && docNormalized.contacto_emergencia_nombre) {
+          user.contacto_emergencia_nombre = docNormalized.contacto_emergencia_nombre;
+        }
+        if (!user.contacto_emergencia_telefono && docNormalized.contacto_emergencia_telefono) {
+          user.contacto_emergencia_telefono = docNormalized.contacto_emergencia_telefono;
+        }
+        if (!user.terminos_ley_1581_aceptados && docNormalized.terminos_ley_1581_aceptados) {
+          user.terminos_ley_1581_aceptados = true;
+          user.terminos_ley_1581_fecha = docNormalized.terminos_ley_1581_fecha;
+        }
+
+        // Also scan every column containing placa, vehiculo, or moto in this row for an image path/URL
+        let rowPlatePhoto = docNormalized.placa_url;
+        if (!rowPlatePhoto) {
+          for (const [colKey, colVal] of Object.entries(entry.row)) {
+            if (!/(placa|plate)/i.test(colKey)) continue;
+            if (typeof colVal !== 'string' || !isLikelyImageValue(colVal)) continue;
+            rowPlatePhoto = colVal.trim();
+            break;
+          }
+        }
 
         if (
           docNormalized.vehiculo_placa &&
@@ -2332,7 +2544,7 @@ export async function fetchAllUsers(): Promise<{
 
         // Prefer the row's plate if we don't have one yet, OR if this row carries a live plate photo
         if (docNormalized.vehiculo_placa !== 'Sin placa') {
-          if (user.vehiculo_placa === 'Sin placa' || docNormalized.placa_url) {
+          if (user.vehiculo_placa === 'Sin placa' || rowPlatePhoto) {
             user.vehiculo_placa = docNormalized.vehiculo_placa;
           }
         }
@@ -2356,7 +2568,7 @@ export async function fetchAllUsers(): Promise<{
         user.soat_url = docNormalized.soat_url || user.soat_url;
         user.tarjeta_propiedad_url =
           docNormalized.tarjeta_propiedad_url || user.tarjeta_propiedad_url;
-        user.placa_url = docNormalized.placa_url || user.placa_url;
+        user.placa_url = user.placa_url || rowPlatePhoto;
         user.vehiculo_url = docNormalized.vehiculo_url || user.vehiculo_url;
         user.cedula_url = docNormalized.cedula_url || user.cedula_url;
         user.cedula_reverso_url =
@@ -2382,6 +2594,16 @@ export async function fetchAllUsers(): Promise<{
         }
         user.motivo_rechazo =
           docNormalized.motivo_rechazo ?? user.motivo_rechazo;
+      }
+    }
+
+    // Fallback: if no dedicated placa_url exists anywhere, check if any vehicle/moto photo column was filled
+    if (!user.placa_url) {
+      const candidatePlateFromVehicle = combinedGallery.find(
+        (p) => p.slotKey === 'placa'
+      );
+      if (candidatePlateFromVehicle) {
+        user.placa_url = candidatePlateFromVehicle.rawPath || candidatePlateFromVehicle.url;
       }
     }
 
@@ -2871,6 +3093,36 @@ export async function saveUserAndDocsChanges(
       value: payload.telefono.trim(),
     },
     {
+      candidates: ['ciudad', 'city', 'municipio', 'localidad', 'ciudad_residencia'],
+      value: payload.ciudad !== undefined ? payload.ciudad.trim() || null : undefined,
+    },
+    {
+      candidates: [
+        'contacto_emergencia_nombre',
+        'emergencia_nombre',
+        'nombre_emergencia',
+        'nombre_contacto_emergencia',
+        'emergency_contact_name',
+      ],
+      value:
+        payload.contacto_emergencia_nombre !== undefined
+          ? payload.contacto_emergencia_nombre.trim() || null
+          : undefined,
+    },
+    {
+      candidates: [
+        'contacto_emergencia_telefono',
+        'emergencia_telefono',
+        'telefono_emergencia',
+        'telefono_contacto_emergencia',
+        'emergency_contact_phone',
+      ],
+      value:
+        payload.contacto_emergencia_telefono !== undefined
+          ? payload.contacto_emergencia_telefono.trim() || null
+          : undefined,
+    },
+    {
       candidates: ['rol', 'role', 'tipo', 'tipo_usuario', 'user_type', 'cargo', 'perfil'],
       value: payload.rol,
     },
@@ -3168,6 +3420,15 @@ export async function saveUserAndDocsChanges(
       payload.numero_cedula !== undefined
         ? payload.numero_cedula.trim()
         : user.numero_cedula,
+    ciudad: payload.ciudad !== undefined ? payload.ciudad.trim() : user.ciudad,
+    contacto_emergencia_nombre:
+      payload.contacto_emergencia_nombre !== undefined
+        ? payload.contacto_emergencia_nombre.trim()
+        : user.contacto_emergencia_nombre,
+    contacto_emergencia_telefono:
+      payload.contacto_emergencia_telefono !== undefined
+        ? payload.contacto_emergencia_telefono.trim()
+        : user.contacto_emergencia_telefono,
     rol: payload.rol,
     calificacion: payload.calificacion,
     bloqueado: payload.bloqueado,
@@ -3577,6 +3838,204 @@ export async function sendMoxiNotification(payload: {
   return normalizeNotification(data as RawRow);
 }
 
+export async function setUserVerificationStatus(
+  userId: string,
+  status: VerificationStatus,
+  options?: { reason?: string | null }
+): Promise<{
+  updatedTables: string[];
+  patch: Partial<MoxiUser>;
+}> {
+  const ref = userRefMap.get(userId);
+  const idCol = ref?.idColumn || 'id';
+  const idVal = ref?.idValue || userId;
+  const rawRow = ref?.rawRow || {};
+  const docRefs = vehicleDocRefMap.get(userId) || [];
+  const updatedTables: string[] = [];
+
+  const statusCandidates = [
+    'estado_verificacion',
+    'verification_status',
+    'estado_aprobacion',
+    'approval_status',
+    'estado_documentos',
+    'document_status',
+    'estado_docs',
+    'estado',
+    'status',
+  ];
+
+  const isApproved = status === 'aprobado';
+  const isRejected = status === 'rechazado';
+  const isWithPermission = status === 'pendiente_con_permiso';
+  const isWithoutPermission = status === 'pendiente_sin_permiso';
+  const canWork = isApproved || isWithPermission;
+
+  const formatStatusForRow = (row: RawRow): string => {
+    const existingKey = statusCandidates.find(
+      (c) => typeof row[c] === 'string' && row[c].trim().length > 0
+    );
+    const sample = existingKey ? String(row[existingKey]) : '';
+    const useUpper = sample.length > 0 && sample === sample.toUpperCase();
+    return useUpper ? status.toUpperCase() : status;
+  };
+
+  const buildGroupsForRow = (
+    row: RawRow
+  ): Array<{ candidates: string[]; value: unknown }> => {
+    const groups: Array<{ candidates: string[]; value: unknown }> = [
+      {
+        candidates: statusCandidates,
+        value: formatStatusForRow(row),
+      },
+      {
+        candidates: [
+          'verificado',
+          'verified',
+          'aprobado',
+          'is_approved',
+          'documentos_aprobados',
+        ],
+        value: isApproved,
+      },
+      {
+        candidates: [
+          'permiso_trabajar',
+          'puede_operar',
+          'habilitado_operar',
+          'con_permiso',
+          'can_work',
+          'operando_provisional',
+        ],
+        value: canWork,
+      },
+      {
+        candidates: [
+          'motivo_rechazo',
+          'rejection_reason',
+          'razon_rechazo',
+          'observaciones',
+        ],
+        value: isRejected ? (options?.reason || '').trim() || 'Rechazado por administración' : null,
+      },
+    ];
+
+    if (isApproved || isWithPermission) {
+      groups.push({
+        candidates: ['bloqueado', 'is_blocked', 'blocked', 'suspendido'],
+        value: false,
+      });
+    } else if (isWithoutPermission || isRejected) {
+      groups.push({
+        candidates: ['disponible', 'en_linea', 'online', 'is_online'],
+        value: false,
+      });
+    }
+
+    return groups;
+  };
+
+  const userGroups = buildGroupsForRow(rawRow);
+  const userPatch = pickExistingColumnPatch(rawRow, userGroups);
+  if (Object.keys(userPatch).length > 0 || docRefs.length === 0) {
+    const ok = await applySafeRowUpdate(
+      USERS_TABLE,
+      idCol,
+      idVal,
+      rawRow,
+      userGroups,
+      { estado_verificacion: status },
+      `Actualización de estado (${status}) en ${USERS_TABLE}`
+    );
+    if (ok) {
+      updatedTables.push(USERS_TABLE);
+      if (ref?.rawRow) Object.assign(ref.rawRow, userPatch);
+    }
+  }
+
+  for (const docRef of docRefs) {
+    const docGroups = buildGroupsForRow(docRef.rawRow);
+    const docPatch = pickExistingColumnPatch(docRef.rawRow, docGroups);
+    const ok = await applySafeRowUpdate(
+      VEHICLE_DOCS_TABLE,
+      docRef.filterColumn,
+      docRef.filterValue,
+      docRef.rawRow,
+      docGroups,
+      Object.keys(docPatch).length > 0 ? docPatch : { estado_verificacion: status },
+      `Actualización de estado (${status}) en ${VEHICLE_DOCS_TABLE}`
+    );
+    if (ok) {
+      if (!updatedTables.includes(VEHICLE_DOCS_TABLE)) {
+        updatedTables.push(VEHICLE_DOCS_TABLE);
+      }
+      Object.assign(docRef.rawRow, docPatch);
+    }
+  }
+
+  return {
+    updatedTables,
+    patch: {
+      estado_verificacion: status,
+      motivo_rechazo: isRejected
+        ? (options?.reason || '').trim() || 'Rechazado por administración'
+        : null,
+      ...(isApproved || isWithPermission ? { bloqueado: false } : {}),
+      ...(isWithoutPermission || isRejected ? { disponible: false } : {}),
+    },
+  };
+}
+
+export async function deleteUserCompletely(user: MoxiUser): Promise<{
+  deletedTables: string[];
+}> {
+  const supabase = getSupabaseClient();
+  const ref = userRefMap.get(user.id);
+  const idCol = ref?.idColumn || user.id_column || 'id';
+  const idVal = ref?.idValue || user.id;
+  const docRefs = vehicleDocRefMap.get(user.id) || [];
+  const deletedTables: string[] = [];
+
+  // Delete all linked vehiculos_documentos rows first
+  for (const docRef of docRefs) {
+    const rowIdCol =
+      docRef.rawRow.id !== undefined && docRef.rawRow.id !== null
+        ? 'id'
+        : docRef.filterColumn;
+    const rowIdVal =
+      rowIdCol === 'id' ? String(docRef.rawRow.id) : docRef.filterValue;
+    if (!rowIdVal) continue;
+
+    const { error } = await withTimeout(
+      supabase.from(VEHICLE_DOCS_TABLE).delete().eq(rowIdCol, rowIdVal),
+      10000,
+      `Eliminación de registro en ${VEHICLE_DOCS_TABLE}`
+    );
+    if (error && !isTableNotFoundError(error)) {
+      throw new Error(formatPostgrestError(VEHICLE_DOCS_TABLE, error));
+    }
+    if (!deletedTables.includes(VEHICLE_DOCS_TABLE)) {
+      deletedTables.push(VEHICLE_DOCS_TABLE);
+    }
+  }
+
+  // Delete main record in usuarios
+  const { error: userError } = await withTimeout(
+    supabase.from(USERS_TABLE).delete().eq(idCol, idVal),
+    10000,
+    `Eliminación de usuario en ${USERS_TABLE}`
+  );
+  if (userError) {
+    throw new Error(formatPostgrestError(USERS_TABLE, userError));
+  }
+  deletedTables.push(USERS_TABLE);
+
+  userRefMap.delete(user.id);
+  vehicleDocRefMap.delete(user.id);
+
+  return { deletedTables };
+}
+
 export const supabaseService = {
   fetchUserProfileByAuth,
   fetchAllUsers,
@@ -3585,6 +4044,8 @@ export const supabaseService = {
   unblockUserWithResetRating,
   approveDriverAccount,
   rejectDriverAccount,
+  setUserVerificationStatus,
+  deleteUserCompletely,
   updateTeamMemberRole,
   saveUserAndDocsChanges,
   updateIndividualDocumentStatus,

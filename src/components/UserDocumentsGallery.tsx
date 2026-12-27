@@ -213,6 +213,105 @@ function evaluateLicenseValidity(expiryDate: string | null | undefined): {
   };
 }
 
+const SLOT_DIAGNOSTIC_PATTERNS: Record<KycDocumentSlotKey, RegExp> = {
+  avatar: /(avatar|perfil|profile|photo_url|foto_usuario|^foto$)/i,
+  selfie: /(selfie|rostro|face|biometr)/i,
+  cedula_frente: /(cedula|dni|identidad|documento)(?!.*(reverso|respaldo|back))/i,
+  cedula_reverso: /(cedula|dni|identidad|documento).*(reverso|respaldo|back|barras)/i,
+  licencia_frente: /(licencia|license|pase|brevete)(?!.*(reverso|respaldo|back|transito|vence|vencimiento|vigencia|expir))/i,
+  licencia_reverso: /(licencia|license|pase).*(reverso|respaldo|back)/i,
+  tarjeta_propiedad: /(tarjeta|propiedad|matricula|licencia_transito|transito|runt)/i,
+  soat: /(soat|seguro|poliza)/i,
+  placa: /(placa|plate|vehiculo|vehicle|moto|carro)/i,
+  vehiculo: /(vehiculo|vehicle|moto|carro)/i,
+  otro: /url|foto|img/i,
+};
+
+function getSlotColumnDiagnostics(
+  user: MoxiUser,
+  slotKey: KycDocumentSlotKey
+): string[] {
+  const pattern = SLOT_DIAGNOSTIC_PATTERNS[slotKey];
+  const entries: string[] = [];
+
+  const inspectRow = (row: Record<string, unknown> | null | undefined, label: string) => {
+    if (!row) return;
+    for (const [key, val] of Object.entries(row)) {
+      if (!pattern.test(key)) continue;
+      if (val === null || val === undefined || val === '') {
+        entries.push(`${label}.${key} = null`);
+      } else if (typeof val === 'string') {
+        entries.push(`${label}.${key} = "${val}"`);
+      } else if (typeof val === 'number' || typeof val === 'boolean') {
+        entries.push(`${label}.${key} = ${String(val)}`);
+      }
+    }
+  };
+
+  inspectRow(user.raw_usuario, 'usuarios');
+  const docs =
+    user.raw_vehiculo_docs && user.raw_vehiculo_docs.length > 0
+      ? user.raw_vehiculo_docs
+      : user.raw_vehiculo_doc
+      ? [user.raw_vehiculo_doc]
+      : [];
+  docs.forEach((doc, idx) => {
+    const label = docs.length > 1 ? `vehiculos_documentos[${idx}]` : 'vehiculos_documentos';
+    inspectRow(doc, label);
+  });
+
+  return Array.from(new Set(entries)).slice(0, 6);
+}
+
+export function getDocumentChecklistSummary(
+  user: MoxiUser,
+  mode: GalleryMode
+): {
+  uploadedCount: number;
+  totalRequired: number;
+  missingLabels: string[];
+} {
+  const uploadedCards = buildUserGalleryCards(user, false, mode);
+  const hasSlot = (slot: KycDocumentSlotKey) =>
+    uploadedCards.some((c) => c.slotKey === slot);
+
+  const checklist =
+    mode === 'pasajero'
+      ? [
+          { slot: 'avatar' as const, label: 'Foto de perfil / Selfie', accepts: ['avatar', 'selfie'] as KycDocumentSlotKey[] },
+          { slot: 'selfie' as const, label: 'Selfie con cédula', accepts: ['selfie'] as KycDocumentSlotKey[] },
+          { slot: 'cedula_frente' as const, label: 'Cédula frente', accepts: ['cedula_frente'] as KycDocumentSlotKey[] },
+          { slot: 'cedula_reverso' as const, label: 'Cédula reverso', accepts: ['cedula_reverso'] as KycDocumentSlotKey[] },
+        ]
+      : [
+          { slot: 'avatar' as const, label: 'Foto de perfil', accepts: ['avatar', 'selfie'] as KycDocumentSlotKey[] },
+          { slot: 'selfie' as const, label: 'Selfie con cédula', accepts: ['selfie'] as KycDocumentSlotKey[] },
+          { slot: 'cedula_frente' as const, label: 'Cédula frente', accepts: ['cedula_frente'] as KycDocumentSlotKey[] },
+          { slot: 'cedula_reverso' as const, label: 'Cédula reverso', accepts: ['cedula_reverso'] as KycDocumentSlotKey[] },
+          { slot: 'licencia_frente' as const, label: 'Licencia de conducción', accepts: ['licencia_frente'] as KycDocumentSlotKey[] },
+          { slot: 'tarjeta_propiedad' as const, label: 'Tarjeta de propiedad', accepts: ['tarjeta_propiedad'] as KycDocumentSlotKey[] },
+          { slot: 'placa' as const, label: 'Foto de placa en vivo', accepts: ['placa'] as KycDocumentSlotKey[] },
+        ];
+
+  const missingLabels: string[] = [];
+  let uploadedCount = 0;
+
+  for (const item of checklist) {
+    const present = item.accepts.some((s) => hasSlot(s));
+    if (present) {
+      uploadedCount += 1;
+    } else {
+      missingLabels.push(item.label);
+    }
+  }
+
+  return {
+    uploadedCount,
+    totalRequired: checklist.length,
+    missingLabels,
+  };
+}
+
 export function buildUserGalleryCards(
   user: MoxiUser,
   showMissingSlots: boolean,
@@ -1094,9 +1193,32 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
                 </div>
               )}
 
-              {card.fieldHint && (
-                <div className="border-t border-white/[0.06] bg-[#0D1424] px-3.5 py-1.5 text-[10px] font-mono text-[#64748B] truncate">
-                  Campo: {card.fieldHint}
+              {card.fieldHint ? (
+                <div className="border-t border-white/[0.06] bg-[#0D1424] px-3.5 py-2 text-[10px] font-mono text-[#94A3B8] break-all space-y-0.5">
+                  <p className="text-[#CBD5E1]">Columna: {card.fieldHint}</p>
+                  {isMissingOrBroken && (
+                    <p className="text-[#64748B]">
+                      Valor: {card.rawPath ? `"${card.rawPath}"` : 'null'}
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <div className="border-t border-white/[0.06] bg-[#0D1424] px-3.5 py-2 text-[10px] font-mono text-[#94A3B8] space-y-1">
+                  {(() => {
+                    const diagnostics = getSlotColumnDiagnostics(user, card.slotKey);
+                    if (diagnostics.length === 0) {
+                      return (
+                        <p className="text-[#64748B]">
+                          Columna: sin columna coincidente en usuarios / vehiculos_documentos (null)
+                        </p>
+                      );
+                    }
+                    return diagnostics.map((line) => (
+                      <p key={line} className="break-all leading-relaxed text-[#64748B]">
+                        {line}
+                      </p>
+                    ));
+                  })()}
                 </div>
               )}
             </div>

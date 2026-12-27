@@ -26,6 +26,13 @@ export const UserDetailEditor: React.FC<UserDetailEditorProps> = ({
     user.telefono === 'No registrado' ? '' : user.telefono
   );
   const [numeroCedula, setNumeroCedula] = useState(user.numero_cedula || '');
+  const [ciudad, setCiudad] = useState(user.ciudad || '');
+  const [emergenciaNombre, setEmergenciaNombre] = useState(
+    user.contacto_emergencia_nombre || ''
+  );
+  const [emergenciaTelefono, setEmergenciaTelefono] = useState(
+    user.contacto_emergencia_telefono || ''
+  );
   const [rol, setRol] = useState<UserRole>(user.rol);
   const [calificacion, setCalificacion] = useState(String(user.calificacion));
   const [bloqueado, setBloqueado] = useState(user.bloqueado);
@@ -67,6 +74,9 @@ export const UserDetailEditor: React.FC<UserDetailEditorProps> = ({
     setEmail(user.email);
     setTelefono(user.telefono === 'No registrado' ? '' : user.telefono);
     setNumeroCedula(user.numero_cedula || '');
+    setCiudad(user.ciudad || '');
+    setEmergenciaNombre(user.contacto_emergencia_nombre || '');
+    setEmergenciaTelefono(user.contacto_emergencia_telefono || '');
     setRol(user.rol);
     setCalificacion(String(user.calificacion));
     setBloqueado(user.bloqueado);
@@ -110,6 +120,9 @@ export const UserDetailEditor: React.FC<UserDetailEditorProps> = ({
       email: email.trim(),
       telefono: telefono.trim(),
       numero_cedula: numeroCedula.trim(),
+      ciudad: ciudad.trim(),
+      contacto_emergencia_nombre: emergenciaNombre.trim(),
+      contacto_emergencia_telefono: emergenciaTelefono.trim(),
       rol,
       calificacion: Math.round(safeScore * 10) / 10,
       bloqueado,
@@ -252,9 +265,45 @@ export const UserDetailEditor: React.FC<UserDetailEditorProps> = ({
             >
               <option value="pendiente">Pendiente</option>
               <option value="en_revision">En revisión</option>
-              <option value="aprobado">Aprobado</option>
+              <option value="pendiente_con_permiso">
+                Pendiente CON permiso para trabajar
+              </option>
+              <option value="pendiente_sin_permiso">
+                Pendiente SIN permiso para trabajar
+              </option>
+              <option value="aprobado">Aprobado completo</option>
               <option value="rechazado">Rechazado</option>
             </select>
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">Ciudad</span>
+            <input
+              type="text"
+              value={ciudad}
+              onChange={(e) => setCiudad(e.target.value)}
+              placeholder="Ej. Cali, Bogotá, Medellín"
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 text-sm text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">Contacto de emergencia (Nombre)</span>
+            <input
+              type="text"
+              value={emergenciaNombre}
+              onChange={(e) => setEmergenciaNombre(e.target.value)}
+              placeholder="Nombre completo"
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 text-sm text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">Contacto de emergencia (Teléfono)</span>
+            <input
+              type="text"
+              value={emergenciaTelefono}
+              onChange={(e) => setEmergenciaTelefono(e.target.value)}
+              placeholder="Ej. 3001234567"
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 font-mono text-sm text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
+            />
           </label>
         </div>
 
