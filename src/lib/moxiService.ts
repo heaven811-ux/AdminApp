@@ -2657,8 +2657,6 @@ export async function fetchAllUsers(): Promise<{
       platesSet.add(user.vehiculo_placa);
     }
 
-    user.vehiculos_registrados = vehicleRecords;
-
     const isUserDriverCandidate = (u: MoxiUser): boolean => {
       return (
         u.rol === 'conductor' ||
@@ -2703,6 +2701,8 @@ export async function fetchAllUsers(): Promise<{
         vehicleRecords.push(makeDefaultRecord('taxi', 'Taxi'));
       }
     }
+
+    user.vehiculos_registrados = vehicleRecords;
 
     user.placas_registradas = Array.from(platesSet);
 
