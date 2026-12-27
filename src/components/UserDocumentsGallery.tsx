@@ -54,8 +54,11 @@ export interface GalleryCard {
   fieldHint?: string;
 }
 
+export type GalleryMode = 'conductor' | 'pasajero';
+
 interface UserDocumentsGalleryProps {
   user: MoxiUser;
+  mode?: GalleryMode;
   showMissingDriverSlots?: boolean;
   onApprove?: () => Promise<void> | void;
   onRejectWithReason?: (reason: string) => Promise<void> | void;
@@ -88,7 +91,14 @@ const SLOT_ORDER: Record<KycDocumentSlotKey, number> = {
   otro: 10,
 };
 
-const REQUIRED_KYC_SLOTS: Array<{
+const PASSENGER_ALLOWED_SLOTS = new Set<KycDocumentSlotKey>([
+  'avatar',
+  'selfie',
+  'cedula_frente',
+  'cedula_reverso',
+]);
+
+const PASSENGER_CORE_SLOTS: Array<{
   slotKey: KycDocumentSlotKey;
   category: DocumentPhotoCategory;
   title: string;
@@ -97,7 +107,7 @@ const REQUIRED_KYC_SLOTS: Array<{
   {
     slotKey: 'avatar',
     category: 'perfil',
-    title: 'Selfie de perfil',
+    title: 'Foto de perfil / Selfie',
     subtitle: 'Imagen principal de la cuenta',
   },
   {
@@ -118,6 +128,15 @@ const REQUIRED_KYC_SLOTS: Array<{
     title: 'Cédula de ciudadanía (Reverso / código de barras)',
     subtitle: 'Reverso y código de barras legible',
   },
+];
+
+const DRIVER_CORE_SLOTS: Array<{
+  slotKey: KycDocumentSlotKey;
+  category: DocumentPhotoCategory;
+  title: string;
+  subtitle: string;
+}> = [
+  ...PASSENGER_CORE_SLOTS,
   {
     slotKey: 'licencia_frente',
     category: 'licencia',
@@ -131,22 +150,10 @@ const REQUIRED_KYC_SLOTS: Array<{
     subtitle: 'Datos del vehículo y propietario',
   },
   {
-    slotKey: 'soat',
-    category: 'soat',
-    title: 'Póliza SOAT / Seguro',
-    subtitle: 'Vigencia y cobertura vigente',
-  },
-  {
     slotKey: 'placa',
     category: 'vehiculo',
     title: 'Foto de placa en vivo',
     subtitle: 'Verificación visual de la matrícula',
-  },
-  {
-    slotKey: 'vehiculo',
-    category: 'vehiculo',
-    title: 'Foto del vehículo / moto',
-    subtitle: 'Vista exterior del vehículo registrado',
   },
 ];
 
@@ -208,8 +215,11 @@ function evaluateLicenseValidity(expiryDate: string | null | undefined): {
 
 export function buildUserGalleryCards(
   user: MoxiUser,
-  showMissingDriverSlots: boolean
+  showMissingSlots: boolean,
+  mode?: GalleryMode
 ): GalleryCard[] {
+  const effectiveMode: GalleryMode =
+    mode ?? (showMissingSlots ? 'conductor' : 'conductor');
   const byIdentity = new Map<string, GalleryCard>();
 
   const defaultStatus: DocumentPhotoStatus =
@@ -376,14 +386,24 @@ export function buildUserGalleryCards(
     });
   }
 
-  const cards = Array.from(byIdentity.values());
+  let cards = Array.from(byIdentity.values());
 
-  // Ensure every explicit KYC document slot is shown when reviewing a driver expediente
-  if (showMissingDriverSlots) {
+  // In passenger mode, show ONLY passenger documents (profile/selfie, selfie with ID, ID front & back)
+  if (effectiveMode === 'pasajero') {
+    cards = cards.filter((c) => PASSENGER_ALLOWED_SLOTS.has(c.slotKey));
+  }
+
+  // Only show missing placeholders for genuinely required docs in the active mode (no empty SOAT/vehiculo clutter)
+  if (showMissingSlots) {
     const hasSlot = (slotKey: KycDocumentSlotKey) =>
       cards.some((c) => c.slotKey === slotKey);
+    const hasAnyFacePhoto = hasSlot('avatar') || hasSlot('selfie');
+    const requiredSlots =
+      effectiveMode === 'pasajero' ? PASSENGER_CORE_SLOTS : DRIVER_CORE_SLOTS;
 
-    for (const slot of REQUIRED_KYC_SLOTS) {
+    for (const slot of requiredSlots) {
+      // Avoid emitting an empty profile/avatar card when the user already uploaded a selfie
+      if (slot.slotKey === 'avatar' && hasAnyFacePhoto) continue;
       if (!hasSlot(slot.slotKey)) {
         cards.push({
           id: `missing-${slot.slotKey}`,
@@ -408,6 +428,7 @@ export function buildUserGalleryCards(
 
 export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
   user,
+  mode,
   showMissingDriverSlots = false,
   onApprove,
   onRejectWithReason,
@@ -450,8 +471,8 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
   );
 
   const rawCards = useMemo(
-    () => buildUserGalleryCards(user, showMissingDriverSlots),
-    [user, showMissingDriverSlots]
+    () => buildUserGalleryCards(user, showMissingDriverSlots, mode),
+    [user, showMissingDriverSlots, mode]
   );
 
   // Reset transient state when switching user
@@ -518,20 +539,31 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
     };
   }, [rawCards, user.id]);
 
-  const cards = useMemo(
-    () =>
-      rawCards.map((card) => {
-        const displayUrl = resolvedUrls[card.id] || card.url;
-        const localStatus = photoStatuses[card.id];
-        return {
-          ...card,
-          displayUrl,
-          estado: localStatus?.estado ?? card.estado,
-          motivo_rechazo: localStatus?.motivo ?? card.motivo_rechazo,
-        };
-      }),
-    [rawCards, resolvedUrls, photoStatuses]
-  );
+  const cards = useMemo(() => {
+    const mapped = rawCards.map((card) => {
+      const displayUrl = resolvedUrls[card.id] || card.url;
+      const localStatus = photoStatuses[card.id];
+      return {
+        ...card,
+        displayUrl,
+        estado: localStatus?.estado ?? card.estado,
+        motivo_rechazo: localStatus?.motivo ?? card.motivo_rechazo,
+      };
+    });
+
+    // Final deduplication pass after URL signing so two fields resolving to identical URL appear once
+    const seenResolved = new Set<string>();
+    return mapped.filter((card) => {
+      if (!card.displayUrl) return true;
+      const key =
+        canonicalizePhotoIdentity(card.rawPath || card.displayUrl) ||
+        canonicalizePhotoIdentity(card.displayUrl);
+      if (!key) return true;
+      if (seenResolved.has(key)) return false;
+      seenResolved.add(key);
+      return true;
+    });
+  }, [rawCards, resolvedUrls, photoStatuses]);
 
   const availablePhotos = useMemo(
     () =>
@@ -896,6 +928,32 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
                 )}
               </div>
 
+              {/* Live License Plate Text Strip inside Foto de Placa en Vivo Card */}
+              {card.slotKey === 'placa' && (
+                <div className="border-t border-white/10 bg-[#0E1629] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-[#CBD5E1]">
+                    Placa registrada
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(user.placas_registradas && user.placas_registradas.length > 0
+                      ? user.placas_registradas
+                      : [user.vehiculo_placa]
+                    ).map((plate) => (
+                      <span
+                        key={plate}
+                        className={`inline-flex items-center rounded border px-2.5 py-0.5 font-mono text-xs font-bold tracking-wider uppercase ${
+                          plate !== 'Sin placa'
+                            ? 'border-[#0B1120] bg-[#FACC15] text-[#0B1120] shadow-sm'
+                            : 'border-white/15 bg-white/5 text-[#94A3B8]'
+                        }`}
+                      >
+                        {plate}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* License Expiration Date Control inside Licencia de Conducción Card */}
               {isDriverLicenseCard && (
                 <div className="border-t border-white/10 bg-[#0E1629] px-3.5 py-3 space-y-2.5">
@@ -1081,7 +1139,8 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
                 {activeLightboxPhoto.title} — {user.nombre}
               </h4>
               <p className="text-xs text-[#94A3B8]">
-                {user.vehiculo_placa !== 'Sin placa'
+                {user.numero_cedula ? `CC ${user.numero_cedula} · ` : ''}
+                {user.vehiculo_placa !== 'Sin placa' && mode !== 'pasajero'
                   ? `Placa ${user.vehiculo_placa} · `
                   : ''}
                 {activeLightboxPhoto.subtitle}

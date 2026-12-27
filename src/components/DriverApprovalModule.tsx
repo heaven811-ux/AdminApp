@@ -1,14 +1,17 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertCircle,
+  Bike,
   Camera,
   Car,
   CheckCircle2,
   FileText,
+  IdCard,
   Loader2,
   Pencil,
   Search,
   Unlock,
+  User,
   XCircle,
 } from 'lucide-react';
 import {
@@ -37,6 +40,7 @@ interface DriverApprovalModuleProps {
   onDriverUpdated: (driverId: string, patch: Partial<MoxiUser>) => void;
 }
 
+type MainAudienceTab = 'conductores' | 'pasajeros';
 type StatusFilter = 'all' | 'pendiente' | 'aprobado' | 'rechazado';
 
 export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
@@ -44,7 +48,8 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
   loading,
   onDriverUpdated,
 }) => {
-  // Default to 'all' so every user in usuarios & vehiculos_documentos is visible immediately
+  const [activeTab, setActiveTab] = useState<MainAudienceTab>('conductores');
+  // Default to 'all' so every user in the active tab is visible immediately
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedDriverId, setSelectedDriverId] = useState<string | null>(null);
@@ -61,19 +66,39 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
     text: string;
   } | null>(null);
 
-  // Include all users from usuarios, placing anyone with vehiculos_documentos or vehicle/license/plate first (regardless of role)
-  const drivers = useMemo(() => {
+  const isDriverTab = activeTab === 'conductores';
+  const galleryMode = isDriverTab ? 'conductor' : 'pasajero';
+
+  // Separate Conductores (anyone with vehiculos_documentos or vehicle/plate/license data, even admins) and Pasajeros
+  const { driverUsers, passengerUsers } = useMemo(() => {
     const score = (u: MoxiUser) => {
       let s = 0;
-      if (isUserDriverCandidate(u)) s += 10;
       if (u.has_vehiculo_doc) s += 4;
       if (u.rol === 'conductor') s += 3;
+      if (u.placa_url) s += 2;
       if (u.documentos_galeria.length > 0) s += 2;
       if (u.vehiculo_placa !== 'Sin placa') s += 1;
       return s;
     };
-    return [...users].sort((a, b) => score(b) - score(a));
+
+    const driversList: MoxiUser[] = [];
+    const passengersList: MoxiUser[] = [];
+
+    users.forEach((u) => {
+      if (isUserDriverCandidate(u)) {
+        driversList.push(u);
+      } else {
+        passengersList.push(u);
+      }
+    });
+
+    driversList.sort((a, b) => score(b) - score(a));
+    passengersList.sort((a, b) => score(b) - score(a));
+
+    return { driverUsers: driversList, passengerUsers: passengersList };
   }, [users]);
+
+  const drivers = isDriverTab ? driverUsers : passengerUsers;
 
   const counts = useMemo(() => {
     const c = { all: drivers.length, pendiente: 0, aprobado: 0, rechazado: 0 };
@@ -104,6 +129,8 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
         d.nombre.toLowerCase().includes(q) ||
         d.email.toLowerCase().includes(q) ||
         d.vehiculo_placa.toLowerCase().includes(q) ||
+        (d.placas_registradas || []).some((p) => p.toLowerCase().includes(q)) ||
+        d.numero_cedula.toLowerCase().includes(q) ||
         d.telefono.toLowerCase().includes(q) ||
         d.rol.toLowerCase().includes(q)
       );
@@ -118,8 +145,8 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
 
   const uploadedPhotosCount = useMemo(() => {
     if (!selectedDriver) return 0;
-    return buildUserGalleryCards(selectedDriver, false).length;
-  }, [selectedDriver]);
+    return buildUserGalleryCards(selectedDriver, false, galleryMode).length;
+  }, [selectedDriver, galleryMode]);
 
   const handleApprove = async () => {
     if (!selectedDriver) return;
@@ -264,17 +291,84 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
 
   return (
     <div className="space-y-6">
-      <div>
-        <h2 className="text-2xl font-bold tracking-tight text-white">
-          Aprobación de Conductores y Documentos
-        </h2>
-        <p className="mt-1 text-sm text-[#94A3B8]">
-          Expediente completo cruzando{' '}
-          <span className="font-mono text-[#CBD5E1]">usuarios</span> y{' '}
-          <span className="font-mono text-[#CBD5E1]">vehiculos_documentos</span>
-          : perfil, selfie, licencia, SOAT, tarjeta de propiedad, vehículo y
-          placa.
-        </p>
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h2 className="text-2xl font-bold tracking-tight text-white">
+            Aprobación de Conductores y Documentos
+          </h2>
+          <p className="mt-1 text-sm text-[#94A3B8]">
+            {isDriverTab
+              ? 'Conductores y administradores con vehículo registrado: documentos personales, tarjeta de propiedad, licencia con vigencia y placa en vivo.'
+              : 'Pasajeros registrados: perfil / selfie, selfie con cédula y cédula de ciudadanía (frente y reverso).'}
+          </p>
+        </div>
+
+        {/* Two Main Audience Tabs: Conductores vs Pasajeros */}
+        <div
+          role="tablist"
+          aria-label="Separación entre Conductores y Pasajeros"
+          className="inline-flex rounded-xl border border-white/10 bg-[#151E32] p-1"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={isDriverTab}
+            onClick={() => {
+              setActiveTab('conductores');
+              setSelectedDriverId(null);
+              setEditModeOpen(false);
+              setRejectComposerOpen(false);
+              setStatusFilter('all');
+            }}
+            className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold transition cursor-pointer whitespace-nowrap ${
+              isDriverTab
+                ? 'bg-[#FACC15] text-[#0B1120] shadow-sm'
+                : 'text-[#CBD5E1] hover:bg-white/[0.04] hover:text-white'
+            }`}
+          >
+            <Bike className="h-4 w-4" />
+            <span>Conductores</span>
+            <span
+              className={`rounded-md px-1.5 py-0.5 font-mono text-xs tabular-nums ${
+                isDriverTab
+                  ? 'bg-[#0B1120]/15 text-[#0B1120]'
+                  : 'bg-white/10 text-[#94A3B8]'
+              }`}
+            >
+              {driverUsers.length}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={!isDriverTab}
+            onClick={() => {
+              setActiveTab('pasajeros');
+              setSelectedDriverId(null);
+              setEditModeOpen(false);
+              setRejectComposerOpen(false);
+              setStatusFilter('all');
+            }}
+            className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold transition cursor-pointer whitespace-nowrap ${
+              !isDriverTab
+                ? 'bg-[#FACC15] text-[#0B1120] shadow-sm'
+                : 'text-[#CBD5E1] hover:bg-white/[0.04] hover:text-white'
+            }`}
+          >
+            <User className="h-4 w-4" />
+            <span>Pasajeros</span>
+            <span
+              className={`rounded-md px-1.5 py-0.5 font-mono text-xs tabular-nums ${
+                !isDriverTab
+                  ? 'bg-[#0B1120]/15 text-[#0B1120]'
+                  : 'bg-white/10 text-[#94A3B8]'
+              }`}
+            >
+              {passengerUsers.length}
+            </span>
+          </button>
+        </div>
       </div>
 
       {feedback && (
@@ -339,7 +433,11 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Buscar usuario, correo o placa..."
+                placeholder={
+                  isDriverTab
+                    ? 'Buscar nombre, cédula, correo o placa...'
+                    : 'Buscar pasajero, cédula o correo...'
+                }
                 className="w-full rounded-lg border border-white/10 bg-[#0B1120] py-2 pl-9 pr-3 text-xs text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
               />
             </div>
@@ -368,7 +466,11 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
               filteredDrivers.map((driver) => {
                 const isSelected = selectedDriver?.id === driver.id;
                 const statusInfo = getStatusLabel(driver.estado_verificacion);
-                const photoCount = buildUserGalleryCards(driver, false).length;
+                const photoCount = buildUserGalleryCards(
+                  driver,
+                  false,
+                  galleryMode
+                ).length;
 
                 return (
                   <button
@@ -394,15 +496,36 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
                         {statusInfo.text}
                       </span>
                     </div>
+
+                    {/* Prominent Cedula Number inside list card */}
+                    <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                      <span
+                        className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[11px] font-semibold ${
+                          driver.numero_cedula
+                            ? 'border-[#FACC15]/35 bg-[#FACC15]/10 text-[#FACC15]'
+                            : 'border-white/10 bg-white/[0.04] text-[#94A3B8]'
+                        }`}
+                      >
+                        <IdCard className="h-3 w-3 shrink-0" />
+                        {driver.numero_cedula
+                          ? `CC ${driver.numero_cedula}`
+                          : 'Sin cédula'}
+                      </span>
+
+                      {isDriverTab && driver.vehiculo_placa !== 'Sin placa' && (
+                        <span className="rounded border border-white/15 bg-[#0B1120] px-1.5 py-0.5 font-mono text-[11px] font-bold text-white uppercase">
+                          {driver.vehiculo_placa}
+                        </span>
+                      )}
+                    </div>
+
                     <p className="mt-1 text-xs text-[#94A3B8] truncate">
                       {formatRoleLabel(driver.rol)}
-                      {isUserDriverCandidate(driver) && driver.rol !== 'conductor'
-                        ? ' · Conductor / Vehículo'
+                      {isDriverTab && driver.rol !== 'conductor'
+                        ? ' · Con vehículo'
                         : ''}
-                      {driver.vehiculo_marca || driver.vehiculo_placa !== 'Sin placa'
-                        ? ` · ${driver.vehiculo_marca} ${driver.vehiculo_modelo} · ${driver.vehiculo_placa}`
-                        : driver.has_vehiculo_doc
-                        ? ' · Con expediente KYC'
+                      {isDriverTab && (driver.vehiculo_marca || driver.vehiculo_modelo)
+                        ? ` · ${driver.vehiculo_marca} ${driver.vehiculo_modelo}`
                         : ''}
                     </p>
                     <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-[#64748B]">
@@ -476,25 +599,65 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
                         {uploadedPhotosCount} fotos
                       </span>
                     </div>
+                    {/* Prominent Cedula & Registered Plate Badges */}
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <div
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold ${
+                          selectedDriver.numero_cedula
+                            ? 'border-[#FACC15]/45 bg-[#FACC15]/12 text-[#FACC15]'
+                            : 'border-amber-500/35 bg-amber-500/10 text-amber-300'
+                        }`}
+                      >
+                        <IdCard className="h-3.5 w-3.5 shrink-0" />
+                        <span>Cédula / Doc:</span>
+                        <span className="font-mono tracking-wide text-white">
+                          {selectedDriver.numero_cedula || 'Sin registrar'}
+                        </span>
+                      </div>
+
+                      {isDriverTab &&
+                        (selectedDriver.placas_registradas &&
+                        selectedDriver.placas_registradas.length > 0
+                          ? selectedDriver.placas_registradas
+                          : [selectedDriver.vehiculo_placa]
+                        ).map((plate) => (
+                          <div
+                            key={plate}
+                            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold ${
+                              plate !== 'Sin placa'
+                                ? 'border-[#0B1120] bg-[#FACC15] text-[#0B1120]'
+                                : 'border-white/15 bg-[#0B1120] text-[#94A3B8]'
+                            }`}
+                          >
+                            <Car className="h-3.5 w-3.5 shrink-0" />
+                            <span className="font-mono font-bold tracking-wider uppercase">
+                              {plate}
+                            </span>
+                          </div>
+                        ))}
+                    </div>
+
                     <p className="text-xs text-[#94A3B8]">
                       {selectedDriver.email || 'Sin correo'} ·{' '}
-                      {selectedDriver.telefono} · Vehículo:{' '}
-                      <span className="text-[#E2E8F0]">
-                        {selectedDriver.vehiculo_marca || 'Sin marca'}{' '}
-                        {selectedDriver.vehiculo_modelo}
-                        {selectedDriver.vehiculo_color
-                          ? ` (${selectedDriver.vehiculo_color})`
-                          : ''}
-                      </span>{' '}
-                      · Placa{' '}
-                      <span className="font-mono font-semibold text-[#FACC15]">
-                        {selectedDriver.vehiculo_placa}
-                      </span>
+                      {selectedDriver.telefono}
+                      {isDriverTab && (
+                        <>
+                          {' '}
+                          · Vehículo:{' '}
+                          <span className="text-[#E2E8F0]">
+                            {selectedDriver.vehiculo_marca || 'Sin marca'}{' '}
+                            {selectedDriver.vehiculo_modelo}
+                            {selectedDriver.vehiculo_color
+                              ? ` (${selectedDriver.vehiculo_color})`
+                              : ''}
+                          </span>
+                        </>
+                      )}
                     </p>
                     <p className="text-[11px] font-mono text-[#64748B]">
                       Fuente: usuarios
                       {selectedDriver.has_vehiculo_doc
-                        ? ' + vehiculos_documentos vinculados'
+                        ? ` + ${(selectedDriver.raw_vehiculo_docs?.length || 1)} fila(s) en vehiculos_documentos`
                         : ' (sin fila vinculada en vehiculos_documentos)'}
                     </p>
                     {selectedDriver.motivo_rechazo && (
@@ -650,6 +813,7 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
               {/* Dynamic Gallery of All KYC Photos & Documents */}
               <UserDocumentsGallery
                 user={selectedDriver}
+                mode={galleryMode}
                 showMissingDriverSlots={true}
                 onApprove={handleApprove}
                 onRejectWithReason={executeReject}

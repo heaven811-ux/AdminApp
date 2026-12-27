@@ -25,6 +25,7 @@ export const UserDetailEditor: React.FC<UserDetailEditorProps> = ({
   const [telefono, setTelefono] = useState(
     user.telefono === 'No registrado' ? '' : user.telefono
   );
+  const [numeroCedula, setNumeroCedula] = useState(user.numero_cedula || '');
   const [rol, setRol] = useState<UserRole>(user.rol);
   const [calificacion, setCalificacion] = useState(String(user.calificacion));
   const [bloqueado, setBloqueado] = useState(user.bloqueado);
@@ -65,6 +66,7 @@ export const UserDetailEditor: React.FC<UserDetailEditorProps> = ({
     setNombre(user.nombre);
     setEmail(user.email);
     setTelefono(user.telefono === 'No registrado' ? '' : user.telefono);
+    setNumeroCedula(user.numero_cedula || '');
     setRol(user.rol);
     setCalificacion(String(user.calificacion));
     setBloqueado(user.bloqueado);
@@ -107,6 +109,7 @@ export const UserDetailEditor: React.FC<UserDetailEditorProps> = ({
       nombre: nombre.trim() || user.nombre,
       email: email.trim(),
       telefono: telefono.trim(),
+      numero_cedula: numeroCedula.trim(),
       rol,
       calificacion: Math.round(safeScore * 10) / 10,
       bloqueado,
@@ -198,6 +201,18 @@ export const UserDetailEditor: React.FC<UserDetailEditorProps> = ({
               value={telefono}
               onChange={(e) => setTelefono(e.target.value)}
               className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 text-sm text-white outline-none focus:border-[#FACC15]"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-[#FACC15] font-medium">
+              Número de Cédula / Documento de Identidad
+            </span>
+            <input
+              type="text"
+              value={numeroCedula}
+              onChange={(e) => setNumeroCedula(e.target.value)}
+              placeholder="Ej. 1094885123"
+              className="w-full rounded-lg border border-[#FACC15]/40 bg-[#151E32] px-3 py-2 font-mono text-sm text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
             />
           </label>
           <label className="space-y-1 text-xs">

@@ -59,6 +59,7 @@ export interface MoxiUser {
   nombre: string;
   email: string;
   telefono: string;
+  numero_cedula: string;
   rol: UserRole;
   calificacion: number;
   bloqueado: boolean;
@@ -70,6 +71,7 @@ export interface MoxiUser {
   vehiculo_marca: string;
   vehiculo_modelo: string;
   vehiculo_placa: string;
+  placas_registradas?: string[];
   vehiculo_color: string;
   vehiculo_tipo: string;
   vehiculo_anio: string;
@@ -89,12 +91,14 @@ export interface MoxiUser {
   created_at: string;
   raw_usuario: Record<string, unknown>;
   raw_vehiculo_doc: Record<string, unknown> | null;
+  raw_vehiculo_docs?: Record<string, unknown>[];
 }
 
 export interface UserDetailsUpdatePayload {
   nombre: string;
   email: string;
   telefono: string;
+  numero_cedula?: string;
   rol: UserRole;
   calificacion: number;
   bloqueado: boolean;

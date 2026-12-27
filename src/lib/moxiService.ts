@@ -1207,6 +1207,96 @@ function extractLicenseExpiryDate(row: RawRow): string | null {
   return null;
 }
 
+const CEDULA_NUMBER_COLUMN_CANDIDATES = [
+  'numero_cedula',
+  'cedula',
+  'documento',
+  'numero_documento',
+  'num_documento',
+  'nro_documento',
+  'documento_identidad',
+  'num_cedula',
+  'nro_cedula',
+  'dni',
+  'identificacion',
+  'numero_identificacion',
+  'cc',
+  'num_cc',
+  'doc_identidad',
+  'id_number',
+  'document_number',
+];
+
+function isLikelyImageValue(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const s = value.trim();
+  if (!s) return false;
+  return (
+    /^https?:\/\//i.test(s) ||
+    /^data:image\//i.test(s) ||
+    /supabase\.co\/storage\//i.test(s) ||
+    s.startsWith('/storage/') ||
+    s.includes('/') ||
+    IMAGE_EXTENSION_RE.test(s)
+  );
+}
+
+function isLikelyDocumentNumber(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'boolean' || typeof value === 'object') return null;
+  const s = asString(value, '').trim();
+  if (!s || isLikelyImageValue(s)) return null;
+  if (EMAIL_VALUE_RE.test(s) || DATE_ONLY_VALUE_RE.test(s)) return null;
+  if (NON_IMAGE_VALUE_RE.test(s)) return null;
+  const digits = s.replace(/\D/g, '');
+  if (digits.length >= 4 && s.length <= 28) {
+    return s;
+  }
+  return null;
+}
+
+function extractCedulaNumber(row: RawRow): string {
+  for (const col of CEDULA_NUMBER_COLUMN_CANDIDATES) {
+    if (row[col] !== undefined && row[col] !== null) {
+      const parsed = isLikelyDocumentNumber(row[col]);
+      if (parsed) return parsed;
+    }
+  }
+  return '';
+}
+
+function extractPlateText(row: RawRow): string {
+  const candidates = [
+    row.vehiculo_placa,
+    row.placa,
+    row.numero_placa,
+    row.placa_vehiculo,
+    row.license_plate,
+    row.plate,
+    row.plate_number,
+    row.matricula,
+  ];
+  for (const candidate of candidates) {
+    const s = asString(candidate, '').trim();
+    if (!s || isLikelyImageValue(s) || NON_IMAGE_VALUE_RE.test(s)) continue;
+    if (s.length >= 3 && s.length <= 15) {
+      return s.toUpperCase();
+    }
+  }
+  return '';
+}
+
+function pickImageUrlCandidate(...values: unknown[]): string | null {
+  for (const val of values) {
+    const s = asNullableString(val);
+    if (!s) continue;
+    if (isLikelyImageValue(s)) {
+      return s;
+    }
+  }
+  return null;
+}
+
 function firstPhotoUrlByPredicate(
   photos: UserDocumentPhoto[],
   predicate: (p: UserDocumentPhoto) => boolean
@@ -1366,25 +1456,33 @@ export function normalizeMoxiUser(
     );
 
   const placaUrl =
-    asNullableString(
-      row.placa_en_vivo_url ??
-        row.foto_placa_en_vivo ??
-        row.placa_url ??
-        row.foto_placa ??
-        row.imagen_placa ??
-        row.plate_photo_url ??
-        row.plate_url
+    pickImageUrlCandidate(
+      row.placa_en_vivo_url,
+      row.foto_placa_en_vivo,
+      row.placa_vivo_url,
+      row.foto_placa_vivo,
+      row.placa_url,
+      row.foto_placa,
+      row.placa_foto,
+      row.foto_de_placa,
+      row.imagen_placa,
+      row.placa_imagen,
+      row.evidencia_placa,
+      row.captura_placa,
+      row.plate_photo_url,
+      row.plate_url,
+      row.placa
     ) ??
     firstPhotoUrlByPredicate(extractedGallery, (p) => p.slotKey === 'placa');
 
   const vehiculoUrl =
-    asNullableString(
-      row.vehiculo_url ??
-        row.foto_vehiculo ??
-        row.foto_moto ??
-        row.vehicle_photo_url ??
-        row.foto_carro ??
-        row.vehiculo
+    pickImageUrlCandidate(
+      row.vehiculo_url,
+      row.foto_vehiculo,
+      row.foto_moto,
+      row.vehicle_photo_url,
+      row.foto_carro,
+      row.vehiculo
     ) ??
     firstPhotoUrlByPredicate(
       extractedGallery,
@@ -1443,6 +1541,7 @@ export function normalizeMoxiUser(
         row.tel,
       'No registrado'
     ),
+    numero_cedula: extractCedulaNumber(row),
     rol: extractAuthorizedRole(row, authEmail, defaultRole),
     calificacion,
     bloqueado,
@@ -1487,14 +1586,8 @@ export function normalizeMoxiUser(
         row.linea,
       ''
     ),
-    vehiculo_placa: asString(
-      row.vehiculo_placa ??
-        row.placa ??
-        row.license_plate ??
-        row.plate ??
-        row.matricula,
-      'Sin placa'
-    ),
+    vehiculo_placa: extractPlateText(row) || 'Sin placa',
+    placas_registradas: extractPlateText(row) ? [extractPlateText(row)] : [],
     vehiculo_color: asString(
       row.vehiculo_color ??
         row.color_vehiculo ??
@@ -1535,6 +1628,7 @@ export function normalizeMoxiUser(
     created_at: extractDateString(row),
     raw_usuario: sourceTable === USERS_TABLE ? row : {},
     raw_vehiculo_doc: sourceTable === VEHICLE_DOCS_TABLE ? row : null,
+    raw_vehiculo_docs: sourceTable === VEHICLE_DOCS_TABLE ? [row] : [],
   };
 }
 
@@ -1676,6 +1770,7 @@ function buildPrimaryAdminFallback(userId: string, email: string): MoxiUser {
     nombre: 'Administrador Principal',
     email,
     telefono: 'No registrado',
+    numero_cedula: '',
     rol: 'admin',
     calificacion: 5.0,
     bloqueado: false,
@@ -1687,6 +1782,7 @@ function buildPrimaryAdminFallback(userId: string, email: string): MoxiUser {
     vehiculo_marca: '',
     vehiculo_modelo: '',
     vehiculo_placa: 'Sin placa',
+    placas_registradas: [],
     vehiculo_color: '',
     vehiculo_tipo: '',
     vehiculo_anio: '',
@@ -1706,6 +1802,7 @@ function buildPrimaryAdminFallback(userId: string, email: string): MoxiUser {
     created_at: new Date().toISOString(),
     raw_usuario: {},
     raw_vehiculo_doc: null,
+    raw_vehiculo_docs: [],
   };
 }
 
@@ -1972,7 +2069,20 @@ export async function fetchAllUsers(): Promise<{
     'driver_name',
   ];
 
-  const PLATE_COLS = ['vehiculo_placa', 'placa', 'license_plate', 'plate'];
+  const PLATE_COLS = [
+    'vehiculo_placa',
+    'placa',
+    'numero_placa',
+    'placa_vehiculo',
+    'license_plate',
+    'plate',
+    'plate_number',
+  ];
+
+  const normalizeCedulaKey = (value: unknown): string => {
+    const parsed = isLikelyDocumentNumber(value);
+    return parsed ? parsed.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() : '';
+  };
 
   interface DocIndexEntry {
     index: number;
@@ -1994,7 +2104,7 @@ export async function fetchAllUsers(): Promise<{
     };
   });
 
-  // Index vehiculos_documentos by normalized IDs, email, phone, name, and plate
+  // Index vehiculos_documentos by normalized IDs, email, phone, name, plate, and cedula number
   const docsByOwnerKey = new Map<string, DocIndexEntry[]>();
   const pushDocKey = (key: string, entry: DocIndexEntry) => {
     if (!key) return;
@@ -2033,6 +2143,10 @@ export async function fetchAllUsers(): Promise<{
         pushDocKey(`plate:${plate}`, entry);
       }
     });
+    CEDULA_NUMBER_COLUMN_CANDIDATES.forEach((k) => {
+      const docKey = normalizeCedulaKey(dRow[k]);
+      if (docKey.length >= 5) pushDocKey(`doc:${docKey}`, entry);
+    });
   }
 
   vehicleDocRefMap.clear();
@@ -2052,7 +2166,7 @@ export async function fetchAllUsers(): Promise<{
   const matchedDocIndices = new Set<number>();
   const matchReasonByDocIdx = new Map<number, string>();
 
-  // Tier 1: Exact cross-join by ID, email, phone, name, or plate
+  // Tier 1: Exact cross-join by ID, email, phone, name, plate, or document number (collects ALL matching rows)
   userRows.forEach((row, idx) => {
     const user = users[idx];
     const keys: Array<{ key: string; reason: string }> = [
@@ -2091,6 +2205,12 @@ export async function fetchAllUsers(): Promise<{
         keys.push({ key: `plate:${plate}`, reason: 'placa' });
       }
     });
+    CEDULA_NUMBER_COLUMN_CANDIDATES.forEach((k) => {
+      const docKey = normalizeCedulaKey(row[k]);
+      if (docKey.length >= 5) {
+        keys.push({ key: `doc:${docKey}`, reason: 'cedula' });
+      }
+    });
 
     const hits: DocIndexEntry[] = [];
     for (const { key, reason } of keys) {
@@ -2110,24 +2230,34 @@ export async function fetchAllUsers(): Promise<{
     }
   });
 
-  // Tier 1.5: Match unmatched vehiculos_documentos rows if any storage path inside them contains a user ID
+  // Tier 1.5: Match unmatched vehiculos_documentos rows if serialized row contains a user ID, email, cedula, or registered plate
   for (const entry of docEntries) {
     if (matchedDocIndices.has(entry.index)) continue;
     const serialized = JSON.stringify(entry.row).toLowerCase();
+    const serializedAlphaNum = serialized.replace(/[^a-z0-9]/g, '');
     const matchedUser = users.find((u) => {
       const uid = u.id.trim().toLowerCase();
-      return uid.length >= 8 && serialized.includes(uid);
+      if (uid.length >= 8 && serialized.includes(uid)) return true;
+      const email = u.email.trim().toLowerCase();
+      if (email.length >= 6 && serialized.includes(email)) return true;
+      const docKey = normalizeCedulaKey(u.numero_cedula);
+      if (docKey.length >= 6 && serializedAlphaNum.includes(docKey)) return true;
+      const plateKey = normalizePlateKey(u.vehiculo_placa).toLowerCase();
+      if (plateKey.length >= 5 && plateKey !== 'sinplaca' && serializedAlphaNum.includes(plateKey)) {
+        return true;
+      }
+      return false;
     });
     if (matchedUser) {
       const list = matchedEntriesByUserId.get(matchedUser.id) || [];
       list.push(entry);
       matchedEntriesByUserId.set(matchedUser.id, list);
       matchedDocIndices.add(entry.index);
-      matchReasonByDocIdx.set(entry.index, 'storage_path_id');
+      matchReasonByDocIdx.set(entry.index, 'row_content_match');
     }
   }
 
-  // Tier 2: Single-row fallback — if there is 1 unmatched row (or 1 total row) in vehiculos_documentos, link it to the best driver candidate
+  // Tier 2: Single-row fallback — if there is 1 unmatched row in vehiculos_documentos, link it to the best driver candidate
   const unmatchedDocs = docEntries.filter((e) => !matchedDocIndices.has(e.index));
   if (unmatchedDocs.length === 1 && users.length > 0) {
     const orphanDoc = unmatchedDocs[0];
@@ -2149,17 +2279,23 @@ export async function fetchAllUsers(): Promise<{
     matchReasonByDocIdx.set(orphanDoc.index, 'single_row_fallback');
   }
 
-  // Merge matched vehiculos_documentos rows & photo statuses into each user
+  // Merge ALL matched vehiculos_documentos rows & photo statuses into each user
   users.forEach((user, idx) => {
     const row = userRows[idx];
     const matchedEntries = matchedEntriesByUserId.get(user.id) || [];
     const combinedGallery: UserDocumentPhoto[] = [...user.documentos_galeria];
+    const platesSet = new Set<string>(
+      user.vehiculo_placa && user.vehiculo_placa !== 'Sin placa'
+        ? [user.vehiculo_placa]
+        : []
+    );
 
     if (matchedEntries.length > 0) {
       user.has_vehiculo_doc = true;
       user.vehiculo_doc_filter_column = matchedEntries[0].filterColumn;
       user.vehiculo_doc_filter_value = matchedEntries[0].filterValue;
       user.raw_vehiculo_doc = matchedEntries[0].row;
+      user.raw_vehiculo_docs = matchedEntries.map((m) => m.row);
 
       vehicleDocRefMap.set(
         user.id,
@@ -2183,14 +2319,28 @@ export async function fetchAllUsers(): Promise<{
           user.rol = 'conductor';
         }
 
+        if (!user.numero_cedula && docNormalized.numero_cedula) {
+          user.numero_cedula = docNormalized.numero_cedula;
+        }
+
+        if (
+          docNormalized.vehiculo_placa &&
+          docNormalized.vehiculo_placa !== 'Sin placa'
+        ) {
+          platesSet.add(docNormalized.vehiculo_placa);
+        }
+
+        // Prefer the row's plate if we don't have one yet, OR if this row carries a live plate photo
+        if (docNormalized.vehiculo_placa !== 'Sin placa') {
+          if (user.vehiculo_placa === 'Sin placa' || docNormalized.placa_url) {
+            user.vehiculo_placa = docNormalized.vehiculo_placa;
+          }
+        }
+
         user.vehiculo_marca =
           docNormalized.vehiculo_marca || user.vehiculo_marca;
         user.vehiculo_modelo =
           docNormalized.vehiculo_modelo || user.vehiculo_modelo;
-        user.vehiculo_placa =
-          docNormalized.vehiculo_placa !== 'Sin placa'
-            ? docNormalized.vehiculo_placa
-            : user.vehiculo_placa;
         user.vehiculo_color =
           docNormalized.vehiculo_color || user.vehiculo_color;
         user.vehiculo_tipo = docNormalized.vehiculo_tipo || user.vehiculo_tipo;
@@ -2234,6 +2384,8 @@ export async function fetchAllUsers(): Promise<{
           docNormalized.motivo_rechazo ?? user.motivo_rechazo;
       }
     }
+
+    user.placas_registradas = Array.from(platesSet);
 
     const fallbackPhotoStatus: DocumentPhotoStatus =
       user.estado_verificacion === 'aprobado'
@@ -2831,7 +2983,21 @@ export async function saveUserAndDocsChanges(
     },
   ];
 
-  const userPatch = pickExistingColumnPatch(rawUsuario, userFieldGroups);
+  const pickSafeCedulaPatch = (rawRow: RawRow): RawRow => {
+    if (payload.numero_cedula === undefined) return {};
+    const keys = Object.keys(rawRow);
+    // Avoid overwriting a column named `cedula`/`documento` if it currently stores an image URL or path
+    const safeCol = CEDULA_NUMBER_COLUMN_CANDIDATES.find(
+      (c) => keys.includes(c) && !isLikelyImageValue(rawRow[c])
+    );
+    if (!safeCol) return {};
+    return { [safeCol]: payload.numero_cedula.trim() || null };
+  };
+
+  const userPatch = {
+    ...pickExistingColumnPatch(rawUsuario, userFieldGroups),
+    ...pickSafeCedulaPatch(rawUsuario),
+  };
   if (Object.keys(userPatch).length > 0) {
     const ok = await applySafeRowUpdate(
       USERS_TABLE,
@@ -2849,7 +3015,10 @@ export async function saveUserAndDocsChanges(
   }
 
   for (const docRef of docRefs) {
-    const docPatch = pickExistingColumnPatch(docRef.rawRow, userFieldGroups);
+    const docPatch = {
+      ...pickExistingColumnPatch(docRef.rawRow, userFieldGroups),
+      ...pickSafeCedulaPatch(docRef.rawRow),
+    };
     if (Object.keys(docPatch).length > 0) {
       const ok = await applySafeRowUpdate(
         VEHICLE_DOCS_TABLE,
@@ -2995,6 +3164,10 @@ export async function saveUserAndDocsChanges(
     nombre: payload.nombre.trim() || user.nombre,
     email: payload.email.trim(),
     telefono: payload.telefono.trim() || 'No registrado',
+    numero_cedula:
+      payload.numero_cedula !== undefined
+        ? payload.numero_cedula.trim()
+        : user.numero_cedula,
     rol: payload.rol,
     calificacion: payload.calificacion,
     bloqueado: payload.bloqueado,

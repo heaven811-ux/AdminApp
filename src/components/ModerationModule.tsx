@@ -900,7 +900,12 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
                 </h4>
                 <UserDocumentsGallery
                   user={selectedUser}
-                  showMissingDriverSlots={isUserDriverCandidate(selectedUser)}
+                  mode={
+                    isUserDriverCandidate(selectedUser)
+                      ? 'conductor'
+                      : 'pasajero'
+                  }
+                  showMissingDriverSlots={true}
                   onApprove={() => handleApproveUser(selectedUser)}
                   onRejectWithReason={(reason) =>
                     handleRejectUser(selectedUser, reason)
