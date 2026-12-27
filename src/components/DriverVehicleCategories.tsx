@@ -4,6 +4,7 @@ import {
   Car,
   CarTaxiFront,
   CheckCircle2,
+  Database,
   ImageOff,
   Loader2,
   Maximize2,
@@ -15,10 +16,14 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {
+  detectVehicleCategoryFromRow,
   extractKycStoragePath,
+  formatVehicleCategoryLabel,
   resolveKycPhotoUrl,
+  resolveVehicleCategoryStorageFiles,
   updateIndividualDocumentStatus,
   uploadDriverPlatePhoto,
+  type ResolvedCanonicalKycFile,
 } from '../lib/moxiService';
 import type {
   DocumentPhotoStatus,
@@ -53,32 +58,121 @@ interface VehicleCardItem {
 
 const VEHICLE_TABS: Array<{
   id: VehicleCategory;
+  emoji: string;
   label: string;
   emptyTitle: string;
   emptySubtitle: string;
 }> = [
   {
     id: 'moto',
+    emoji: '🏍️',
     label: 'Moto',
     emptyTitle: 'Sin moto registrada para este conductor',
     emptySubtitle:
-      'Cuando el conductor registre una motocicleta, aparecerán aquí su placa, tarjeta de propiedad y SOAT.',
+      'Cuando el conductor registre una motocicleta o suba documentos en /{userId}/moto/, aparecerán aquí su placa, tarjeta de propiedad y SOAT.',
   },
   {
     id: 'carro',
+    emoji: '🚗',
     label: 'Carro',
     emptyTitle: 'Sin carro registrado para este conductor',
     emptySubtitle:
-      'Cuando el conductor registre un automóvil particular, sus documentos se mostrarán en esta pestaña.',
+      'Cuando el conductor registre un automóvil particular o suba documentos en /{userId}/carro/, aparecerán en esta pestaña.',
   },
   {
     id: 'taxi',
+    emoji: '🚕',
     label: 'Taxi',
     emptyTitle: 'Sin taxi registrado para este conductor',
     emptySubtitle:
-      'Cuando el conductor registre un taxi de servicio público, su placa y documentos aparecerán aquí.',
+      'Cuando el conductor registre un taxi o suba documentos en /{userId}/taxi/, su placa y documentos aparecerán aquí.',
   },
 ];
+
+const PHOTO_COLUMN_KEY_RE =
+  /(url|path|foto|photo|img|image|placa|plate|tarjeta|propiedad|transito|soat|licencia|pase|vehiculo|vehicle|moto|carro|selfie|cedula|avatar)/i;
+
+function extractRawRowSummary(row: Record<string, unknown>, index: number): {
+  key: string;
+  rowId: string;
+  ownerBinding: string;
+  placa: string;
+  tipoRaw: string;
+  detectedCategory: VehicleCategory;
+  photoRoutes: Array<{ column: string; value: string | null }>;
+} {
+  const rowId = String(row.id ?? row.vehiculo_id ?? `fila-${index + 1}`);
+  const ownerCol = [
+    'usuario_id',
+    'user_id',
+    'conductor_id',
+    'propietario_id',
+    'owner_id',
+    'driver_id',
+  ].find((c) => row[c] !== undefined && row[c] !== null && String(row[c]).trim() !== '');
+  const ownerBinding = ownerCol ? `${ownerCol}: ${String(row[ownerCol])}` : 'Sin FK explícita';
+
+  const placaRaw =
+    row.placa ??
+    row.vehiculo_placa ??
+    row.placa_vehiculo ??
+    row.plate ??
+    row.matricula ??
+    '';
+  const placa = String(placaRaw || '').trim().toUpperCase() || 'Sin placa';
+
+  const tipoVal =
+    row.tipo_vehiculo ??
+    row.vehiculo_tipo ??
+    row.categoria ??
+    row.categoria_vehiculo ??
+    row.vehicle_type ??
+    row.vehicle_category ??
+    row.tipo ??
+    '';
+  const tipoRaw = String(tipoVal || '').trim() || 'No especificado';
+
+  const detectedCategory = detectVehicleCategoryFromRow(row, placa);
+
+  const photoRoutes: Array<{ column: string; value: string | null }> = [];
+  for (const [col, val] of Object.entries(row)) {
+    if (!PHOTO_COLUMN_KEY_RE.test(col)) continue;
+    if (
+      col === 'placa' ||
+      col === 'vehiculo_placa' ||
+      col === 'placa_vehiculo' ||
+      col === 'plate' ||
+      col === 'tipo_vehiculo' ||
+      col === 'vehiculo_tipo' ||
+      col === 'vehiculo_marca' ||
+      col === 'vehiculo_modelo' ||
+      col === 'vehiculo_color' ||
+      col === 'vehiculo_anio'
+    ) {
+      continue;
+    }
+    const cleanVal =
+      val === null || val === undefined || String(val).trim() === ''
+        ? null
+        : String(val).trim();
+    if (
+      cleanVal !== null ||
+      /(?:_url|_path|placa|plate|tarjeta|propiedad|soat|licencia|vehiculo)/i.test(col)
+    ) {
+      photoRoutes.push({ column: col, value: cleanVal });
+    }
+  }
+
+  return {
+    key: `${rowId}-${index}`,
+    rowId,
+    ownerBinding,
+    placa,
+    tipoRaw,
+    detectedCategory,
+    photoRoutes,
+  };
+}
 
 function getVehicleStatusMeta(status: VerificationStatus): {
   label: string;
@@ -136,7 +230,10 @@ function getPhotoStatusMeta(estado: DocumentPhotoStatus): {
   };
 }
 
-function buildCardsForVehicle(vehicle: DriverVehicleRecord): VehicleCardItem[] {
+function buildCardsForVehicle(
+  vehicle: DriverVehicleRecord,
+  categoryStorageFiles: Partial<Record<KycDocumentSlotKey, ResolvedCanonicalKycFile>>
+): VehicleCardItem[] {
   const findDoc = (slot: KycDocumentSlotKey): UserDocumentPhoto | undefined =>
     vehicle.documentos.find((d) => d.slotKey === slot);
 
@@ -155,15 +252,16 @@ function buildCardsForVehicle(vehicle: DriverVehicleRecord): VehicleCardItem[] {
     defaultFieldKey: string
   ): VehicleCardItem => {
     const doc = findDoc(slotKey);
-    const url = doc?.url || fallbackUrl || null;
-    const rawPath = doc?.rawPath || fallbackUrl || null;
+    const storageFile = categoryStorageFiles[slotKey];
+    const url = doc?.url || fallbackUrl || storageFile?.url || null;
+    const rawPath = doc?.rawPath || fallbackUrl || storageFile?.storagePath || null;
     return {
       id: `${vehicle.id}:${slotKey}`,
       slotKey,
       fieldKey: doc?.fieldKey || defaultFieldKey,
-      sourceTable: doc?.sourceTable || 'vehiculos_documentos',
+      sourceTable: doc?.sourceTable || (storageFile ? 'kyc-documentos' : 'vehiculos_documentos'),
       title,
-      subtitle,
+      subtitle: storageFile && !doc?.url && !fallbackUrl ? `Storage: ${storageFile.storagePath}` : subtitle,
       url,
       rawPath,
       estado: doc?.estado ?? defaultStatus,
@@ -233,6 +331,11 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
     [user.vehiculos_registrados]
   );
 
+  const rawRowsSummary = useMemo(
+    () => (user.raw_vehiculo_docs || []).map(extractRawRowSummary),
+    [user.raw_vehiculo_docs]
+  );
+
   const groupedByCategory = useMemo(() => {
     const map: Record<VehicleCategory, DriverVehicleRecord[]> = {
       moto: [],
@@ -249,12 +352,14 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
     return map;
   }, [vehicles]);
 
-  const [activeCategory, setActiveCategory] = useState<VehicleCategory>(() => {
-    if ((groupedByCategory.moto || []).length > 0) return 'moto';
-    if ((groupedByCategory.carro || []).length > 0) return 'carro';
-    if ((groupedByCategory.taxi || []).length > 0) return 'taxi';
+  const primaryCategory: VehicleCategory = useMemo(() => {
+    if (groupedByCategory.moto.length > 0) return 'moto';
+    if (groupedByCategory.carro.length > 0) return 'carro';
+    if (groupedByCategory.taxi.length > 0) return 'taxi';
     return 'moto';
-  });
+  }, [groupedByCategory]);
+
+  const [activeCategory, setActiveCategory] = useState<VehicleCategory>(primaryCategory);
 
   // Reset active category to first populated tab when switching driver
   useEffect(() => {
@@ -264,12 +369,16 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
     else setActiveCategory('moto');
     setResolvedUrls({});
     setBrokenImages({});
+    setCategoryStorageFiles({});
     setCardRejectOpenId(null);
     setCardRejectReason('');
     setFeedback(null);
     setLightboxCard(null);
   }, [user.id]);
 
+  const [categoryStorageFiles, setCategoryStorageFiles] = useState<
+    Partial<Record<VehicleCategory, Partial<Record<KycDocumentSlotKey, ResolvedCanonicalKycFile>>>>
+  >({});
   const [resolvedUrls, setResolvedUrls] = useState<Record<string, string>>({});
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
   const [signingIds, setSigningIds] = useState<Record<string, boolean>>({});
@@ -290,7 +399,59 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
 
   const fileInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
-  const activeVehicles = groupedByCategory[activeCategory];
+  // Probe Storage (`{userId}/{category}/` and root fallback only on primaryCategory)
+  useEffect(() => {
+    let active = true;
+    const includeRoot = activeCategory === primaryCategory;
+    void resolveVehicleCategoryStorageFiles(user.id, activeCategory, includeRoot)
+      .then((found) => {
+        if (!active) return;
+        setCategoryStorageFiles((prev) => ({
+          ...prev,
+          [activeCategory]: found,
+        }));
+      })
+      .catch(() => {
+        // Ignore transient Storage errors
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [user.id, activeCategory, primaryCategory]);
+
+  const activeCategoryStorage = categoryStorageFiles[activeCategory] || {};
+  const hasCategoryStorageFiles = Object.keys(activeCategoryStorage).length > 0;
+
+  const activeVehicles = useMemo(() => {
+    const realList = groupedByCategory[activeCategory];
+    if (realList.length > 0) return realList;
+    if (hasCategoryStorageFiles) {
+      return [
+        {
+          id: `storage_${user.id}_${activeCategory}`,
+          filterColumn: 'usuario_id',
+          filterValue: user.id,
+          categoria: activeCategory,
+          tipoLabel: formatVehicleCategoryLabel(activeCategory),
+          placa: 'Sin placa',
+          marca: '',
+          modelo: '',
+          color: '',
+          anio: '',
+          estado_verificacion: user.estado_verificacion,
+          motivo_rechazo: user.motivo_rechazo,
+          placa_url: activeCategoryStorage.placa?.url || null,
+          tarjeta_propiedad_url: activeCategoryStorage.tarjeta_propiedad?.url || null,
+          soat_url: activeCategoryStorage.soat?.url || null,
+          vehiculo_url: null,
+          documentos: [],
+          rawRow: {},
+        } satisfies DriverVehicleRecord,
+      ];
+    }
+    return [];
+  }, [groupedByCategory, activeCategory, hasCategoryStorageFiles, activeCategoryStorage, user]);
 
   const activeTabMeta =
     VEHICLE_TABS.find((t) => t.id === activeCategory) || VEHICLE_TABS[0];
@@ -298,7 +459,7 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
   // Auto-sign internal kyc-documentos paths for all vehicles in the active tab
   useEffect(() => {
     const cardsToSign = activeVehicles
-      .flatMap(buildCardsForVehicle)
+      .flatMap((v) => buildCardsForVehicle(v, activeCategoryStorage))
       .filter((c) => {
         const candidate = c.rawPath || c.url || '';
         if (!candidate || /^data:image\//i.test(candidate)) return false;
@@ -342,7 +503,7 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
     return () => {
       active = false;
     };
-  }, [activeVehicles]);
+  }, [activeVehicles, activeCategoryStorage]);
 
   const handleImageError = async (card: VehicleCardItem, displayUrl: string | null) => {
     const candidate = card.rawPath || card.url || '';
@@ -414,7 +575,9 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
   };
 
   const handlePlateFileChange = async (
-    vehicle: DriverVehicleRecord,
+    vehicleId: string,
+    category: VehicleCategory,
+    placaLabel: string,
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
     const file = e.target.files?.[0];
@@ -422,26 +585,43 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
     if (!file) return;
 
     setFeedback(null);
-    setUploadingVehicleId(vehicle.id);
+    setUploadingVehicleId(vehicleId);
     try {
+      const isRealRow =
+        !vehicleId.startsWith('storage_') && !vehicleId.startsWith('usuarios_');
       const res = await uploadDriverPlatePhoto(user, file, {
-        vehicleCategory: vehicle.categoria,
-        vehicleRowId: vehicle.id,
+        vehicleCategory: category,
+        vehicleRowId: isRealRow ? vehicleId : undefined,
       });
-      const cardId = `${vehicle.id}:placa`;
+      const cardId = `${vehicleId}:placa`;
       setResolvedUrls((prev) => ({ ...prev, [cardId]: res.signedUrl }));
       setBrokenImages((prev) => {
         const next = { ...prev };
         delete next[cardId];
         return next;
       });
+      setCategoryStorageFiles((prev) => ({
+        ...prev,
+        [category]: {
+          ...(prev[category] || {}),
+          placa: {
+            slotKey: 'placa',
+            category: 'vehiculo',
+            label: 'Foto de placa en vivo',
+            subtitle: `Storage: ${res.storagePath}`,
+            filename: res.storagePath.split('/').pop() || 'plate_photo.jpg',
+            storagePath: res.storagePath,
+            url: res.signedUrl,
+          },
+        },
+      }));
       if (onUserPatched) {
         onUserPatched(user.id, res.updatedUserPatch);
       }
       setFeedback({
         type: 'success',
-        text: `Foto de placa actualizada para ${vehicle.tipoLabel} ${
-          vehicle.placa !== 'Sin placa' ? vehicle.placa : ''
+        text: `Foto de placa actualizada para ${formatVehicleCategoryLabel(category)} ${
+          placaLabel && placaLabel !== 'Sin placa' ? placaLabel : ''
         }.`.trim(),
       });
     } catch (err) {
@@ -465,20 +645,105 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
 
   return (
     <section className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      {/* Real vehiculos_documentos Rows Summary for this exact userId */}
+      <div className="rounded-xl border border-white/10 bg-[#0B1120] p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Database className="h-4 w-4 text-[#FACC15]" />
+            <h4 className="text-xs font-bold uppercase tracking-wide text-white">
+              Filas reales en vehiculos_documentos
+            </h4>
+          </div>
+          <span
+            className={`rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold ${
+              rawRowsSummary.length > 0
+                ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300'
+                : 'border-white/15 bg-white/5 text-[#94A3B8]'
+            }`}
+          >
+            {rawRowsSummary.length} fila(s) vinculada(s) al ID {user.id}
+          </span>
+        </div>
+
+        {rawRowsSummary.length === 0 ? (
+          <p className="text-xs text-[#94A3B8]">
+            No se encontraron filas en <span className="font-mono text-[#CBD5E1]">vehiculos_documentos</span> donde{' '}
+            <span className="font-mono text-[#CBD5E1]">usuario_id / user_id</span> coincida con{' '}
+            <span className="font-mono text-[#FACC15]">{user.id}</span>. Se mostrarán fotos si existen en{' '}
+            <span className="font-mono text-[#CBD5E1]">kyc-documentos/{user.id}/</span>.
+          </p>
+        ) : (
+          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+            {rawRowsSummary.map((item) => (
+              <div
+                key={item.key}
+                className="rounded-lg border border-white/10 bg-[#11192B] p-3 space-y-2"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className={`rounded border px-2 py-0.5 font-mono text-xs font-bold uppercase ${
+                        item.placa !== 'Sin placa'
+                          ? 'border-[#0B1120] bg-[#FACC15] text-[#0B1120]'
+                          : 'border-white/15 bg-white/5 text-[#94A3B8]'
+                      }`}
+                    >
+                      {item.placa}
+                    </span>
+                    <span className="rounded border border-white/10 bg-[#0B1120] px-2 py-0.5 text-[11px] font-semibold text-white">
+                      tipo_vehiculo: {item.tipoRaw} ({formatVehicleCategoryLabel(item.detectedCategory)})
+                    </span>
+                  </div>
+                  <span className="font-mono text-[10px] text-[#94A3B8]">
+                    {item.ownerBinding}
+                  </span>
+                </div>
+
+                <div className="space-y-1 border-t border-white/[0.06] pt-2">
+                  <p className="text-[10px] font-semibold uppercase tracking-wide text-[#94A3B8]">
+                    Rutas de fotos guardadas en esta fila:
+                  </p>
+                  {item.photoRoutes.length === 0 ? (
+                    <p className="font-mono text-[10px] text-[#64748B]">
+                      Sin columnas de foto registradas en esta fila
+                    </p>
+                  ) : (
+                    <div className="max-h-24 overflow-y-auto space-y-0.5 pr-1">
+                      {item.photoRoutes.map((pr) => (
+                        <p
+                          key={`${item.key}-${pr.column}`}
+                          className="font-mono text-[10px] break-all leading-relaxed"
+                        >
+                          <span className="text-[#CBD5E1]">{pr.column}:</span>{' '}
+                          <span className={pr.value ? 'text-emerald-300' : 'text-[#64748B]'}>
+                            {pr.value ? pr.value : 'null'}
+                          </span>
+                        </p>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* 3 Always-Visible Category Tabs (Moto, Carro, Taxi) */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/10 bg-[#101829] p-3.5">
         <div>
           <h4 className="text-sm font-bold text-white">
-            Vehículos registrados por categoría
+            Vehículos por categoría
           </h4>
           <p className="text-xs text-[#94A3B8]">
-            Cada tipo de vehículo mantiene su propia placa, tarjeta de propiedad y SOAT por separado.
+            Selecciona una categoría para revisar su placa, tarjeta de propiedad y SOAT por separado.
           </p>
         </div>
 
         <div
           role="tablist"
           aria-label="Categorías de vehículo del conductor"
-          className="inline-flex rounded-xl border border-white/10 bg-[#0B1120] p-1"
+          className="flex flex-wrap gap-1.5 rounded-xl border border-white/10 bg-[#0B1120] p-1.5"
         >
           {VEHICLE_TABS.map((tab) => {
             const count = groupedByCategory[tab.id].length;
@@ -494,13 +759,13 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
                   setCardRejectOpenId(null);
                   setFeedback(null);
                 }}
-                className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
+                className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-bold transition cursor-pointer whitespace-nowrap ${
                   isActive
                     ? 'bg-[#FACC15] text-[#0B1120] shadow-sm'
-                    : 'text-[#CBD5E1] hover:bg-white/[0.04] hover:text-white'
+                    : 'text-[#CBD5E1] hover:bg-white/[0.06] hover:text-white'
                 }`}
               >
-                {renderCategoryIcon(tab.id, 'h-4 w-4')}
+                <span aria-hidden="true">{tab.emoji}</span>
                 <span>{tab.label}</span>
                 <span
                   className={`rounded-md px-1.5 py-0.5 font-mono text-[11px] tabular-nums ${
@@ -547,22 +812,59 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
       )}
 
       {activeVehicles.length === 0 ? (
-        <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-white/15 bg-[#0B1120] px-6 py-10 text-center">
-          <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-white/10 bg-[#151E32] text-[#64748B]">
+        <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-white/15 bg-[#0B1120] px-6 py-8 text-center">
+          <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-white/10 bg-[#151E32] text-[#FACC15]">
             {renderCategoryIcon(activeCategory, 'h-5 w-5')}
           </div>
           <p className="mt-3 text-sm font-semibold text-white">
-            {activeTabMeta.emptyTitle}
+            {activeTabMeta.emoji} {activeTabMeta.emptyTitle}
           </p>
           <p className="mt-1 max-w-md text-xs text-[#94A3B8]">
             {activeTabMeta.emptySubtitle}
           </p>
+
+          <div className="mt-4">
+            <input
+              ref={(el) => {
+                fileInputRefs.current[`empty_${activeCategory}`] = el;
+              }}
+              type="file"
+              accept="image/*"
+              onChange={(e) =>
+                void handlePlateFileChange(
+                  `empty_${activeCategory}`,
+                  activeCategory,
+                  '',
+                  e
+                )
+              }
+              className="hidden"
+            />
+            <button
+              type="button"
+              disabled={uploadingVehicleId === `empty_${activeCategory}`}
+              onClick={() => fileInputRefs.current[`empty_${activeCategory}`]?.click()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#FACC15]/45 bg-[#FACC15]/12 px-3.5 py-2 text-xs font-semibold text-[#FACC15] transition hover:bg-[#FACC15]/22 disabled:opacity-50 cursor-pointer"
+            >
+              {uploadingVehicleId === `empty_${activeCategory}` ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  Subiendo foto de placa...
+                </>
+              ) : (
+                <>
+                  <Upload className="h-3.5 w-3.5" />
+                  Subir foto de placa para {activeTabMeta.label}
+                </>
+              )}
+            </button>
+          </div>
         </div>
       ) : (
         <div className="space-y-5">
           {activeVehicles.map((vehicle) => {
             const statusMeta = getVehicleStatusMeta(vehicle.estado_verificacion);
-            const cards = buildCardsForVehicle(vehicle);
+            const cards = buildCardsForVehicle(vehicle, activeCategoryStorage);
 
             return (
               <div
@@ -578,7 +880,7 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-sm font-bold text-white">
-                          {vehicle.tipoLabel}
+                          {activeTabMeta.emoji} {vehicle.tipoLabel}
                         </span>
                         <span
                           className={`inline-flex items-center rounded border px-2.5 py-0.5 font-mono text-xs font-bold tracking-wider uppercase ${
@@ -702,7 +1004,14 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
                               }}
                               type="file"
                               accept="image/*"
-                              onChange={(e) => void handlePlateFileChange(vehicle, e)}
+                              onChange={(e) =>
+                                void handlePlateFileChange(
+                                  vehicle.id,
+                                  vehicle.categoria,
+                                  vehicle.placa,
+                                  e
+                                )
+                              }
                               className="hidden"
                             />
                             <button
@@ -849,7 +1158,7 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
           <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/10 bg-[#151E32] px-6 py-4">
             <div className="min-w-0">
               <p className="text-[11px] font-semibold uppercase tracking-wide text-[#FACC15]">
-                {activeTabMeta.label} · {user.nombre}
+                {activeTabMeta.emoji} {activeTabMeta.label} · {user.nombre}
               </p>
               <h4 className="text-base font-bold text-white truncate">
                 {lightboxCard.title}

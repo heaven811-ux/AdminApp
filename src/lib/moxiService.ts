@@ -2657,49 +2657,48 @@ export async function fetchAllUsers(): Promise<{
       platesSet.add(user.vehiculo_placa);
     }
 
-    const isUserDriverCandidate = (u: MoxiUser): boolean => {
-      return (
-        u.rol === 'conductor' ||
-        (u.vehiculos_registrados && u.vehiculos_registrados.length > 0) ||
-        (u.vehiculo_placa && u.vehiculo_placa !== 'Sin placa') ||
-        Boolean(u.licencia_url) ||
-        Boolean(u.tarjeta_propiedad_url)
+    if (
+      matchedEntries.length === 0 &&
+      user.rol !== 'pasajero' &&
+      (user.vehiculo_placa !== 'Sin placa' ||
+        Boolean(user.placa_url) ||
+        Boolean(user.tarjeta_propiedad_url) ||
+        Boolean(user.soat_url) ||
+        Boolean(user.vehiculo_url))
+    ) {
+      const fallbackCat = detectVehicleCategoryFromRow(row, user.vehiculo_placa, [
+        user.placa_url,
+        user.tarjeta_propiedad_url,
+        user.soat_url,
+        user.vehiculo_url,
+      ]);
+      const fallbackVehicleDocs = deduplicateGalleryPhotos(combinedGallery).filter(
+        (p) =>
+          p.slotKey === 'placa' ||
+          p.slotKey === 'tarjeta_propiedad' ||
+          p.slotKey === 'soat' ||
+          p.slotKey === 'vehiculo'
       );
-    };
-
-    // Ensure all 3 vehicle categories (moto, carro, taxi) are always present for drivers so the 3 tabs appear
-    if (isUserDriverCandidate(user) && user.rol !== 'pasajero') {
-      const existingCats = new Set(vehicleRecords.map((v) => v.categoria));
-      const makeDefaultRecord = (cat: VehicleCategory, label: string): DriverVehicleRecord => ({
-        id: `default_${user.id}_${cat}`,
-        filterColumn: user.vehiculo_doc_filter_column || 'usuario_id',
-        filterValue: user.vehiculo_doc_filter_value || user.id,
-        categoria: cat,
-        tipoLabel: label,
-        placa: cat === vehicleRecords[0]?.categoria ? user.vehiculo_placa : 'Sin placa',
+      vehicleRecords.push({
+        id: `usuarios_${user.id}`,
+        filterColumn: user.id_column || 'id',
+        filterValue: user.id,
+        categoria: fallbackCat,
+        tipoLabel: formatVehicleCategoryLabel(fallbackCat),
+        placa: user.vehiculo_placa || 'Sin placa',
         marca: user.vehiculo_marca,
         modelo: user.vehiculo_modelo,
         color: user.vehiculo_color,
         anio: user.vehiculo_anio,
         estado_verificacion: user.estado_verificacion,
         motivo_rechazo: user.motivo_rechazo,
-        placa_url: cat === vehicleRecords[0]?.categoria ? user.placa_url : null,
-        tarjeta_propiedad_url: cat === vehicleRecords[0]?.categoria ? user.tarjeta_propiedad_url : null,
-        soat_url: cat === vehicleRecords[0]?.categoria ? user.soat_url : null,
-        vehiculo_url: cat === vehicleRecords[0]?.categoria ? user.vehiculo_url : null,
-        documentos: [],
-        rawRow: user.raw_vehiculo_doc || {},
+        placa_url: user.placa_url,
+        tarjeta_propiedad_url: user.tarjeta_propiedad_url,
+        soat_url: user.soat_url,
+        vehiculo_url: user.vehiculo_url,
+        documentos: fallbackVehicleDocs,
+        rawRow: row,
       });
-
-      if (!existingCats.has('moto')) {
-        vehicleRecords.push(makeDefaultRecord('moto', 'Moto'));
-      }
-      if (!existingCats.has('carro')) {
-        vehicleRecords.push(makeDefaultRecord('carro', 'Carro'));
-      }
-      if (!existingCats.has('taxi')) {
-        vehicleRecords.push(makeDefaultRecord('taxi', 'Taxi'));
-      }
     }
 
     user.vehiculos_registrados = vehicleRecords;
@@ -4552,6 +4551,149 @@ export async function resolveUserStorageKycFiles(
   return result;
 }
 
+const VEHICLE_CATEGORY_STORAGE_SPECS: Array<{
+  filename: string;
+  stem: string;
+  slotKey: KycDocumentSlotKey;
+  category: DocumentPhotoCategory;
+  label: string;
+  subtitle: string;
+}> = [
+  {
+    filename: 'plate_photo.jpg',
+    stem: 'plate_photo',
+    slotKey: 'placa',
+    category: 'vehiculo',
+    label: 'Foto de placa en vivo',
+    subtitle: 'Verificación visual de la matrícula',
+  },
+  {
+    filename: 'property_card.jpg',
+    stem: 'property_card',
+    slotKey: 'tarjeta_propiedad',
+    category: 'tarjeta_propiedad',
+    label: 'Tarjeta / Licencia de tránsito',
+    subtitle: 'Datos del vehículo y propietario',
+  },
+  {
+    filename: 'soat.jpg',
+    stem: 'soat',
+    slotKey: 'soat',
+    category: 'soat',
+    label: 'SOAT / Seguro',
+    subtitle: 'Vigencia y póliza del vehículo',
+  },
+];
+
+/**
+ * Probes Supabase Storage (`kyc-documentos`) strictly scoped to `{userId}/{category}/`
+ * (and optional root `{userId}/plate_photo.jpg` fallback when `includeRootFallback` is true)
+ * so each vehicle tab (Moto, Carro, Taxi) resolves its own Storage photos without cross-mixing.
+ */
+export async function resolveVehicleCategoryStorageFiles(
+  userId: string,
+  category: VehicleCategory,
+  includeRootFallback = false,
+  options?: { forceSign?: boolean }
+): Promise<Partial<Record<KycDocumentSlotKey, ResolvedCanonicalKycFile>>> {
+  const primaryFolder = (userId || '').trim().replace(/^\/+|\/+$/g, '');
+  if (!primaryFolder) return {};
+
+  const foldersToCheck = includeRootFallback
+    ? [`${primaryFolder}/${category}`, primaryFolder]
+    : [`${primaryFolder}/${category}`];
+
+  const result: Partial<Record<KycDocumentSlotKey, ResolvedCanonicalKycFile>> = {};
+
+  await Promise.allSettled(
+    VEHICLE_CATEGORY_STORAGE_SPECS.map(async (spec) => {
+      for (const folder of foldersToCheck) {
+        const storagePath = `${folder}/${spec.filename}`;
+        const signedUrl = await createSignedUrlIfExists(storagePath, options);
+        if (signedUrl) {
+          result[spec.slotKey] = {
+            slotKey: spec.slotKey,
+            category: spec.category,
+            label: spec.label,
+            subtitle: spec.subtitle,
+            filename: spec.filename,
+            storagePath,
+            url: signedUrl,
+          };
+          return;
+        }
+      }
+    })
+  );
+
+  // Also list `{userId}/{category}/` in case custom filenames (e.g. placa_tul63e.jpg) were stored
+  const missingSpecs = VEHICLE_CATEGORY_STORAGE_SPECS.filter(
+    (s) => !result[s.slotKey]
+  );
+  if (missingSpecs.length > 0) {
+    const supabase = getSupabaseClient();
+    const listedPaths: string[] = [];
+
+    for (const folder of foldersToCheck) {
+      try {
+        const { data, error } = await withTimeout(
+          supabase.storage
+            .from(KYC_STORAGE_BUCKET)
+            .list(folder, { limit: 100 }),
+          8000,
+          `Listado de ${KYC_STORAGE_BUCKET}/${folder}`
+        );
+        if (error || !Array.isArray(data)) continue;
+        for (const item of data) {
+          if (!item?.name || item.name.startsWith('.')) continue;
+          if (item.id === null && !IMAGE_EXTENSION_RE.test(item.name)) continue;
+          listedPaths.push(`${folder}/${item.name}`);
+        }
+      } catch {
+        // Ignore missing folders silently
+      }
+    }
+
+    await Promise.allSettled(
+      missingSpecs.map(async (spec) => {
+        const matchPath = listedPaths.find((fullPath) => {
+          const base = (fullPath.split('/').pop() || '').toLowerCase();
+          const baseStem = base.replace(/\.[^.]+$/, '');
+          if (base === spec.filename.toLowerCase() || baseStem === spec.stem) {
+            return true;
+          }
+          if (spec.slotKey === 'placa' && /(placa|plate)/i.test(base)) return true;
+          if (
+            spec.slotKey === 'tarjeta_propiedad' &&
+            /(property|tarjeta|propiedad|transito)/i.test(base)
+          ) {
+            return true;
+          }
+          if (spec.slotKey === 'soat' && /(soat|seguro|poliza)/i.test(base)) {
+            return true;
+          }
+          return false;
+        });
+        if (!matchPath) return;
+        const signedUrl = await createSignedUrlIfExists(matchPath, options);
+        if (signedUrl) {
+          result[spec.slotKey] = {
+            slotKey: spec.slotKey,
+            category: spec.category,
+            label: spec.label,
+            subtitle: spec.subtitle,
+            filename: matchPath.split('/').pop() || spec.filename,
+            storagePath: matchPath,
+            url: signedUrl,
+          };
+        }
+      })
+    );
+  }
+
+  return result;
+}
+
 /**
  * Lists files inside the user's folder(s) in Supabase Storage bucket `kyc-documentos`
  * and locates any image matching placa, plate, vehiculo, or moto.
@@ -4837,6 +4979,7 @@ export const supabaseService = {
   updateDriverLicenseExpiry,
   findUserPlatePhotoInStorage,
   resolveUserStorageKycFiles,
+  resolveVehicleCategoryStorageFiles,
   uploadDriverPlatePhoto,
   canonicalizePhotoIdentity,
   resolveKycPhotoUrl,

@@ -521,14 +521,13 @@ export function buildUserGalleryCards(
   }
 
   let cards = Array.from(byIdentity.values());
-  const hasStructuredVehicles =
-    effectiveMode === 'conductor' && (user.vehiculos_registrados?.length || 0) > 0;
+  const usesVehicleCategoryTabs = effectiveMode === 'conductor';
 
   // In passenger mode, show ONLY passenger documents (profile/selfie, selfie with ID, ID front & back)
   if (effectiveMode === 'pasajero') {
     cards = cards.filter((c) => PASSENGER_ALLOWED_SLOTS.has(c.slotKey));
-  } else if (hasStructuredVehicles) {
-    // When structured Moto/Carro/Taxi tabs are active, keep top gallery focused on personal + license docs
+  } else if (usesVehicleCategoryTabs) {
+    // Always replace loose vehicle cards with the 3 Moto/Carro/Taxi tabs; keep this grid for personal + license docs
     cards = cards.filter((c) => DRIVER_PERSONAL_AND_LICENSE_SLOTS.has(c.slotKey));
   }
 
@@ -540,7 +539,7 @@ export function buildUserGalleryCards(
     const requiredSlots =
       effectiveMode === 'pasajero'
         ? PASSENGER_CORE_SLOTS
-        : hasStructuredVehicles
+        : usesVehicleCategoryTabs
         ? DRIVER_CORE_SLOTS.filter((s) =>
             DRIVER_PERSONAL_AND_LICENSE_SLOTS.has(s.slotKey)
           )
@@ -1029,11 +1028,7 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
   };
 
   const effectiveMode: GalleryMode = mode ?? 'conductor';
-  const isPlainPassenger =
-    effectiveMode === 'pasajero' ||
-    (user.rol === 'pasajero' && !user.has_vehiculo_doc);
-  const showVehicleCategoriesSection =
-    !isPlainPassenger && (user.vehiculos_registrados?.length || 0) > 0;
+  const showVehicleCategoriesSection = effectiveMode === 'conductor';
 
   if (cards.length === 0 && !showVehicleCategoriesSection) {
     return (
@@ -1053,7 +1048,7 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
   }
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-6">
       {photoFeedback && (
         <div
           role="status"
@@ -1078,6 +1073,19 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
           >
             Ocultar
           </button>
+        </div>
+      )}
+
+      {/* Independent Vehicle Categories Section (Moto, Carro, Taxi) + vehiculos_documentos Summary — strictly hidden for passengers */}
+      {showVehicleCategoriesSection && (
+        <DriverVehicleCategories user={user} onUserPatched={onUserPatched} />
+      )}
+
+      {showVehicleCategoriesSection && cards.length > 0 && (
+        <div className="border-t border-white/10 pt-4">
+          <h4 className="mb-3 text-sm font-bold text-white">
+            Documentos personales y Licencia de conducción
+          </h4>
         </div>
       )}
 
@@ -1410,13 +1418,6 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
           );
         })}
       </div>
-
-      {/* Independent Vehicle Categories Section (Moto, Carro, Taxi) — strictly hidden for passengers */}
-      {showVehicleCategoriesSection && (
-        <div className="pt-2 border-t border-white/10">
-          <DriverVehicleCategories user={user} onUserPatched={onUserPatched} />
-        </div>
-      )}
 
       {/* Full-Screen Zoomable Lightbox with Per-Photo Approve / Deny Actions */}
       {activeLightboxPhoto && lightboxIndex !== null && (

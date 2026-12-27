@@ -174,6 +174,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </>
           )}
         </button>
+
+        <p className="text-center font-mono text-[11px] font-medium text-[#94A3B8]">
+          Versión v2.1 - MultiVehículo
+        </p>
       </div>
     </aside>
   );
