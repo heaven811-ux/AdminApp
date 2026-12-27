@@ -70,7 +70,13 @@ export const OverviewMapModule: React.FC<OverviewMapModuleProps> = ({
   );
 
   const totalDriversCount = useMemo(
-    () => users.filter((u) => u.rol === 'conductor').length,
+    () =>
+      users.filter((u) => u.rol === 'conductor' || u.has_vehiculo_doc).length,
+    [users]
+  );
+
+  const docsLinkedCount = useMemo(
+    () => users.filter((u) => u.has_vehiculo_doc).length,
     [users]
   );
 
@@ -304,8 +310,20 @@ export const OverviewMapModule: React.FC<OverviewMapModuleProps> = ({
             Panel General y Mapa en Vivo
           </h2>
           <p className="mt-1 text-sm text-[#94A3B8]">
-            Supervisión operativa de viajes en curso, vehículos disponibles y
-            estado de la red Moxi.
+            Supervisión operativa de{' '}
+            <span className="font-mono text-white tabular-nums">
+              {users.length}
+            </span>{' '}
+            usuarios registrados en{' '}
+            <span className="font-mono text-[#CBD5E1]">usuarios</span> ·{' '}
+            <span className="font-mono text-white tabular-nums">
+              {docsLinkedCount}
+            </span>{' '}
+            expedientes en{' '}
+            <span className="font-mono text-[#CBD5E1]">
+              vehiculos_documentos
+            </span>
+            .
           </p>
         </div>
 

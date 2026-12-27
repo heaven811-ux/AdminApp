@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Eye,
   Loader2,
+  Pencil,
   Search,
   ShieldAlert,
   ShieldCheck,
@@ -16,6 +17,7 @@ import {
 import {
   approveDriverAccount,
   rejectDriverAccount,
+  saveUserAndDocsChanges,
   unblockUserWithResetRating,
 } from '../lib/moxiService';
 import {
@@ -23,11 +25,14 @@ import {
   UserDocumentsGallery,
   buildUserGalleryCards,
 } from './UserDocumentsGallery';
+import { UserDetailEditor } from './UserDetailEditor';
 import {
   formatRoleLabel,
   getTrustTier,
+  isTeamRole,
   type MoxiUser,
   type TrustTier,
+  type UserDetailsUpdatePayload,
 } from '../types/moxi';
 
 interface ModerationModuleProps {
@@ -36,7 +41,7 @@ interface ModerationModuleProps {
   onUserUpdated: (userId: string, patch: Partial<MoxiUser>) => void;
 }
 
-type RoleFilter = 'all' | 'conductor' | 'pasajero';
+type RoleFilter = 'all' | 'conductor' | 'pasajero' | 'equipo';
 type TierFilter = 'all' | TrustTier;
 
 export const ModerationModule: React.FC<ModerationModuleProps> = ({
@@ -49,6 +54,8 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
   const [tierFilter, setTierFilter] = useState<TierFilter>('all');
   const [unblockingId, setUnblockingId] = useState<string | null>(null);
   const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
+  const [editModeOpen, setEditModeOpen] = useState(false);
+  const [savingEdits, setSavingEdits] = useState(false);
   const [detailActionLoading, setDetailActionLoading] = useState<
     'approve' | 'reject' | null
   >(null);
@@ -59,18 +66,12 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
     text: string;
   } | null>(null);
 
-  // Focus on operational users (drivers & passengers)
-  const operationalUsers = useMemo(
-    () =>
-      users.filter((u) => u.rol === 'conductor' || u.rol === 'pasajero'),
-    [users]
-  );
-
   const selectedUser = useMemo(
     () => users.find((u) => u.id === selectedUserId) || null,
     [users, selectedUserId]
   );
 
+  // Include ALL users returned from Supabase usuarios (never hide rows by default)
   const tierCounts = useMemo(() => {
     const counts: Record<TrustTier, number> = {
       confiable: 0,
@@ -78,17 +79,22 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
       precaucion: 0,
       bloqueado: 0,
     };
-    operationalUsers.forEach((u) => {
+    users.forEach((u) => {
       const meta = getTrustTier(u.calificacion, u.bloqueado);
       counts[meta.tier] += 1;
     });
     return counts;
-  }, [operationalUsers]);
+  }, [users]);
 
   const filteredUsers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return operationalUsers.filter((u) => {
-      if (roleFilter !== 'all' && u.rol !== roleFilter) return false;
+    return users.filter((u) => {
+      if (roleFilter === 'equipo') {
+        if (!isTeamRole(u.rol)) return false;
+      } else if (roleFilter !== 'all' && u.rol !== roleFilter) {
+        return false;
+      }
+
       const meta = getTrustTier(u.calificacion, u.bloqueado);
       if (tierFilter !== 'all' && meta.tier !== tierFilter) return false;
 
@@ -98,10 +104,11 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
         u.email.toLowerCase().includes(q) ||
         u.telefono.toLowerCase().includes(q) ||
         u.vehiculo_placa.toLowerCase().includes(q) ||
+        u.rol.toLowerCase().includes(q) ||
         u.id.toLowerCase().includes(q)
       );
     });
-  }, [operationalUsers, roleFilter, tierFilter, searchQuery]);
+  }, [users, roleFilter, tierFilter, searchQuery]);
 
   const handleUnblock = async (user: MoxiUser) => {
     setFeedback(null);
@@ -141,7 +148,7 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
       setRejectComposerOpen(false);
       setFeedback({
         type: 'success',
-        text: `${user.nombre} ha sido aprobado correctamente.`,
+        text: `${user.nombre} ha sido aprobado correctamente en usuarios y vehiculos_documentos.`,
       });
     } catch (err) {
       setFeedback({
@@ -192,9 +199,43 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
     }
   };
 
+  const handleSaveEdits = async (
+    user: MoxiUser,
+    payload: UserDetailsUpdatePayload
+  ) => {
+    setFeedback(null);
+    setSavingEdits(true);
+    try {
+      const { updatedUser, updatedTables } = await saveUserAndDocsChanges(
+        user,
+        payload
+      );
+      onUserUpdated(user.id, updatedUser);
+      setEditModeOpen(false);
+      setFeedback({
+        type: 'success',
+        text:
+          updatedTables.length > 0
+            ? `Cambios de ${updatedUser.nombre} guardados en ${updatedTables.join(' y ')}.`
+            : `Vista actualizada para ${updatedUser.nombre} (no se detectaron columnas editables coincidentes en Supabase).`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? `No se pudieron guardar los cambios: ${err.message}`
+            : 'Error al guardar cambios.',
+      });
+    } finally {
+      setSavingEdits(false);
+    }
+  };
+
   const openUserDetail = (userId: string) => {
     setSelectedUserId(userId);
     setRejectComposerOpen(false);
+    setEditModeOpen(false);
     setRejectionReason('');
   };
 
@@ -205,8 +246,12 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
           Moderación y Semáforo de Usuarios
         </h2>
         <p className="mt-1 text-sm text-[#94A3B8]">
-          Control de confiabilidad para conductores y pasajeros, inspección de
-          fotografías/documentos y desbloqueo de cuentas.
+          Todos los registros de{' '}
+          <span className="font-mono text-[#CBD5E1]">usuarios</span> cruzados
+          con{' '}
+          <span className="font-mono text-[#CBD5E1]">vehiculos_documentos</span>
+          : semáforo de confiabilidad, galería de documentos, edición y
+          desbloqueo.
         </p>
       </div>
 
@@ -368,9 +413,10 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
           <div className="flex items-center rounded-lg border border-white/10 bg-[#0B1120] p-1">
             {(
               [
-                { id: 'all', label: 'Todos los roles' },
+                { id: 'all', label: `Todos (${users.length})` },
                 { id: 'conductor', label: 'Conductores' },
                 { id: 'pasajero', label: 'Pasajeros' },
+                { id: 'equipo', label: 'Equipo' },
               ] as const
             ).map((tab) => (
               <button
@@ -421,7 +467,7 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
             </thead>
             <tbody className="divide-y divide-white/[0.06]">
               {loading && users.length === 0 ? (
-                Array.from({ length: 6 }).map((_, idx) => (
+                Array.from({ length: 4 }).map((_, idx) => (
                   <tr key={idx} className="animate-pulse">
                     <td className="px-5 py-4">
                       <div className="h-4 w-44 rounded bg-white/10" />
@@ -452,7 +498,9 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
                     colSpan={7}
                     className="px-6 py-12 text-center text-sm text-[#94A3B8]"
                   >
-                    No se encontraron usuarios con los filtros actuales.
+                    {users.length === 0
+                      ? 'La consulta a la tabla "usuarios" devolvió 0 registros. Verifica en Supabase que existan políticas RLS de SELECT para tu sesión autenticada.'
+                      : 'No se encontraron usuarios con los filtros actuales.'}
                   </td>
                 </tr>
               ) : (
@@ -474,9 +522,9 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
                     >
                       <td className="px-5 py-3.5">
                         <div className="flex items-center gap-3">
-                          {u.avatar_url ? (
+                          {u.avatar_url || u.selfie_url ? (
                             <img
-                              src={u.avatar_url}
+                              src={u.avatar_url || u.selfie_url || ''}
                               alt={u.nombre}
                               referrerPolicy="no-referrer"
                               className="h-9 w-9 shrink-0 rounded-lg border border-white/10 object-cover bg-[#0B1120]"
@@ -492,8 +540,7 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
                             </p>
                             <p className="mt-0.5 text-xs text-[#94A3B8] truncate">
                               {u.email || 'Sin correo'} · {u.telefono}
-                              {u.rol === 'conductor' &&
-                              u.vehiculo_placa !== 'Sin placa'
+                              {u.vehiculo_placa !== 'Sin placa'
                                 ? ` · Placa ${u.vehiculo_placa}`
                                 : ''}
                             </p>
@@ -596,11 +643,11 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
         </div>
 
         {filteredUsers.length > 0 && (
-          <div className="flex items-center justify-between border-t border-white/10 bg-[#0E1629] px-5 py-3 text-xs text-[#94A3B8]">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/10 bg-[#0E1629] px-5 py-3 text-xs text-[#94A3B8]">
             <span className="tabular-nums">
-              Mostrando {filteredUsers.length} de {operationalUsers.length}{' '}
-              usuarios · Haz clic en cualquier fila para ver sus fotos y
-              documentos
+              Mostrando {filteredUsers.length} de {users.length} usuarios en{' '}
+              <span className="font-mono text-[#CBD5E1]">usuarios</span> · Haz
+              clic en cualquier fila para ver, editar o aprobar su expediente
             </span>
             <span className="inline-flex items-center gap-1.5">
               <UserX className="h-3.5 w-3.5 text-red-400" />
@@ -611,7 +658,7 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
         )}
       </div>
 
-      {/* User Detail Modal with Full Photo/Document Gallery & Direct Approve/Reject */}
+      {/* User Detail Modal with Full Photo/Document Gallery, Editor & Approve/Reject/Unblock */}
       {selectedUser && (
         <div
           role="dialog"
@@ -619,13 +666,15 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
           aria-label={`Expediente de ${selectedUser.nombre}`}
           className="fixed inset-0 z-40 flex items-center justify-center bg-[#0B1120]/85 p-4 backdrop-blur-sm"
         >
-          <div className="flex max-h-[90vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#151E32] shadow-2xl">
+          <div className="flex max-h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#151E32] shadow-2xl">
             {/* Modal Header */}
             <div className="flex flex-wrap items-start justify-between gap-4 border-b border-white/10 bg-[#0E1629] px-6 py-5">
               <div className="flex items-start gap-4">
-                {selectedUser.avatar_url ? (
+                {selectedUser.avatar_url || selectedUser.selfie_url ? (
                   <img
-                    src={selectedUser.avatar_url}
+                    src={
+                      selectedUser.avatar_url || selectedUser.selfie_url || ''
+                    }
                     alt={selectedUser.nombre}
                     referrerPolicy="no-referrer"
                     className="h-14 w-14 shrink-0 rounded-xl border border-white/15 object-cover bg-[#0B1120]"
@@ -666,7 +715,7 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
                   <p className="text-xs text-[#94A3B8]">
                     {selectedUser.email || 'Sin correo'} ·{' '}
                     {selectedUser.telefono}
-                    {selectedUser.rol === 'conductor' ||
+                    {selectedUser.vehiculo_marca ||
                     selectedUser.vehiculo_placa !== 'Sin placa'
                       ? ` · ${selectedUser.vehiculo_marca || 'Vehículo'} ${
                           selectedUser.vehiculo_modelo
@@ -675,18 +724,37 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
                   </p>
 
                   <p className="text-xs text-[#94A3B8]">
-                    Estado de verificación:{' '}
+                    Estado:{' '}
                     <span className="font-semibold text-white">
                       {selectedUser.estado_verificacion}
                     </span>
+                    {selectedUser.has_vehiculo_doc
+                      ? ' · Vinculado a vehiculos_documentos'
+                      : ' · Solo tabla usuarios'}
                     {selectedUser.motivo_rechazo
-                      ? ` · Motivo anterior: ${selectedUser.motivo_rechazo}`
+                      ? ` · Motivo: ${selectedUser.motivo_rechazo}`
                       : ''}
                   </p>
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditModeOpen((prev) => !prev);
+                    setRejectComposerOpen(false);
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-semibold transition cursor-pointer ${
+                    editModeOpen
+                      ? 'border-[#FACC15] bg-[#FACC15]/15 text-[#FACC15]'
+                      : 'border-white/15 bg-[#151E32] text-[#CBD5E1] hover:border-[#FACC15]/50 hover:text-white'
+                  }`}
+                >
+                  <Pencil className="h-3.5 w-3.5" />
+                  Editar datos
+                </button>
+
                 {(selectedUser.bloqueado || selectedUser.calificacion <= 1.4) && (
                   <button
                     type="button"
@@ -705,12 +773,15 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => setRejectComposerOpen((prev) => !prev)}
+                  onClick={() => {
+                    setRejectComposerOpen((prev) => !prev);
+                    setEditModeOpen(false);
+                  }}
                   disabled={detailActionLoading !== null}
                   className="inline-flex items-center gap-1.5 rounded-xl border border-red-500/40 bg-red-500/10 px-3.5 py-2 text-xs font-semibold text-red-300 transition hover:bg-red-500/20 disabled:opacity-50 cursor-pointer"
                 >
                   <XCircle className="h-4 w-4" />
-                  Rechazar con motivo
+                  Rechazar
                 </button>
 
                 <button
@@ -745,6 +816,15 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
 
             {/* Modal Body */}
             <div className="flex-1 overflow-y-auto p-6 space-y-5">
+              {editModeOpen && (
+                <UserDetailEditor
+                  user={selectedUser}
+                  saving={savingEdits}
+                  onSave={(payload) => handleSaveEdits(selectedUser, payload)}
+                  onCancel={() => setEditModeOpen(false)}
+                />
+              )}
+
               {rejectComposerOpen && (
                 <form
                   onSubmit={(e) => {
@@ -808,11 +888,14 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
 
               <div>
                 <h4 className="mb-3 text-sm font-semibold text-white">
-                  Galería de fotografías y documentos del usuario
+                  Galería completa de fotografías y documentos
                 </h4>
                 <UserDocumentsGallery
                   user={selectedUser}
-                  showMissingDriverSlots={selectedUser.rol === 'conductor'}
+                  showMissingDriverSlots={
+                    selectedUser.rol === 'conductor' ||
+                    selectedUser.has_vehiculo_doc
+                  }
                   onApprove={() => handleApproveUser(selectedUser)}
                   onRejectWithReason={(reason) =>
                     handleRejectUser(selectedUser, reason)

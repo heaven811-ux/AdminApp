@@ -1,0 +1,446 @@
+import React, { useEffect, useState } from 'react';
+import { CheckCircle2, Loader2, Save, X } from 'lucide-react';
+import type {
+  MoxiUser,
+  UserDetailsUpdatePayload,
+  UserRole,
+  VerificationStatus,
+} from '../types/moxi';
+
+interface UserDetailEditorProps {
+  user: MoxiUser;
+  saving: boolean;
+  onSave: (payload: UserDetailsUpdatePayload) => Promise<void>;
+  onCancel: () => void;
+}
+
+export const UserDetailEditor: React.FC<UserDetailEditorProps> = ({
+  user,
+  saving,
+  onSave,
+  onCancel,
+}) => {
+  const [nombre, setNombre] = useState(user.nombre);
+  const [email, setEmail] = useState(user.email);
+  const [telefono, setTelefono] = useState(
+    user.telefono === 'No registrado' ? '' : user.telefono
+  );
+  const [rol, setRol] = useState<UserRole>(user.rol);
+  const [calificacion, setCalificacion] = useState(String(user.calificacion));
+  const [bloqueado, setBloqueado] = useState(user.bloqueado);
+  const [estadoVerificacion, setEstadoVerificacion] =
+    useState<VerificationStatus>(user.estado_verificacion);
+  const [motivoRechazo, setMotivoRechazo] = useState(user.motivo_rechazo || '');
+
+  const [vehiculoMarca, setVehiculoMarca] = useState(user.vehiculo_marca);
+  const [vehiculoModelo, setVehiculoModelo] = useState(user.vehiculo_modelo);
+  const [vehiculoPlaca, setVehiculoPlaca] = useState(
+    user.vehiculo_placa === 'Sin placa' ? '' : user.vehiculo_placa
+  );
+  const [vehiculoColor, setVehiculoColor] = useState(user.vehiculo_color);
+  const [vehiculoTipo, setVehiculoTipo] = useState(user.vehiculo_tipo);
+  const [vehiculoAnio, setVehiculoAnio] = useState(user.vehiculo_anio);
+
+  const [avatarUrl, setAvatarUrl] = useState(user.avatar_url || '');
+  const [selfieUrl, setSelfieUrl] = useState(user.selfie_url || '');
+  const [vehiculoUrl, setVehiculoUrl] = useState(user.vehiculo_url || '');
+  const [licenciaUrl, setLicenciaUrl] = useState(user.licencia_url || '');
+  const [licenciaReversoUrl, setLicenciaReversoUrl] = useState(
+    user.licencia_reverso_url || ''
+  );
+  const [tarjetaUrl, setTarjetaUrl] = useState(
+    user.tarjeta_propiedad_url || ''
+  );
+  const [soatUrl, setSoatUrl] = useState(user.soat_url || '');
+  const [cedulaUrl, setCedulaUrl] = useState(user.cedula_url || '');
+
+  useEffect(() => {
+    setNombre(user.nombre);
+    setEmail(user.email);
+    setTelefono(user.telefono === 'No registrado' ? '' : user.telefono);
+    setRol(user.rol);
+    setCalificacion(String(user.calificacion));
+    setBloqueado(user.bloqueado);
+    setEstadoVerificacion(user.estado_verificacion);
+    setMotivoRechazo(user.motivo_rechazo || '');
+    setVehiculoMarca(user.vehiculo_marca);
+    setVehiculoModelo(user.vehiculo_modelo);
+    setVehiculoPlaca(
+      user.vehiculo_placa === 'Sin placa' ? '' : user.vehiculo_placa
+    );
+    setVehiculoColor(user.vehiculo_color);
+    setVehiculoTipo(user.vehiculo_tipo);
+    setVehiculoAnio(user.vehiculo_anio);
+    setAvatarUrl(user.avatar_url || '');
+    setSelfieUrl(user.selfie_url || '');
+    setVehiculoUrl(user.vehiculo_url || '');
+    setLicenciaUrl(user.licencia_url || '');
+    setLicenciaReversoUrl(user.licencia_reverso_url || '');
+    setTarjetaUrl(user.tarjeta_propiedad_url || '');
+    setSoatUrl(user.soat_url || '');
+    setCedulaUrl(user.cedula_url || '');
+  }, [user]);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsedScore = Number(calificacion.replace(',', '.'));
+    const safeScore = Number.isFinite(parsedScore)
+      ? Math.min(5, Math.max(0, parsedScore))
+      : user.calificacion;
+
+    const cleanOrNull = (val: string) => {
+      const t = val.trim();
+      return t.length > 0 ? t : null;
+    };
+
+    await onSave({
+      nombre: nombre.trim() || user.nombre,
+      email: email.trim(),
+      telefono: telefono.trim(),
+      rol,
+      calificacion: Math.round(safeScore * 10) / 10,
+      bloqueado,
+      estado_verificacion: estadoVerificacion,
+      motivo_rechazo: cleanOrNull(motivoRechazo),
+      vehiculo_marca: vehiculoMarca.trim(),
+      vehiculo_modelo: vehiculoModelo.trim(),
+      vehiculo_placa: vehiculoPlaca.trim(),
+      vehiculo_color: vehiculoColor.trim(),
+      vehiculo_tipo: vehiculoTipo.trim(),
+      vehiculo_anio: vehiculoAnio.trim(),
+      avatar_url: cleanOrNull(avatarUrl),
+      selfie_url: cleanOrNull(selfieUrl),
+      licencia_url: cleanOrNull(licenciaUrl),
+      licencia_reverso_url: cleanOrNull(licenciaReversoUrl),
+      soat_url: cleanOrNull(soatUrl),
+      tarjeta_propiedad_url: cleanOrNull(tarjetaUrl),
+      vehiculo_url: cleanOrNull(vehiculoUrl),
+      cedula_url: cleanOrNull(cedulaUrl),
+    });
+  };
+
+  return (
+    <form
+      onSubmit={(e) => void handleSubmit(e)}
+      className="space-y-5 rounded-xl border border-[#FACC15]/35 bg-[#0B1120] p-5"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
+        <div>
+          <h4 className="text-sm font-semibold text-[#FACC15]">
+            Editar datos y documentos del usuario
+          </h4>
+          <p className="mt-0.5 text-xs text-[#94A3B8]">
+            Los cambios se guardan directamente en las columnas existentes de{' '}
+            <span className="font-mono text-[#CBD5E1]">usuarios</span>
+            {user.has_vehiculo_doc ? (
+              <>
+                {' '}
+                y{' '}
+                <span className="font-mono text-[#CBD5E1]">
+                  vehiculos_documentos
+                </span>
+              </>
+            ) : null}
+            .
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={onCancel}
+          className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#151E32] px-3 py-1.5 text-xs text-[#CBD5E1] hover:text-white cursor-pointer"
+        >
+          <X className="h-3.5 w-3.5" />
+          Cancelar
+        </button>
+      </div>
+
+      {/* Personal & Account Data */}
+      <div className="space-y-3">
+        <p className="text-xs font-semibold uppercase tracking-wide text-[#94A3B8]">
+          Información de la cuenta
+        </p>
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">Nombre completo</span>
+            <input
+              type="text"
+              value={nombre}
+              onChange={(e) => setNombre(e.target.value)}
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 text-sm text-white outline-none focus:border-[#FACC15]"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">Correo electrónico</span>
+            <input
+              type="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 text-sm text-white outline-none focus:border-[#FACC15]"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">Teléfono</span>
+            <input
+              type="text"
+              value={telefono}
+              onChange={(e) => setTelefono(e.target.value)}
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 text-sm text-white outline-none focus:border-[#FACC15]"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">Rol</span>
+            <select
+              value={rol}
+              onChange={(e) => setRol(e.target.value as UserRole)}
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 text-sm text-white outline-none focus:border-[#FACC15]"
+            >
+              <option value="pasajero">Pasajero</option>
+              <option value="conductor">Conductor</option>
+              <option value="moderador">Moderador</option>
+              <option value="coordinador">Coordinador</option>
+              <option value="admin">Administrador</option>
+            </select>
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">Calificación (0.0 – 5.0 ★)</span>
+            <input
+              type="number"
+              min="0"
+              max="5"
+              step="0.1"
+              value={calificacion}
+              onChange={(e) => setCalificacion(e.target.value)}
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 font-mono text-sm text-white outline-none focus:border-[#FACC15]"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">Estado de verificación</span>
+            <select
+              value={estadoVerificacion}
+              onChange={(e) =>
+                setEstadoVerificacion(e.target.value as VerificationStatus)
+              }
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 text-sm text-white outline-none focus:border-[#FACC15]"
+            >
+              <option value="pendiente">Pendiente</option>
+              <option value="en_revision">En revisión</option>
+              <option value="aprobado">Aprobado</option>
+              <option value="rechazado">Rechazado</option>
+            </select>
+          </label>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-[1fr_auto] items-center">
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">
+              Motivo de rechazo / Observaciones
+            </span>
+            <input
+              type="text"
+              value={motivoRechazo}
+              onChange={(e) => setMotivoRechazo(e.target.value)}
+              placeholder="Opcional: nota interna o motivo de rechazo"
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 text-sm text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
+            />
+          </label>
+
+          <label className="mt-4 inline-flex items-center gap-2.5 rounded-lg border border-white/10 bg-[#151E32] px-3.5 py-2.5 text-xs font-medium text-white cursor-pointer">
+            <input
+              type="checkbox"
+              checked={bloqueado}
+              onChange={(e) => setBloqueado(e.target.checked)}
+              className="h-4 w-4 accent-[#FACC15]"
+            />
+            Cuenta bloqueada
+          </label>
+        </div>
+      </div>
+
+      {/* Vehicle Info */}
+      <div className="space-y-3 border-t border-white/10 pt-4">
+        <p className="text-xs font-semibold uppercase tracking-wide text-[#94A3B8]">
+          Datos del vehículo
+        </p>
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">Marca</span>
+            <input
+              type="text"
+              value={vehiculoMarca}
+              onChange={(e) => setVehiculoMarca(e.target.value)}
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 text-sm text-white outline-none focus:border-[#FACC15]"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">Modelo / Línea</span>
+            <input
+              type="text"
+              value={vehiculoModelo}
+              onChange={(e) => setVehiculoModelo(e.target.value)}
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 text-sm text-white outline-none focus:border-[#FACC15]"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">Placa</span>
+            <input
+              type="text"
+              value={vehiculoPlaca}
+              onChange={(e) => setVehiculoPlaca(e.target.value.toUpperCase())}
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 font-mono text-sm text-white uppercase outline-none focus:border-[#FACC15]"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">Color</span>
+            <input
+              type="text"
+              value={vehiculoColor}
+              onChange={(e) => setVehiculoColor(e.target.value)}
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 text-sm text-white outline-none focus:border-[#FACC15]"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">Tipo (Auto / Moto)</span>
+            <input
+              type="text"
+              value={vehiculoTipo}
+              onChange={(e) => setVehiculoTipo(e.target.value)}
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 text-sm text-white outline-none focus:border-[#FACC15]"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">Año</span>
+            <input
+              type="text"
+              value={vehiculoAnio}
+              onChange={(e) => setVehiculoAnio(e.target.value)}
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 font-mono text-sm text-white outline-none focus:border-[#FACC15]"
+            />
+          </label>
+        </div>
+      </div>
+
+      {/* Document & Photo URLs */}
+      <div className="space-y-3 border-t border-white/10 pt-4">
+        <p className="text-xs font-semibold uppercase tracking-wide text-[#94A3B8]">
+          Enlaces de fotos y documentos
+        </p>
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">Foto de perfil (URL)</span>
+            <input
+              type="url"
+              value={avatarUrl}
+              onChange={(e) => setAvatarUrl(e.target.value)}
+              placeholder="https://..."
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 font-mono text-xs text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">Selfie de verificación (URL)</span>
+            <input
+              type="url"
+              value={selfieUrl}
+              onChange={(e) => setSelfieUrl(e.target.value)}
+              placeholder="https://..."
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 font-mono text-xs text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">Foto del vehículo / placa (URL)</span>
+            <input
+              type="url"
+              value={vehiculoUrl}
+              onChange={(e) => setVehiculoUrl(e.target.value)}
+              placeholder="https://..."
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 font-mono text-xs text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">Licencia frente (URL)</span>
+            <input
+              type="url"
+              value={licenciaUrl}
+              onChange={(e) => setLicenciaUrl(e.target.value)}
+              placeholder="https://..."
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 font-mono text-xs text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">Licencia respaldo (URL)</span>
+            <input
+              type="url"
+              value={licenciaReversoUrl}
+              onChange={(e) => setLicenciaReversoUrl(e.target.value)}
+              placeholder="https://..."
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 font-mono text-xs text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">Tarjeta de propiedad (URL)</span>
+            <input
+              type="url"
+              value={tarjetaUrl}
+              onChange={(e) => setTarjetaUrl(e.target.value)}
+              placeholder="https://..."
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 font-mono text-xs text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">SOAT / Seguro (URL)</span>
+            <input
+              type="url"
+              value={soatUrl}
+              onChange={(e) => setSoatUrl(e.target.value)}
+              placeholder="https://..."
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 font-mono text-xs text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">Cédula / Identidad (URL)</span>
+            <input
+              type="url"
+              value={cedulaUrl}
+              onChange={(e) => setCedulaUrl(e.target.value)}
+              placeholder="https://..."
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 font-mono text-xs text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
+            />
+          </label>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-4">
+        <span className="inline-flex items-center gap-1.5 text-xs text-[#94A3B8]">
+          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+          ID: <span className="font-mono text-[#CBD5E1]">{user.id}</span>
+        </span>
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={onCancel}
+            disabled={saving}
+            className="rounded-lg border border-white/10 bg-[#151E32] px-4 py-2 text-xs font-medium text-[#CBD5E1] hover:text-white disabled:opacity-50 cursor-pointer"
+          >
+            Cancelar
+          </button>
+          <button
+            type="submit"
+            disabled={saving}
+            className="inline-flex items-center gap-2 rounded-lg bg-[#FACC15] px-5 py-2 text-xs font-semibold text-[#0B1120] transition hover:bg-[#FDE047] disabled:opacity-60 cursor-pointer"
+          >
+            {saving ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                Guardando cambios...
+              </>
+            ) : (
+              <>
+                <Save className="h-3.5 w-3.5" />
+                Guardar cambios
+              </>
+            )}
+          </button>
+        </div>
+      </div>
+    </form>
+  );
+};

@@ -33,6 +33,10 @@ export interface UserDocumentPhoto {
 
 export interface MoxiUser {
   id: string;
+  id_column: string;
+  has_vehiculo_doc: boolean;
+  vehiculo_doc_filter_column: string | null;
+  vehiculo_doc_filter_value: string | null;
   nombre: string;
   email: string;
   telefono: string;
@@ -48,7 +52,10 @@ export interface MoxiUser {
   vehiculo_modelo: string;
   vehiculo_placa: string;
   vehiculo_color: string;
+  vehiculo_tipo: string;
+  vehiculo_anio: string;
   avatar_url: string | null;
+  selfie_url: string | null;
   licencia_url: string | null;
   licencia_reverso_url: string | null;
   soat_url: string | null;
@@ -58,6 +65,33 @@ export interface MoxiUser {
   documentos_galeria: UserDocumentPhoto[];
   total_viajes: number;
   created_at: string;
+  raw_usuario: Record<string, unknown>;
+  raw_vehiculo_doc: Record<string, unknown> | null;
+}
+
+export interface UserDetailsUpdatePayload {
+  nombre: string;
+  email: string;
+  telefono: string;
+  rol: UserRole;
+  calificacion: number;
+  bloqueado: boolean;
+  estado_verificacion: VerificationStatus;
+  motivo_rechazo: string | null;
+  vehiculo_marca: string;
+  vehiculo_modelo: string;
+  vehiculo_placa: string;
+  vehiculo_color: string;
+  vehiculo_tipo: string;
+  vehiculo_anio: string;
+  avatar_url: string | null;
+  selfie_url: string | null;
+  licencia_url: string | null;
+  licencia_reverso_url: string | null;
+  soat_url: string | null;
+  tarjeta_propiedad_url: string | null;
+  vehiculo_url: string | null;
+  cedula_url: string | null;
 }
 
 export interface MoxiTrip {

@@ -91,9 +91,16 @@ export function buildUserGalleryCards(
     {
       url: user.avatar_url,
       category: 'perfil',
-      title: 'Foto de perfil / Selfie de verificación',
-      subtitle: 'Identidad del usuario',
+      title: 'Foto de perfil',
+      subtitle: 'Imagen principal de la cuenta',
       fieldKey: 'avatar_url',
+    },
+    {
+      url: user.selfie_url,
+      category: 'perfil',
+      title: 'Selfie de verificación',
+      subtitle: 'Identidad facial registrada',
+      fieldKey: 'selfie_url',
     },
     {
       url: user.vehiculo_url,

@@ -211,7 +211,8 @@ export const TeamManagementModule: React.FC<TeamManagementModuleProps> = ({
                 Miembros del Equipo Autorizado
               </h3>
               <p className="text-xs text-[#94A3B8]">
-                {teamMembers.length} integrantes con acceso al panel
+                {teamMembers.length} integrantes con acceso al panel ·{' '}
+                {users.length} usuarios registrados en total
               </p>
             </div>
             <ShieldCheck className="h-5 w-5 text-[#FACC15]" />
