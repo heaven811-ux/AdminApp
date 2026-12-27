@@ -557,9 +557,13 @@ export async function resolveKycPhotoUrl(
   };
 }
 
+const DATE_ONLY_VALUE_RE = /^\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[T\s].*)?$/;
+const EMAIL_VALUE_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 function resolveCandidateImageUrl(
   rawValue: string,
-  fieldKey: string
+  fieldKey: string,
+  sourceTable: string = USERS_TABLE
 ): { url: string; rawPath: string } | null {
   const trimmed = rawValue.trim();
   if (!trimmed || NON_IMAGE_VALUE_RE.test(trimmed)) {
@@ -589,18 +593,58 @@ function resolveCandidateImageUrl(
     };
   }
 
-  // Explicitly skip non-image metadata columns unless value has an image extension + slash
-  if (NON_IMAGE_FIELD_RE.test(fieldKey) && !IMAGE_EXTENSION_RE.test(trimmed)) {
+  // Skip obvious non-image strings (emails, ISO dates, timestamps)
+  if (EMAIL_VALUE_RE.test(trimmed) || DATE_ONLY_VALUE_RE.test(trimmed)) {
+    return null;
+  }
+
+  const isVehicleDocsTable = sourceTable === VEHICLE_DOCS_TABLE;
+  const hasExplicitBucketPrefix = new RegExp(`^/?${KYC_STORAGE_BUCKET}/`, 'i').test(trimmed);
+  const hasStorageSlashPath =
+    /^[a-z0-9_.-]+(?:\/[a-z0-9_.,@%&+=()-]+)+$/i.test(trimmed) &&
+    !trimmed.includes(' ') &&
+    !trimmed.includes('@');
+  const hasImageExtension = IMAGE_EXTENSION_RE.test(trimmed);
+
+  // In vehiculos_documentos, accept any column name whose value is a Storage path or image file
+  if (isVehicleDocsTable) {
+    if (
+      hasExplicitBucketPrefix ||
+      hasImageExtension ||
+      trimmed.includes('/storage/') ||
+      hasStorageSlashPath
+    ) {
+      const cleanPath =
+        extractKycStoragePath(trimmed) || trimmed.replace(/^\/+/, '');
+      const cacheKey = `${KYC_STORAGE_BUCKET}:${cleanPath}`;
+      const cached = signedUrlCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now() && cached.url) {
+        return { url: cached.url, rawPath: trimmed };
+      }
+
+      const publicPreview = baseUrl
+        ? `${baseUrl}/storage/v1/object/public/${KYC_STORAGE_BUCKET}/${cleanPath}`
+        : trimmed;
+      return { url: publicPreview, rawPath: trimmed };
+    }
+    return null;
+  }
+
+  // For usuarios, skip metadata columns unless value has an explicit image extension or bucket prefix
+  if (
+    NON_IMAGE_FIELD_RE.test(fieldKey) &&
+    !hasImageExtension &&
+    !hasExplicitBucketPrefix
+  ) {
     return null;
   }
 
   const looksLikeKycPath =
-    new RegExp(`^/?${KYC_STORAGE_BUCKET}/`, 'i').test(trimmed) ||
+    hasExplicitBucketPrefix ||
     (IMAGE_FIELD_HINT_RE.test(fieldKey) &&
-      (IMAGE_EXTENSION_RE.test(trimmed) ||
+      (hasImageExtension ||
         trimmed.includes('/storage/') ||
-        (/^[a-z0-9_.-]+\/[a-z0-9_./-]+$/i.test(trimmed) &&
-          !trimmed.includes(' '))));
+        hasStorageSlashPath));
 
   if (looksLikeKycPath) {
     const cleanPath =
@@ -640,11 +684,14 @@ function classifyDocumentField(fieldKey: string): {
   const isFront = /(frente|frontal|front|anverso|delantera|cara)/i.test(k);
 
   if (/(selfie|rostro|face|biometr|verificacion_facial)/i.test(k)) {
+    const hasCedula = /(cedula|dni|identidad|doc)/i.test(k);
     return {
       category: 'perfil',
       slotKey: 'selfie',
-      label: 'Selfie de verificación',
-      subtitle: 'Identidad facial registrada',
+      label: hasCedula ? 'Selfie con cédula' : 'Selfie de verificación',
+      subtitle: hasCedula
+        ? 'Rostro sosteniendo documento de identidad'
+        : 'Identidad facial registrada',
     };
   }
 
@@ -972,7 +1019,7 @@ function collectImagesFromValue(
       }
     }
 
-    const resolved = resolveCandidateImageUrl(trimmed, fieldKey);
+    const resolved = resolveCandidateImageUrl(trimmed, fieldKey, sourceTable);
     if (resolved) {
       const meta = classifyDocumentField(fieldKey);
       out.push({
@@ -1731,51 +1778,150 @@ export async function fetchAllUsers(): Promise<{
     }
   }
 
-  // Index vehiculos_documentos rows by usuario_id, user_id, conductor_id, id_usuario, id, or email
-  const docsByOwnerKey = new Map<string, Array<{ filterColumn: string; filterValue: string; row: RawRow }>>();
-  vehicleDocRefMap.clear();
+  const normalizeMatchText = (value: unknown): string =>
+    asString(value, '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/\s+/g, ' ')
+      .trim();
 
-  for (const dRow of docRows) {
+  const normalizePhoneDigits = (value: unknown): string => {
+    const digits = asString(value, '').replace(/\D/g, '');
+    return digits.length >= 7 ? digits : '';
+  };
+
+  const normalizePlateKey = (value: unknown): string =>
+    asString(value, '')
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '');
+
+  const DOC_OWNER_ID_COLS = [
+    'usuario_id',
+    'user_id',
+    'conductor_id',
+    'propietario_id',
+    'owner_id',
+    'driver_id',
+    'id_usuario',
+    'id_conductor',
+    'dueno_id',
+    'profile_id',
+    'auth_id',
+    'uid',
+    'id',
+  ];
+
+  const USER_ID_COLS = [
+    'id',
+    'usuario_id',
+    'user_id',
+    'id_usuario',
+    'conductor_id',
+    'propietario_id',
+    'auth_id',
+    'uid',
+  ];
+
+  const EMAIL_COLS = [
+    'email',
+    'correo',
+    'correo_electronico',
+    'user_email',
+    'email_conductor',
+    'correo_conductor',
+    'propietario_email',
+  ];
+
+  const PHONE_COLS = [
+    'telefono',
+    'phone',
+    'celular',
+    'movil',
+    'whatsapp',
+    'phone_number',
+    'tel',
+    'telefono_conductor',
+  ];
+
+  const NAME_COLS = [
+    'nombre_completo',
+    'nombre',
+    'full_name',
+    'display_name',
+    'propietario',
+    'nombre_propietario',
+    'nombre_conductor',
+    'conductor_nombre',
+    'driver_name',
+  ];
+
+  const PLATE_COLS = ['vehiculo_placa', 'placa', 'license_plate', 'plate'];
+
+  interface DocIndexEntry {
+    index: number;
+    filterColumn: string;
+    filterValue: string;
+    row: RawRow;
+  }
+
+  const docEntries: DocIndexEntry[] = docRows.map((dRow, index) => {
     const ownerCol =
-      dRow.usuario_id !== undefined && dRow.usuario_id !== null
-        ? 'usuario_id'
-        : dRow.user_id !== undefined && dRow.user_id !== null
-        ? 'user_id'
-        : dRow.conductor_id !== undefined && dRow.conductor_id !== null
-        ? 'conductor_id'
-        : dRow.id_usuario !== undefined && dRow.id_usuario !== null
-        ? 'id_usuario'
-        : 'id';
-
-    const filterValue = asString(dRow[ownerCol], '').trim();
-    const recordKeys = new Set<string>();
-    ['usuario_id', 'user_id', 'conductor_id', 'id_usuario', 'profile_id', 'id'].forEach(
-      (k) => {
-        const v = asString(dRow[k], '').trim();
-        if (v) recordKeys.add(v);
-      }
-    );
-    ['email', 'correo'].forEach((k) => {
-      const v = asString(dRow[k], '').trim().toLowerCase();
-      if (v) recordKeys.add(`email:${v}`);
-    });
-
-    const entry = {
+      DOC_OWNER_ID_COLS.find(
+        (col) => dRow[col] !== undefined && dRow[col] !== null && asString(dRow[col], '').trim() !== ''
+      ) || 'id';
+    return {
+      index,
       filterColumn: ownerCol,
-      filterValue,
+      filterValue: asString(dRow[ownerCol], '').trim(),
       row: dRow,
     };
+  });
 
-    recordKeys.forEach((key) => {
-      const list = docsByOwnerKey.get(key) || [];
-      if (!list.some((item) => item.row === dRow)) {
-        list.push(entry);
-        docsByOwnerKey.set(key, list);
+  // Index vehiculos_documentos by normalized IDs, email, phone, name, and plate
+  const docsByOwnerKey = new Map<string, DocIndexEntry[]>();
+  const pushDocKey = (key: string, entry: DocIndexEntry) => {
+    if (!key) return;
+    const list = docsByOwnerKey.get(key) || [];
+    if (!list.some((item) => item.row === entry.row)) {
+      list.push(entry);
+      docsByOwnerKey.set(key, list);
+    }
+  };
+
+  for (const entry of docEntries) {
+    const dRow = entry.row;
+    DOC_OWNER_ID_COLS.forEach((k) => {
+      const v = asString(dRow[k], '').trim().toLowerCase();
+      if (v) pushDocKey(`id:${v}`, entry);
+    });
+    EMAIL_COLS.forEach((k) => {
+      const v = asString(dRow[k], '').trim().toLowerCase();
+      if (v) pushDocKey(`email:${v}`, entry);
+    });
+    PHONE_COLS.forEach((k) => {
+      const digits = normalizePhoneDigits(dRow[k]);
+      if (digits) {
+        pushDocKey(`phone:${digits}`, entry);
+        if (digits.length > 10) pushDocKey(`phone10:${digits.slice(-10)}`, entry);
+        if (digits.length >= 7) pushDocKey(`phone7:${digits.slice(-7)}`, entry);
+      }
+    });
+    NAME_COLS.forEach((k) => {
+      const name = normalizeMatchText(dRow[k]);
+      if (name.length >= 3) pushDocKey(`name:${name}`, entry);
+    });
+    PLATE_COLS.forEach((k) => {
+      const plate = normalizePlateKey(dRow[k]);
+      if (plate.length >= 4 && plate !== 'SINPLACA') {
+        pushDocKey(`plate:${plate}`, entry);
       }
     });
   }
 
+  vehicleDocRefMap.clear();
   userRefMap.clear();
+
   const users: MoxiUser[] = userRows.map((row, idx) => {
     const user = normalizeMoxiUser(row, null, 'pasajero', USERS_TABLE, idx);
     userRefMap.set(user.id, {
@@ -1783,29 +1929,114 @@ export async function fetchAllUsers(): Promise<{
       idValue: user.id,
       rawRow: row,
     });
+    return user;
+  });
 
-    // Collect every candidate lookup key for this user to cross-join vehiculos_documentos
-    const candidateKeys: string[] = [user.id];
-    ['id', 'usuario_id', 'user_id', 'id_usuario', 'auth_id', 'uid'].forEach(
-      (k) => {
-        const v = asString(row[k], '').trim();
-        if (v && !candidateKeys.includes(v)) candidateKeys.push(v);
-      }
-    );
+  const matchedEntriesByUserId = new Map<string, DocIndexEntry[]>();
+  const matchedDocIndices = new Set<number>();
+  const matchReasonByDocIdx = new Map<number, string>();
+
+  // Tier 1: Exact cross-join by ID, email, phone, name, or plate
+  userRows.forEach((row, idx) => {
+    const user = users[idx];
+    const keys: Array<{ key: string; reason: string }> = [
+      { key: `id:${user.id.trim().toLowerCase()}`, reason: 'id' },
+    ];
+    USER_ID_COLS.forEach((k) => {
+      const v = asString(row[k], '').trim().toLowerCase();
+      if (v) keys.push({ key: `id:${v}`, reason: k });
+    });
+    EMAIL_COLS.forEach((k) => {
+      const v = asString(row[k], '').trim().toLowerCase();
+      if (v) keys.push({ key: `email:${v}`, reason: 'email' });
+    });
     if (user.email) {
-      candidateKeys.push(`email:${user.email.trim().toLowerCase()}`);
+      keys.push({ key: `email:${user.email.trim().toLowerCase()}`, reason: 'email' });
     }
+    PHONE_COLS.forEach((k) => {
+      const digits = normalizePhoneDigits(row[k]);
+      if (digits) {
+        keys.push({ key: `phone:${digits}`, reason: 'telefono' });
+        if (digits.length > 10) keys.push({ key: `phone10:${digits.slice(-10)}`, reason: 'telefono' });
+        if (digits.length >= 7) keys.push({ key: `phone7:${digits.slice(-7)}`, reason: 'telefono' });
+      }
+    });
+    NAME_COLS.forEach((k) => {
+      const name = normalizeMatchText(row[k]);
+      if (name.length >= 3) keys.push({ key: `name:${name}`, reason: 'nombre' });
+    });
+    if (user.nombre) {
+      const name = normalizeMatchText(user.nombre);
+      if (name.length >= 3) keys.push({ key: `name:${name}`, reason: 'nombre' });
+    }
+    PLATE_COLS.forEach((k) => {
+      const plate = normalizePlateKey(row[k]);
+      if (plate.length >= 4 && plate !== 'SINPLACA') {
+        keys.push({ key: `plate:${plate}`, reason: 'placa' });
+      }
+    });
 
-    const matchedEntries: Array<{ filterColumn: string; filterValue: string; row: RawRow }> = [];
-    for (const key of candidateKeys) {
-      const hits = docsByOwnerKey.get(key) || [];
-      for (const hit of hits) {
-        if (!matchedEntries.some((m) => m.row === hit.row)) {
-          matchedEntries.push(hit);
+    const hits: DocIndexEntry[] = [];
+    for (const { key, reason } of keys) {
+      const found = docsByOwnerKey.get(key) || [];
+      for (const entry of found) {
+        if (!hits.some((h) => h.index === entry.index)) {
+          hits.push(entry);
+          matchedDocIndices.add(entry.index);
+          if (!matchReasonByDocIdx.has(entry.index)) {
+            matchReasonByDocIdx.set(entry.index, reason);
+          }
         }
       }
     }
+    if (hits.length > 0) {
+      matchedEntriesByUserId.set(user.id, hits);
+    }
+  });
 
+  // Tier 1.5: Match unmatched vehiculos_documentos rows if any storage path inside them contains a user ID
+  for (const entry of docEntries) {
+    if (matchedDocIndices.has(entry.index)) continue;
+    const serialized = JSON.stringify(entry.row).toLowerCase();
+    const matchedUser = users.find((u) => {
+      const uid = u.id.trim().toLowerCase();
+      return uid.length >= 8 && serialized.includes(uid);
+    });
+    if (matchedUser) {
+      const list = matchedEntriesByUserId.get(matchedUser.id) || [];
+      list.push(entry);
+      matchedEntriesByUserId.set(matchedUser.id, list);
+      matchedDocIndices.add(entry.index);
+      matchReasonByDocIdx.set(entry.index, 'storage_path_id');
+    }
+  }
+
+  // Tier 2: Single-row fallback — if there is 1 unmatched row (or 1 total row) in vehiculos_documentos, link it to the best driver candidate
+  const unmatchedDocs = docEntries.filter((e) => !matchedDocIndices.has(e.index));
+  if (unmatchedDocs.length === 1 && users.length > 0) {
+    const orphanDoc = unmatchedDocs[0];
+    const targetUser =
+      users.find((u) => u.rol === 'conductor' && !matchedEntriesByUserId.has(u.id)) ||
+      users.find(
+        (u) =>
+          !matchedEntriesByUserId.has(u.id) &&
+          (u.documentos_galeria.length > 0 ||
+            Boolean(u.avatar_url || u.selfie_url || u.vehiculo_placa !== 'Sin placa'))
+      ) ||
+      users.find((u) => !matchedEntriesByUserId.has(u.id) && u.rol === 'admin') ||
+      users[0];
+
+    const list = matchedEntriesByUserId.get(targetUser.id) || [];
+    list.push(orphanDoc);
+    matchedEntriesByUserId.set(targetUser.id, list);
+    matchedDocIndices.add(orphanDoc.index);
+    matchReasonByDocIdx.set(orphanDoc.index, 'single_row_fallback');
+  }
+
+  // Merge matched vehiculos_documentos rows & photo statuses into each user
+  users.forEach((user, idx) => {
+    const row = userRows[idx];
+    const matchedEntries = matchedEntriesByUserId.get(user.id) || [];
     const combinedGallery: UserDocumentPhoto[] = [...user.documentos_galeria];
 
     if (matchedEntries.length > 0) {
@@ -1863,6 +2094,11 @@ export async function fetchAllUsers(): Promise<{
           docNormalized.cedula_reverso_url || user.cedula_reverso_url;
 
         combinedGallery.push(...docNormalized.documentos_galeria);
+
+        console.info(
+          `[Moxi KYC Join] ${VEHICLE_DOCS_TABLE}[${entry.index}] (${docNormalized.vehiculo_placa}) → ${user.nombre} (${user.email}) vía "${matchReasonByDocIdx.get(entry.index)}" · ${docNormalized.documentos_galeria.length} fotos detectadas`,
+          docNormalized.documentos_galeria.map((p) => `${p.fieldKey} → ${p.rawPath}`)
+        );
 
         if (
           entry.row.estado_verificacion !== undefined ||
@@ -1924,8 +2160,6 @@ export async function fetchAllUsers(): Promise<{
         user.calificacion = Math.round(avg * 10) / 10;
       }
     }
-
-    return user;
   });
 
   // Pre-resolve signed URLs for avatar/selfie thumbnails & kyc-documentos photos in parallel
