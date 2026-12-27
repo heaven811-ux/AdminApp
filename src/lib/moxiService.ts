@@ -1612,11 +1612,18 @@ export function normalizeMoxiUser(
 
   const placaUrl =
     pickImageUrlCandidate(
+      row.plate_photo_path,
+      row.placa_path,
+      row.foto_placa_path,
+      row.placa_en_vivo_path,
+      row.foto_placa_en_vivo_path,
+      row.plate_path,
       row.placa_en_vivo_url,
       row.foto_placa_en_vivo,
       row.placa_vivo_url,
       row.foto_placa_vivo,
       row.placa_url,
+      row.foto_placa_url,
       row.foto_placa,
       row.placa_foto,
       row.foto_de_placa,
@@ -2597,13 +2604,98 @@ export async function fetchAllUsers(): Promise<{
       }
     }
 
-    // Fallback: if no dedicated placa_url exists anywhere, check if any vehicle/moto photo column was filled
+    // Fallback 1: check any existing placa photo in combinedGallery
     if (!user.placa_url) {
-      const candidatePlateFromVehicle = combinedGallery.find(
+      const candidatePlateFromGallery = combinedGallery.find(
         (p) => p.slotKey === 'placa'
       );
-      if (candidatePlateFromVehicle) {
-        user.placa_url = candidatePlateFromVehicle.rawPath || candidatePlateFromVehicle.url;
+      if (candidatePlateFromGallery) {
+        user.placa_url =
+          candidatePlateFromGallery.rawPath || candidatePlateFromGallery.url;
+      }
+    }
+
+    // Fallback 2: scan ALL columns ending in _path or _url across vehiculos_documentos (and usuarios)
+    // that are NOT already used by another KYC card (avatar, selfie, cedula, licencia, tarjeta, soat)
+    if (!user.placa_url) {
+      const usedOtherIdentities = new Set<string>();
+      const registerUsed = (val: string | null | undefined) => {
+        if (!val) return;
+        const id = canonicalizePhotoIdentity(val);
+        if (id) usedOtherIdentities.add(id);
+      };
+      registerUsed(user.avatar_url);
+      registerUsed(user.selfie_url);
+      registerUsed(user.cedula_url);
+      registerUsed(user.cedula_reverso_url);
+      registerUsed(user.licencia_url);
+      registerUsed(user.licencia_reverso_url);
+      registerUsed(user.tarjeta_propiedad_url);
+      registerUsed(user.soat_url);
+      combinedGallery.forEach((p) => {
+        if (p.slotKey !== 'placa' && p.slotKey !== 'vehiculo' && p.slotKey !== 'otro') {
+          registerUsed(p.rawPath || p.url);
+        }
+      });
+
+      const candidates: Array<{
+        priority: number;
+        sourceTable: string;
+        fieldKey: string;
+        rawPath: string;
+      }> = [];
+
+      const scanRowForUnusedPathOrUrl = (targetRow: RawRow, tableLabel: string) => {
+        for (const [colKey, colVal] of Object.entries(targetRow)) {
+          if (!/(?:_path|_url)$/i.test(colKey)) continue;
+          if (typeof colVal !== 'string') continue;
+          const trimmed = colVal.trim();
+          if (!trimmed || !isLikelyImageValue(trimmed)) continue;
+          const canon = canonicalizePhotoIdentity(trimmed);
+          if (!canon || usedOtherIdentities.has(canon)) continue;
+
+          let priority = 0;
+          if (/(placa|plate)/i.test(colKey)) priority = 3;
+          else if (/(vehiculo|vehicle|moto|carro)/i.test(colKey)) priority = 2;
+          else if (tableLabel === VEHICLE_DOCS_TABLE) priority = 1;
+          else continue;
+
+          candidates.push({
+            priority,
+            sourceTable: tableLabel,
+            fieldKey: colKey,
+            rawPath: trimmed,
+          });
+        }
+      };
+
+      matchedEntries.forEach((m) =>
+        scanRowForUnusedPathOrUrl(m.row, VEHICLE_DOCS_TABLE)
+      );
+      scanRowForUnusedPathOrUrl(row, USERS_TABLE);
+
+      candidates.sort((a, b) => b.priority - a.priority);
+      const best = candidates[0];
+      if (best) {
+        user.placa_url = best.rawPath;
+        const resolved = resolveCandidateImageUrl(
+          best.rawPath,
+          best.fieldKey,
+          best.sourceTable
+        );
+        combinedGallery.push({
+          id: `${best.sourceTable}:${best.fieldKey}:plate_fallback`,
+          fieldKey: best.fieldKey,
+          sourceTable: best.sourceTable,
+          category: 'vehiculo',
+          slotKey: 'placa',
+          label: 'Foto de placa en vivo',
+          subtitle: `Detectada en ${best.sourceTable}.${best.fieldKey}`,
+          url: resolved?.url || best.rawPath,
+          rawPath: best.rawPath,
+          estado: 'pendiente',
+          motivo_rechazo: null,
+        });
       }
     }
 
@@ -3214,7 +3306,21 @@ export async function saveUserAndDocsChanges(
       value: payload.tarjeta_propiedad_url,
     },
     {
-      candidates: ['placa_en_vivo_url', 'foto_placa_en_vivo', 'placa_url', 'foto_placa', 'imagen_placa', 'plate_photo_url'],
+      candidates: [
+        'plate_photo_path',
+        'placa_path',
+        'foto_placa_path',
+        'placa_en_vivo_path',
+        'foto_placa_en_vivo_path',
+        'plate_path',
+        'placa_en_vivo_url',
+        'foto_placa_en_vivo',
+        'placa_url',
+        'foto_placa_url',
+        'foto_placa',
+        'imagen_placa',
+        'plate_photo_url',
+      ],
       value: payload.placa_url,
     },
     {
@@ -4036,6 +4142,299 @@ export async function deleteUserCompletely(user: MoxiUser): Promise<{
   return { deletedTables };
 }
 
+const PLATE_COLUMN_WRITE_CANDIDATES = [
+  'plate_photo_path',
+  'placa_path',
+  'foto_placa_path',
+  'placa_en_vivo_path',
+  'foto_placa_en_vivo_path',
+  'plate_path',
+  'placa_en_vivo_url',
+  'foto_placa_en_vivo',
+  'placa_url',
+  'foto_placa_url',
+  'foto_placa',
+  'imagen_placa',
+  'plate_photo_url',
+  'plate_url',
+];
+
+const VEHICLE_COLUMN_WRITE_CANDIDATES = [
+  'vehiculo_path',
+  'foto_vehiculo_path',
+  'moto_path',
+  'foto_moto_path',
+  'vehiculo_url',
+  'foto_vehiculo',
+  'foto_moto',
+  'vehicle_photo_url',
+];
+
+function collectUserStorageFolders(user: MoxiUser): string[] {
+  const folders = new Set<string>();
+  const addFolder = (raw: string | null | undefined) => {
+    const clean = (raw || '').trim().replace(/^\/+|\/+$/g, '');
+    if (clean && !clean.includes(' ')) {
+      folders.add(clean);
+    }
+  };
+
+  addFolder(user.id);
+
+  // Extract parent folder(s) from any already-loaded Storage path (e.g. "conductores/<uuid>/selfie.jpg")
+  user.documentos_galeria.forEach((doc) => {
+    const p = extractKycStoragePath(doc.rawPath || doc.url || '');
+    if (!p) return;
+    const parts = p.split('/').filter(Boolean);
+    if (parts.length >= 2) {
+      parts.pop();
+      addFolder(parts.join('/'));
+      if (parts.length >= 2) {
+        addFolder(parts[parts.length - 1]);
+      }
+    }
+  });
+
+  // Also check IDs in raw_usuario and raw_vehiculo_docs
+  const idKeys = ['id', 'usuario_id', 'user_id', 'conductor_id', 'auth_id', 'uid'];
+  const inspect = (r: RawRow | null | undefined) => {
+    if (!r) return;
+    idKeys.forEach((k) => {
+      const v = asNullableString(r[k]);
+      if (v && v.length >= 6) addFolder(v);
+    });
+  };
+  inspect(user.raw_usuario);
+  (user.raw_vehiculo_docs || (user.raw_vehiculo_doc ? [user.raw_vehiculo_doc] : [])).forEach(
+    inspect
+  );
+
+  return Array.from(folders);
+}
+
+/**
+ * Lists files inside the user's folder(s) in Supabase Storage bucket `kyc-documentos`
+ * and locates any image matching placa, plate, vehiculo, or moto.
+ */
+export async function findUserPlatePhotoInStorage(user: MoxiUser): Promise<{
+  url: string | null;
+  storagePath: string | null;
+  listedFolders: string[];
+  allFiles: string[];
+}> {
+  const supabase = getSupabaseClient();
+  const folders = collectUserStorageFolders(user);
+  const usedOtherIdentities = new Set<string>();
+
+  const registerUsed = (val: string | null | undefined) => {
+    if (!val) return;
+    const canon = canonicalizePhotoIdentity(val);
+    if (canon) usedOtherIdentities.add(canon);
+  };
+  registerUsed(user.avatar_url);
+  registerUsed(user.selfie_url);
+  registerUsed(user.cedula_url);
+  registerUsed(user.cedula_reverso_url);
+  registerUsed(user.licencia_url);
+  registerUsed(user.licencia_reverso_url);
+  registerUsed(user.tarjeta_propiedad_url);
+  registerUsed(user.soat_url);
+  user.documentos_galeria.forEach((p) => {
+    if (p.slotKey !== 'placa' && p.slotKey !== 'vehiculo' && p.slotKey !== 'otro') {
+      registerUsed(p.rawPath || p.url);
+    }
+  });
+
+  const allFiles: string[] = [];
+  const matches: Array<{ path: string; priority: number }> = [];
+  const visitedFolders = new Set<string>();
+
+  const listFolder = async (folder: string, depth: number): Promise<void> => {
+    const cleanFolder = folder.replace(/^\/+|\/+$/g, '');
+    if (!cleanFolder || visitedFolders.has(cleanFolder) || depth > 2) return;
+    visitedFolders.add(cleanFolder);
+
+    try {
+      const { data, error } = await withTimeout(
+        supabase.storage
+          .from(KYC_STORAGE_BUCKET)
+          .list(cleanFolder, { limit: 100 }),
+        8000,
+        `Listado de ${KYC_STORAGE_BUCKET}/${cleanFolder}`
+      );
+      if (error || !Array.isArray(data)) return;
+
+      for (const item of data) {
+        if (!item?.name || item.name.startsWith('.')) continue;
+        const fullPath = `${cleanFolder}/${item.name}`;
+
+        // Subfolder entries in Supabase Storage typically have metadata === null or id === null
+        const looksLikeFolder =
+          item.id === null && !IMAGE_EXTENSION_RE.test(item.name);
+        if (looksLikeFolder) {
+          await listFolder(fullPath, depth + 1);
+          continue;
+        }
+
+        allFiles.push(fullPath);
+        const canon = canonicalizePhotoIdentity(fullPath);
+        if (usedOtherIdentities.has(canon)) continue;
+
+        const lower = item.name.toLowerCase();
+        if (/(placa|plate)/i.test(lower)) {
+          matches.push({ path: fullPath, priority: 3 });
+        } else if (/(vehiculo|vehicle|moto|carro)/i.test(lower)) {
+          matches.push({ path: fullPath, priority: 2 });
+        }
+      }
+    } catch {
+      // Ignore unreachable folders silently
+    }
+  };
+
+  for (const folder of folders) {
+    await listFolder(folder, 0);
+  }
+
+  matches.sort((a, b) => b.priority - a.priority);
+  const best = matches[0];
+
+  if (!best) {
+    return {
+      url: null,
+      storagePath: null,
+      listedFolders: Array.from(visitedFolders),
+      allFiles,
+    };
+  }
+
+  const signed = await resolveKycPhotoUrl(best.path, { forceSign: true });
+  return {
+    url: signed.url || null,
+    storagePath: best.path,
+    listedFolders: Array.from(visitedFolders),
+    allFiles,
+  };
+}
+
+/**
+ * Uploads or replaces the driver's live license plate photo in Supabase Storage
+ * (`kyc-documentos`) and updates the matching existing column in usuarios / vehiculos_documentos.
+ */
+export async function uploadDriverPlatePhoto(
+  user: MoxiUser,
+  file: File
+): Promise<{
+  storagePath: string;
+  signedUrl: string;
+  updatedTables: string[];
+  updatedUserPatch: Partial<MoxiUser>;
+}> {
+  if (!file.type.startsWith('image/')) {
+    throw new Error('Selecciona un archivo de imagen válido (JPG, PNG o WebP).');
+  }
+  if (file.size > 12 * 1024 * 1024) {
+    throw new Error('La imagen supera el tamaño máximo permitido de 12 MB.');
+  }
+
+  const supabase = getSupabaseClient();
+  const folders = collectUserStorageFolders(user);
+  const targetFolder = folders[0] || user.id;
+  const rawExt = (file.name.split('.').pop() || 'jpg').toLowerCase();
+  const ext = /^(jpg|jpeg|png|webp|gif|avif|heic)$/.test(rawExt) ? rawExt : 'jpg';
+  const storagePath = `${targetFolder}/placa_${Date.now()}.${ext}`;
+
+  const { error: uploadError } = await withTimeout(
+    supabase.storage.from(KYC_STORAGE_BUCKET).upload(storagePath, file, {
+      upsert: true,
+      contentType: file.type || 'image/jpeg',
+    }),
+    15000,
+    `Subida de foto de placa en ${KYC_STORAGE_BUCKET}`
+  );
+
+  if (uploadError) {
+    throw new Error(
+      `Error al subir imagen a ${KYC_STORAGE_BUCKET}: ${uploadError.message}`
+    );
+  }
+
+  const signed = await resolveKycPhotoUrl(storagePath, { forceSign: true });
+  const finalUrl = signed.url || storagePath;
+
+  const ref = userRefMap.get(user.id);
+  const idCol = ref?.idColumn || user.id_column || 'id';
+  const idVal = ref?.idValue || user.id;
+  const rawUsuario = ref?.rawRow || user.raw_usuario || {};
+  const docRefs = vehicleDocRefMap.get(user.id) || [];
+  const updatedTables: string[] = [];
+
+  const updateRowWithBestCol = async (
+    table: string,
+    filterCol: string,
+    filterVal: string,
+    rawRow: RawRow
+  ) => {
+    const keys = Object.keys(rawRow);
+    const col =
+      PLATE_COLUMN_WRITE_CANDIDATES.find((c) => keys.includes(c)) ||
+      VEHICLE_COLUMN_WRITE_CANDIDATES.find((c) => keys.includes(c));
+    if (!col) return false;
+    const patch: RawRow = { [col]: storagePath };
+    const { error } = await withTimeout(
+      supabase.from(table).update(patch).eq(filterCol, filterVal),
+      10000,
+      `Actualización de ${col} en ${table}`
+    );
+    if (error) {
+      if (isTableNotFoundError(error)) return false;
+      throw new Error(formatPostgrestError(table, error));
+    }
+    Object.assign(rawRow, patch);
+    if (!updatedTables.includes(table)) updatedTables.push(table);
+    return true;
+  };
+
+  for (const docRef of docRefs) {
+    await updateRowWithBestCol(
+      VEHICLE_DOCS_TABLE,
+      docRef.filterColumn,
+      docRef.filterValue,
+      docRef.rawRow
+    );
+  }
+  await updateRowWithBestCol(USERS_TABLE, idCol, idVal, rawUsuario);
+
+  const nextGallery = deduplicateGalleryPhotos([
+    ...user.documentos_galeria.filter((d) => d.slotKey !== 'placa'),
+    {
+      id: `${docRefs.length > 0 ? VEHICLE_DOCS_TABLE : USERS_TABLE}:placa_upload`,
+      fieldKey: 'plate_photo_path',
+      sourceTable: docRefs.length > 0 ? VEHICLE_DOCS_TABLE : USERS_TABLE,
+      category: 'vehiculo',
+      slotKey: 'placa',
+      label: 'Foto de placa en vivo',
+      subtitle: 'Subida desde Centro de Control',
+      url: finalUrl,
+      rawPath: storagePath,
+      estado: 'pendiente',
+      motivo_rechazo: null,
+    },
+  ]);
+
+  return {
+    storagePath,
+    signedUrl: finalUrl,
+    updatedTables,
+    updatedUserPatch: {
+      placa_url: finalUrl,
+      documentos_galeria: nextGallery,
+      raw_usuario: { ...rawUsuario },
+      raw_vehiculo_doc: docRefs[0]?.rawRow ? { ...docRefs[0].rawRow } : user.raw_vehiculo_doc,
+    },
+  };
+}
+
 export const supabaseService = {
   fetchUserProfileByAuth,
   fetchAllUsers,
@@ -4050,6 +4449,8 @@ export const supabaseService = {
   saveUserAndDocsChanges,
   updateIndividualDocumentStatus,
   updateDriverLicenseExpiry,
+  findUserPlatePhotoInStorage,
+  uploadDriverPlatePhoto,
   canonicalizePhotoIdentity,
   resolveKycPhotoUrl,
   extractKycStoragePath,

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CalendarClock,
   Camera,
@@ -10,6 +10,7 @@ import {
   Maximize2,
   RotateCw,
   Save,
+  Upload,
   X,
   XCircle,
   ZoomIn,
@@ -18,9 +19,11 @@ import {
 import {
   canonicalizePhotoIdentity,
   extractKycStoragePath,
+  findUserPlatePhotoInStorage,
   resolveKycPhotoUrl,
   updateDriverLicenseExpiry,
   updateIndividualDocumentStatus,
+  uploadDriverPlatePhoto,
 } from '../lib/moxiService';
 import type {
   DocumentPhotoCategory,
@@ -222,7 +225,7 @@ const SLOT_DIAGNOSTIC_PATTERNS: Record<KycDocumentSlotKey, RegExp> = {
   licencia_reverso: /(licencia|license|pase).*(reverso|respaldo|back)/i,
   tarjeta_propiedad: /(tarjeta|propiedad|matricula|licencia_transito|transito|runt)/i,
   soat: /(soat|seguro|poliza)/i,
-  placa: /(placa|plate|vehiculo|vehicle|moto|carro)/i,
+  placa: /(placa|plate|vehiculo|vehicle|moto|carro|_(path|url)$)/i,
   vehiculo: /(vehiculo|vehicle|moto|carro)/i,
   otro: /url|foto|img/i,
 };
@@ -574,6 +577,23 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
     [user, showMissingDriverSlots, mode]
   );
 
+  // Storage folder auto-discovery for missing live plate photo
+  const [plateStorageLookup, setPlateStorageLookup] = useState<{
+    searching: boolean;
+    url: string | null;
+    storagePath: string | null;
+    listedFolders: string[];
+    allFiles: string[];
+  }>({
+    searching: false,
+    url: null,
+    storagePath: null,
+    listedFolders: [],
+    allFiles: [],
+  });
+  const [uploadingPlatePhoto, setUploadingPlatePhoto] = useState(false);
+  const plateFileInputRef = useRef<HTMLInputElement | null>(null);
+
   // Reset transient state when switching user
   useEffect(() => {
     setLightboxIndex(null);
@@ -588,7 +608,94 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
     setRetriedIds({});
     setBrokenImages({});
     setLicenseExpiryInput(user.licencia_vencimiento || '');
+    setPlateStorageLookup({
+      searching: false,
+      url: null,
+      storagePath: null,
+      listedFolders: [],
+      allFiles: [],
+    });
   }, [user.id, user.licencia_vencimiento]);
+
+  // If the placa card is missing or null in DB, list kyc-documentos/<userId> automatically
+  useEffect(() => {
+    const plateCard = rawCards.find((c) => c.slotKey === 'placa');
+    if (!plateCard) return;
+    if (plateCard.url && !brokenImages[`${user.id}-${plateCard.id}`]) return;
+
+    let active = true;
+    setPlateStorageLookup((prev) => ({ ...prev, searching: true }));
+
+    void findUserPlatePhotoInStorage(user)
+      .then((res) => {
+        if (!active) return;
+        setPlateStorageLookup({
+          searching: false,
+          url: res.url,
+          storagePath: res.storagePath,
+          listedFolders: res.listedFolders,
+          allFiles: res.allFiles,
+        });
+      })
+      .catch(() => {
+        if (!active) return;
+        setPlateStorageLookup((prev) => ({ ...prev, searching: false }));
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [rawCards, user, brokenImages]);
+
+  const handlePlateFileSelected = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setPhotoFeedback(null);
+    setUploadingPlatePhoto(true);
+    try {
+      const result = await uploadDriverPlatePhoto(user, file);
+      setPlateStorageLookup({
+        searching: false,
+        url: result.signedUrl,
+        storagePath: result.storagePath,
+        listedFolders: [],
+        allFiles: [],
+      });
+      setBrokenImages((prev) => {
+        const next = { ...prev };
+        Object.keys(next).forEach((k) => {
+          if (k.startsWith(`${user.id}-`) && k.includes('placa')) {
+            delete next[k];
+          }
+        });
+        return next;
+      });
+      if (onUserPatched) {
+        onUserPatched(user.id, result.updatedUserPatch);
+      }
+      setPhotoFeedback({
+        type: 'success',
+        text:
+          result.updatedTables.length > 0
+            ? `Foto de placa subida y guardada en kyc-documentos y ${result.updatedTables.join(' y ')}.`
+            : `Foto de placa subida a kyc-documentos (${result.storagePath}).`,
+      });
+    } catch (err) {
+      setPhotoFeedback({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'No se pudo subir la foto de placa.',
+      });
+    } finally {
+      setUploadingPlatePhoto(false);
+    }
+  };
 
   // Sign any internal kyc-documentos storage paths automatically when opening expediente
   useEffect(() => {
@@ -640,11 +747,29 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
 
   const cards = useMemo(() => {
     const mapped = rawCards.map((card) => {
-      const displayUrl = resolvedUrls[card.id] || card.url;
+      let displayUrl = resolvedUrls[card.id] || card.url;
+      let rawPath = card.rawPath;
+      let fieldHint = card.fieldHint;
+      let subtitle = card.subtitle;
+
+      if (
+        card.slotKey === 'placa' &&
+        (!displayUrl || brokenImages[`${user.id}-${card.id}`]) &&
+        plateStorageLookup.url
+      ) {
+        displayUrl = plateStorageLookup.url;
+        rawPath = plateStorageLookup.storagePath;
+        fieldHint = `kyc-documentos/${plateStorageLookup.storagePath || ''}`;
+        subtitle = 'Recuperada automáticamente desde Storage';
+      }
+
       const localStatus = photoStatuses[card.id];
       return {
         ...card,
         displayUrl,
+        rawPath,
+        fieldHint,
+        subtitle,
         estado: localStatus?.estado ?? card.estado,
         motivo_rechazo: localStatus?.motivo ?? card.motivo_rechazo,
       };
@@ -1027,28 +1152,79 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
                 )}
               </div>
 
-              {/* Live License Plate Text Strip inside Foto de Placa en Vivo Card */}
+              {/* Live License Plate Text Strip + Upload / Replace Control */}
               {card.slotKey === 'placa' && (
-                <div className="border-t border-white/10 bg-[#0E1629] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold text-[#CBD5E1]">
-                    Placa registrada
-                  </span>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {(user.placas_registradas && user.placas_registradas.length > 0
-                      ? user.placas_registradas
-                      : [user.vehiculo_placa]
-                    ).map((plate) => (
-                      <span
-                        key={plate}
-                        className={`inline-flex items-center rounded border px-2.5 py-0.5 font-mono text-xs font-bold tracking-wider uppercase ${
-                          plate !== 'Sin placa'
-                            ? 'border-[#0B1120] bg-[#FACC15] text-[#0B1120] shadow-sm'
-                            : 'border-white/15 bg-white/5 text-[#94A3B8]'
-                        }`}
-                      >
-                        {plate}
-                      </span>
-                    ))}
+                <div className="border-t border-white/10 bg-[#0E1629] px-3.5 py-2.5 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-[#CBD5E1]">
+                      Placa registrada
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {(user.placas_registradas && user.placas_registradas.length > 0
+                        ? user.placas_registradas
+                        : [user.vehiculo_placa]
+                      ).map((plate) => (
+                        <span
+                          key={plate}
+                          className={`inline-flex items-center rounded border px-2.5 py-0.5 font-mono text-xs font-bold tracking-wider uppercase ${
+                            plate !== 'Sin placa'
+                              ? 'border-[#0B1120] bg-[#FACC15] text-[#0B1120] shadow-sm'
+                              : 'border-white/15 bg-white/5 text-[#94A3B8]'
+                          }`}
+                        >
+                          {plate}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+
+                  {plateStorageLookup.searching && isMissingOrBroken && (
+                    <div className="flex items-center gap-1.5 text-[11px] text-[#FACC15]">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span>Buscando archivo en kyc-documentos/{user.id}...</span>
+                    </div>
+                  )}
+
+                  {!plateStorageLookup.searching &&
+                    isMissingOrBroken &&
+                    plateStorageLookup.allFiles.length > 0 && (
+                      <p className="text-[10px] font-mono text-[#64748B] break-all">
+                        Archivos en Storage ({plateStorageLookup.allFiles.length}):{' '}
+                        {plateStorageLookup.allFiles
+                          .map((f) => f.split('/').pop())
+                          .slice(0, 6)
+                          .join(', ')}
+                      </p>
+                    )}
+
+                  <div className="flex items-center justify-between gap-2 pt-0.5">
+                    <input
+                      ref={plateFileInputRef}
+                      type="file"
+                      accept="image/*"
+                      onChange={(e) => void handlePlateFileSelected(e)}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      disabled={uploadingPlatePhoto}
+                      onClick={() => plateFileInputRef.current?.click()}
+                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#FACC15]/45 bg-[#FACC15]/12 px-3 py-1.5 text-xs font-semibold text-[#FACC15] transition hover:bg-[#FACC15]/22 disabled:opacity-50 cursor-pointer"
+                    >
+                      {uploadingPlatePhoto ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          Subiendo foto de placa...
+                        </>
+                      ) : (
+                        <>
+                          <Upload className="h-3.5 w-3.5" />
+                          {isMissingOrBroken
+                            ? 'Subir foto de placa desde el computador'
+                            : 'Reemplazar foto de placa'}
+                        </>
+                      )}
+                    </button>
                   </div>
                 </div>
               )}
