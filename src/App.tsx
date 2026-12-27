@@ -5,6 +5,7 @@ import {
   fetchAllTrips,
   fetchAllUsers,
   fetchUserProfileByAuth,
+  getActiveTripsTableName,
   getActiveUserTableName,
   normalizeMoxiTrip,
   normalizeMoxiUser,
@@ -236,7 +237,10 @@ export default function App() {
 
     const setupRealtime = async () => {
       try {
-        const userTable = await getActiveUserTableName();
+        const [userTable, tripsTable] = await Promise.all([
+          getActiveUserTableName(),
+          getActiveTripsTableName(),
+        ]);
         if (!isSubscribed) return;
 
         userChannel = supabase
@@ -271,10 +275,10 @@ export default function App() {
           .subscribe();
 
         tripChannel = supabase
-          .channel('moxi-viajes-realtime')
+          .channel(`moxi-${tripsTable}-realtime`)
           .on(
             'postgres_changes',
-            { event: '*', schema: 'public', table: 'viajes' },
+            { event: '*', schema: 'public', table: tripsTable },
             (payload) => {
               if (payload.eventType === 'INSERT' && payload.new) {
                 const inserted = normalizeMoxiTrip(

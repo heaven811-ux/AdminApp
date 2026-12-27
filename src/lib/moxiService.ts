@@ -11,6 +11,48 @@ type RawRow = Record<string, unknown>;
 
 export const PRIMARY_ADMIN_EMAIL = 'heaven811@gmail.com';
 
+const ENV_USERS_TABLE = (
+  import.meta.env.VITE_SUPABASE_USERS_TABLE as string | undefined
+)?.trim();
+const ENV_TRIPS_TABLE = (
+  import.meta.env.VITE_SUPABASE_TRIPS_TABLE as string | undefined
+)?.trim();
+const ENV_NOTIFICATIONS_TABLE = (
+  import.meta.env.VITE_SUPABASE_NOTIFICATIONS_TABLE as string | undefined
+)?.trim();
+
+const USER_TABLE_CANDIDATES = Array.from(
+  new Set(
+    [ENV_USERS_TABLE, 'usuarios', 'profiles', 'users'].filter(
+      (t): t is string => Boolean(t)
+    )
+  )
+);
+
+const TRIPS_TABLE_CANDIDATES = Array.from(
+  new Set(
+    [ENV_TRIPS_TABLE, 'viajes', 'rides', 'trips'].filter(
+      (t): t is string => Boolean(t)
+    )
+  )
+);
+
+const NOTIFICATIONS_TABLE_CANDIDATES = Array.from(
+  new Set(
+    [
+      ENV_NOTIFICATIONS_TABLE,
+      'notificaciones',
+      'notifications',
+      'mensajes',
+      'messages',
+    ].filter((t): t is string => Boolean(t))
+  )
+);
+
+let cachedUsersTable: string | null = ENV_USERS_TABLE || null;
+let cachedTripsTable: string | null = ENV_TRIPS_TABLE || null;
+let cachedNotificationsTable: string | null = ENV_NOTIFICATIONS_TABLE || null;
+
 export function isPrimaryAdminEmail(email?: string | null): boolean {
   return (email || '').trim().toLowerCase() === PRIMARY_ADMIN_EMAIL;
 }
@@ -137,13 +179,17 @@ function extractAuthorizedRole(row: RawRow, authEmail?: string | null): UserRole
     row.role,
     row.tipo,
     row.tipo_usuario,
+    row.user_type,
     row.cargo,
     row.perfil,
   ];
 
   for (const candidate of candidates) {
     const parsed = normalizeRoleString(candidate);
-    if (parsed && (parsed === 'admin' || parsed === 'coordinador' || parsed === 'moderador')) {
+    if (
+      parsed &&
+      (parsed === 'admin' || parsed === 'coordinador' || parsed === 'moderador')
+    ) {
       return parsed;
     }
   }
@@ -158,7 +204,11 @@ function extractAuthorizedRole(row: RawRow, authEmail?: string | null): UserRole
 
 function normalizeVerification(row: RawRow): VerificationStatus {
   const raw = asString(
-    row.estado_verificacion ?? row.verification_status ?? row.estado_documentos,
+    row.estado_verificacion ??
+      row.verification_status ??
+      row.estado_documentos ??
+      row.document_status ??
+      row.approval_status,
     ''
   )
     .toLowerCase()
@@ -166,58 +216,116 @@ function normalizeVerification(row: RawRow): VerificationStatus {
 
   if (raw === 'aprobado' || raw === 'approved' || raw === 'verificado') return 'aprobado';
   if (raw === 'rechazado' || raw === 'rejected') return 'rechazado';
-  if (raw === 'en_revision' || raw === 'in_review') return 'en_revision';
+  if (raw === 'en_revision' || raw === 'in_review' || raw === 'reviewing') return 'en_revision';
   if (raw === 'pendiente' || raw === 'pending') return 'pendiente';
-  if (row.verificado === true || row.verified === true) return 'aprobado';
+  if (
+    row.verificado === true ||
+    row.verified === true ||
+    row.aprobado === true ||
+    row.is_approved === true
+  ) {
+    return 'aprobado';
+  }
   return 'pendiente';
 }
 
 export function normalizeMoxiUser(row: RawRow, authEmail?: string | null): MoxiUser {
   const calificacion = asNumber(
-    row.calificacion ?? row.rating ?? row.puntuacion ?? row.score,
+    row.calificacion ??
+      row.rating ??
+      row.puntuacion ??
+      row.score ??
+      row.stars ??
+      row.estrellas ??
+      row.promedio_calificacion,
     5.0
   );
-  const bloqueado = Boolean(row.bloqueado ?? row.is_blocked ?? row.blocked ?? false);
+  const rawStatus = asString(row.estado ?? row.status, '').toLowerCase().trim();
+  const bloqueado =
+    Boolean(
+      row.bloqueado ??
+        row.is_blocked ??
+        row.blocked ??
+        row.suspendido ??
+        row.is_suspended ??
+        false
+    ) || rawStatus === 'bloqueado';
+
+  const disponible =
+    Boolean(
+      row.disponible ??
+        row.en_linea ??
+        row.online ??
+        row.is_online ??
+        row.conectado ??
+        row.is_available ??
+        false
+    ) ||
+    rawStatus === 'disponible' ||
+    rawStatus === 'online' ||
+    rawStatus === 'conectado';
 
   return {
     id: asString(row.id ?? row.user_id),
     nombre: asString(
-      row.nombre ?? row.full_name ?? row.name,
+      row.nombre ?? row.full_name ?? row.name ?? row.username,
       isPrimaryAdminEmail(authEmail) ? 'Administrador Principal' : 'Usuario Moxi'
     ),
     email: asString(row.email ?? row.correo, authEmail || ''),
-    telefono: asString(row.telefono ?? row.phone ?? row.celular, 'No registrado'),
+    telefono: asString(
+      row.telefono ?? row.phone ?? row.celular ?? row.phone_number,
+      'No registrado'
+    ),
     rol: extractAuthorizedRole(row, authEmail),
     calificacion,
     bloqueado,
-    disponible: Boolean(
-      row.disponible ?? row.en_linea ?? row.online ?? row.is_online ?? false
+    disponible,
+    latitud: asNullableNumber(
+      row.latitud ?? row.lat ?? row.ubicacion_lat ?? row.latitude ?? row.current_lat
     ),
-    latitud: asNullableNumber(row.latitud ?? row.lat ?? row.ubicacion_lat),
-    longitud: asNullableNumber(row.longitud ?? row.lng ?? row.lon ?? row.ubicacion_lng),
+    longitud: asNullableNumber(
+      row.longitud ??
+        row.lng ??
+        row.lon ??
+        row.ubicacion_lng ??
+        row.longitude ??
+        row.current_lng
+    ),
     estado_verificacion: normalizeVerification(row),
     motivo_rechazo: asNullableString(row.motivo_rechazo ?? row.rejection_reason),
-    vehiculo_marca: asString(row.vehiculo_marca ?? row.marca_vehiculo ?? row.vehicle_make, ''),
+    vehiculo_marca: asString(
+      row.vehiculo_marca ?? row.marca_vehiculo ?? row.vehicle_make ?? row.marca,
+      ''
+    ),
     vehiculo_modelo: asString(
-      row.vehiculo_modelo ?? row.modelo_vehiculo ?? row.vehicle_model,
+      row.vehiculo_modelo ?? row.modelo_vehiculo ?? row.vehicle_model ?? row.modelo,
       ''
     ),
     vehiculo_placa: asString(
-      row.vehiculo_placa ?? row.placa ?? row.license_plate,
+      row.vehiculo_placa ?? row.placa ?? row.license_plate ?? row.plate,
       'Sin placa'
     ),
-    vehiculo_color: asString(row.vehiculo_color ?? row.color_vehiculo ?? row.vehicle_color, ''),
-    licencia_url: asNullableString(
-      row.licencia_url ?? row.foto_licencia ?? row.license_url
+    vehiculo_color: asString(
+      row.vehiculo_color ?? row.color_vehiculo ?? row.vehicle_color ?? row.color,
+      ''
     ),
-    soat_url: asNullableString(row.soat_url ?? row.foto_soat),
+    licencia_url: asNullableString(
+      row.licencia_url ?? row.foto_licencia ?? row.license_url ?? row.license_photo_url
+    ),
+    soat_url: asNullableString(row.soat_url ?? row.foto_soat ?? row.soat_photo_url),
     tarjeta_propiedad_url: asNullableString(
-      row.tarjeta_propiedad_url ?? row.foto_tarjeta_propiedad ?? row.ownership_card_url
+      row.tarjeta_propiedad_url ??
+        row.foto_tarjeta_propiedad ??
+        row.ownership_card_url ??
+        row.property_card_url
     ),
     vehiculo_url: asNullableString(
       row.vehiculo_url ?? row.foto_vehiculo ?? row.vehicle_photo_url
     ),
-    total_viajes: asNumber(row.total_viajes ?? row.viajes_completados ?? row.trips_count, 0),
+    total_viajes: asNumber(
+      row.total_viajes ?? row.viajes_completados ?? row.trips_count ?? row.total_rides,
+      0
+    ),
     created_at: asString(row.created_at ?? row.creado_en, new Date().toISOString()),
   };
 }
@@ -227,29 +335,55 @@ export function normalizeMoxiTrip(row: RawRow): MoxiTrip {
     id: asString(row.id),
     estado: asString(row.estado ?? row.status, 'en_curso').toLowerCase(),
     origen_texto: asString(
-      row.origen_texto ?? row.origen ?? row.origin_address ?? row.pickup_address,
+      row.origen_texto ??
+        row.origen ??
+        row.origin ??
+        row.origin_address ??
+        row.pickup_address ??
+        row.direccion_origen,
       'Punto de recogida'
     ),
     destino_texto: asString(
-      row.destino_texto ?? row.destino ?? row.destination_address ?? row.dropoff_address,
+      row.destino_texto ??
+        row.destino ??
+        row.destination ??
+        row.destination_address ??
+        row.dropoff_address ??
+        row.direccion_destino,
       'Destino asignado'
     ),
-    origen_lat: asNullableNumber(row.origen_lat ?? row.pickup_lat ?? row.lat_origen),
-    origen_lng: asNullableNumber(row.origen_lng ?? row.pickup_lng ?? row.lng_origen),
-    destino_lat: asNullableNumber(row.destino_lat ?? row.dropoff_lat ?? row.lat_destino),
-    destino_lng: asNullableNumber(row.destino_lng ?? row.dropoff_lng ?? row.lng_destino),
+    origen_lat: asNullableNumber(
+      row.origen_lat ?? row.origin_lat ?? row.pickup_lat ?? row.lat_origen ?? row.start_lat
+    ),
+    origen_lng: asNullableNumber(
+      row.origen_lng ?? row.origin_lng ?? row.pickup_lng ?? row.lng_origen ?? row.start_lng
+    ),
+    destino_lat: asNullableNumber(
+      row.destino_lat ??
+        row.destination_lat ??
+        row.dropoff_lat ??
+        row.lat_destino ??
+        row.end_lat
+    ),
+    destino_lng: asNullableNumber(
+      row.destino_lng ??
+        row.destination_lng ??
+        row.dropoff_lng ??
+        row.lng_destino ??
+        row.end_lng
+    ),
     conductor_id: asNullableString(row.conductor_id ?? row.driver_id),
-    pasajero_id: asNullableString(row.pasajero_id ?? row.passenger_id),
+    pasajero_id: asNullableString(row.pasajero_id ?? row.passenger_id ?? row.rider_id),
     conductor_nombre: asString(
       row.conductor_nombre ?? row.driver_name,
       'Conductor asignado'
     ),
     pasajero_nombre: asString(
-      row.pasajero_nombre ?? row.passenger_name,
+      row.pasajero_nombre ?? row.passenger_name ?? row.rider_name,
       'Pasajero'
     ),
-    vehiculo_placa: asString(row.vehiculo_placa ?? row.placa, '—'),
-    tarifa: asNullableNumber(row.tarifa ?? row.precio ?? row.fare),
+    vehiculo_placa: asString(row.vehiculo_placa ?? row.placa ?? row.plate, '—'),
+    tarifa: asNullableNumber(row.tarifa ?? row.precio ?? row.fare ?? row.price ?? row.amount),
     created_at: asString(row.created_at ?? row.creado_en, new Date().toISOString()),
   };
 }
@@ -257,27 +391,121 @@ export function normalizeMoxiTrip(row: RawRow): MoxiTrip {
 export function normalizeNotification(row: RawRow): MoxiNotification {
   return {
     id: asString(row.id),
-    titulo: asString(row.titulo ?? row.title ?? row.asunto, 'Comunicado Moxi'),
+    titulo: asString(row.titulo ?? row.title ?? row.asunto ?? row.subject, 'Comunicado Moxi'),
     mensaje: asString(row.mensaje ?? row.message ?? row.contenido ?? row.body, ''),
-    tipo: (asString(row.tipo ?? row.type, 'masivo') === 'directo'
-      ? 'directo'
-      : 'masivo'),
+    tipo:
+      asString(row.tipo ?? row.type, 'masivo').toLowerCase() === 'directo' ||
+      asString(row.tipo ?? row.type, '').toLowerCase() === 'direct'
+        ? 'directo'
+        : 'masivo',
     audiencia: asString(row.audiencia ?? row.audience ?? row.target, 'todos'),
-    destinatario_id: asNullableString(row.destinatario_id ?? row.recipient_id ?? row.user_id),
-    destinatario_nombre: asNullableString(row.destinatario_nombre ?? row.recipient_name),
+    destinatario_id: asNullableString(
+      row.destinatario_id ?? row.recipient_id ?? row.user_id
+    ),
+    destinatario_nombre: asNullableString(
+      row.destinatario_nombre ?? row.recipient_name
+    ),
     prioridad: (() => {
       const p = asString(row.prioridad ?? row.priority, 'informativo').toLowerCase();
       if (p === 'urgente' || p === 'urgent') return 'urgente';
       if (p === 'importante' || p === 'important') return 'importante';
       return 'informativo';
     })(),
-    enviado_por: asString(row.enviado_por ?? row.sender_email ?? row.sent_by, 'Centro de Control'),
+    enviado_por: asString(
+      row.enviado_por ?? row.sender_email ?? row.sent_by,
+      'Centro de Control'
+    ),
     created_at: asString(row.created_at ?? row.creado_en, new Date().toISOString()),
   };
 }
 
-export async function getActiveUserTableName(): Promise<'usuarios'> {
-  return 'usuarios';
+async function discoverFirstAvailableTable(
+  candidates: string[],
+  label: string
+): Promise<string | null> {
+  const supabase = getSupabaseClient();
+
+  const checks = await Promise.allSettled(
+    candidates.map(async (tableName) => {
+      const { data, error } = await withTimeout(
+        supabase.from(tableName).select('*').limit(1),
+        6000,
+        `Detección de tabla ${tableName} (${label})`
+      );
+      if (error) {
+        if (isMissingTableError(error)) {
+          return { tableName, exists: false, hasRows: false };
+        }
+        return { tableName, exists: true, hasRows: false };
+      }
+      return {
+        tableName,
+        exists: true,
+        hasRows: Array.isArray(data) && data.length > 0,
+      };
+    })
+  );
+
+  const existing = checks
+    .filter(
+      (
+        r
+      ): r is PromiseFulfilledResult<{
+        tableName: string;
+        exists: boolean;
+        hasRows: boolean;
+      }> => r.status === 'fulfilled' && r.value.exists
+    )
+    .map((r) => r.value);
+
+  const withRows = existing.find((item) => item.hasRows);
+  if (withRows) return withRows.tableName;
+  if (existing.length > 0) return existing[0].tableName;
+  return null;
+}
+
+async function resolveUsersTable(): Promise<string> {
+  if (cachedUsersTable) return cachedUsersTable;
+  const detected = await discoverFirstAvailableTable(USER_TABLE_CANDIDATES, 'usuarios');
+  cachedUsersTable = detected || USER_TABLE_CANDIDATES[0];
+  return cachedUsersTable;
+}
+
+async function resolveTripsTable(): Promise<{ table: string; missing: boolean }> {
+  if (cachedTripsTable) return { table: cachedTripsTable, missing: false };
+  const detected = await discoverFirstAvailableTable(TRIPS_TABLE_CANDIDATES, 'viajes');
+  if (!detected) {
+    return { table: TRIPS_TABLE_CANDIDATES[0], missing: true };
+  }
+  cachedTripsTable = detected;
+  return { table: detected, missing: false };
+}
+
+async function resolveNotificationsTable(): Promise<{
+  table: string;
+  missing: boolean;
+}> {
+  if (cachedNotificationsTable) {
+    return { table: cachedNotificationsTable, missing: false };
+  }
+  const detected = await discoverFirstAvailableTable(
+    NOTIFICATIONS_TABLE_CANDIDATES,
+    'notificaciones'
+  );
+  if (!detected) {
+    return { table: NOTIFICATIONS_TABLE_CANDIDATES[0], missing: true };
+  }
+  cachedNotificationsTable = detected;
+  return { table: detected, missing: false };
+}
+
+export async function getActiveUserTableName(): Promise<string> {
+  return resolveUsersTable();
+}
+
+export async function getActiveTripsTableName(): Promise<string> {
+  const { table } = await resolveTripsTable();
+  return table;
 }
 
 function buildPrimaryAdminFallback(userId: string, email: string): MoxiUser {
@@ -316,11 +544,13 @@ export async function fetchUserProfileByAuth(
   const isRootAdmin = isPrimaryAdminEmail(cleanEmail);
 
   try {
-    // 1. Lookup by id in usuarios
+    const table = await resolveUsersTable();
+
+    // 1. Lookup by id
     const { data: byId, error: byIdError } = await withTimeout(
-      supabase.from('usuarios').select('*').eq('id', userId).limit(1).maybeSingle(),
+      supabase.from(table).select('*').eq('id', userId).limit(1).maybeSingle(),
       10000,
-      'Consulta de perfil por id en usuarios'
+      `Consulta de perfil por id en ${table}`
     );
 
     if (byIdError && !isMissingTableError(byIdError)) {
@@ -331,29 +561,29 @@ export async function fetchUserProfileByAuth(
       return normalizeMoxiUser(byId as RawRow, cleanEmail);
     }
 
-    // 2. Lookup by email case-insensitively (.ilike) in usuarios
+    // 2. Lookup by email case-insensitively (.ilike)
     if (cleanEmail) {
       const { data: byEmail, error: byEmailError } = await withTimeout(
         supabase
-          .from('usuarios')
+          .from(table)
           .select('*')
           .ilike('email', cleanEmail)
           .limit(1)
           .maybeSingle(),
         10000,
-        'Consulta de perfil por email en usuarios'
+        `Consulta de perfil por email en ${table}`
       );
 
       if (byEmailError && isMissingColumnError(byEmailError)) {
         const { data: byCorreo, error: byCorreoError } = await withTimeout(
           supabase
-            .from('usuarios')
+            .from(table)
             .select('*')
             .ilike('correo', cleanEmail)
             .limit(1)
             .maybeSingle(),
           10000,
-          'Consulta de perfil por correo en usuarios'
+          `Consulta de perfil por correo en ${table}`
         );
 
         if (byCorreoError && !isMissingTableError(byCorreoError)) {
@@ -385,18 +615,19 @@ export async function fetchUserProfileByAuth(
 
 export async function fetchAllUsers(): Promise<MoxiUser[]> {
   const supabase = getSupabaseClient();
+  const table = await resolveUsersTable();
 
   const { data, error } = await withTimeout(
-    supabase.from('usuarios').select('*').order('created_at', { ascending: false }),
+    supabase.from(table).select('*').order('created_at', { ascending: false }),
     10000,
-    'Carga de usuarios'
+    `Carga de usuarios (${table})`
   );
 
   if (error) {
     const { data: fallbackData, error: fallbackError } = await withTimeout(
-      supabase.from('usuarios').select('*'),
+      supabase.from(table).select('*'),
       10000,
-      'Carga de usuarios'
+      `Carga de usuarios (${table})`
     );
     if (fallbackError) {
       throw new Error(fallbackError.message);
@@ -409,11 +640,16 @@ export async function fetchAllUsers(): Promise<MoxiUser[]> {
 
 export async function fetchAllTrips(): Promise<{ trips: MoxiTrip[]; missingTable: boolean }> {
   const supabase = getSupabaseClient();
+  const { table, missing } = await resolveTripsTable();
+
+  if (missing) {
+    return { trips: [], missingTable: true };
+  }
 
   const { data, error } = await withTimeout(
-    supabase.from('viajes').select('*').order('created_at', { ascending: false }).limit(150),
+    supabase.from(table).select('*').order('created_at', { ascending: false }).limit(150),
     10000,
-    'Carga de viajes en curso'
+    `Carga de viajes (${table})`
   );
 
   if (error) {
@@ -421,9 +657,9 @@ export async function fetchAllTrips(): Promise<{ trips: MoxiTrip[]; missingTable
       return { trips: [], missingTable: true };
     }
     const { data: fallbackData, error: fallbackError } = await withTimeout(
-      supabase.from('viajes').select('*').limit(150),
+      supabase.from(table).select('*').limit(150),
       10000,
-      'Carga de viajes en curso'
+      `Carga de viajes (${table})`
     );
     if (fallbackError) {
       if (isMissingTableError(fallbackError)) {
@@ -445,31 +681,32 @@ export async function fetchAllTrips(): Promise<{ trips: MoxiTrip[]; missingTable
 
 export async function unblockUserWithResetRating(userId: string): Promise<void> {
   const supabase = getSupabaseClient();
+  const table = await resolveUsersTable();
 
   const { error } = await withTimeout(
     supabase
-      .from('usuarios')
+      .from(table)
       .update({
         bloqueado: false,
         calificacion: 2.0,
       })
       .eq('id', userId),
     10000,
-    'Desbloqueo de usuario en usuarios'
+    `Desbloqueo de usuario en ${table}`
   );
 
   if (error) {
     if (isMissingColumnError(error)) {
       const { error: altError } = await withTimeout(
         supabase
-          .from('usuarios')
+          .from(table)
           .update({
             is_blocked: false,
             rating: 2.0,
           })
           .eq('id', userId),
         10000,
-        'Desbloqueo de usuario (campos alternos)'
+        `Desbloqueo de usuario (${table} campos alternos)`
       );
       if (altError) {
         throw new Error(altError.message);
@@ -482,30 +719,31 @@ export async function unblockUserWithResetRating(userId: string): Promise<void> 
 
 export async function approveDriverAccount(driverId: string): Promise<void> {
   const supabase = getSupabaseClient();
+  const table = await resolveUsersTable();
 
   const { error } = await withTimeout(
     supabase
-      .from('usuarios')
+      .from(table)
       .update({
         estado_verificacion: 'aprobado',
         motivo_rechazo: null,
       })
       .eq('id', driverId),
     10000,
-    'Aprobación de conductor en usuarios'
+    `Aprobación de conductor en ${table}`
   );
 
   if (error) {
     if (isMissingColumnError(error)) {
       const { error: altError } = await withTimeout(
         supabase
-          .from('usuarios')
+          .from(table)
           .update({
             verificado: true,
           })
           .eq('id', driverId),
         10000,
-        'Aprobación de conductor (verificado)'
+        `Aprobación de conductor (${table})`
       );
       if (altError) throw new Error(altError.message);
       return;
@@ -516,31 +754,32 @@ export async function approveDriverAccount(driverId: string): Promise<void> {
 
 export async function rejectDriverAccount(driverId: string, reason: string): Promise<void> {
   const supabase = getSupabaseClient();
+  const table = await resolveUsersTable();
 
   const { error } = await withTimeout(
     supabase
-      .from('usuarios')
+      .from(table)
       .update({
         estado_verificacion: 'rechazado',
         motivo_rechazo: reason.trim(),
       })
       .eq('id', driverId),
     10000,
-    'Rechazo de documentos del conductor en usuarios'
+    `Rechazo de documentos del conductor en ${table}`
   );
 
   if (error) {
     if (isMissingColumnError(error)) {
       const { error: altError } = await withTimeout(
         supabase
-          .from('usuarios')
+          .from(table)
           .update({
             verificado: false,
             motivo_rechazo: reason.trim(),
           })
           .eq('id', driverId),
         10000,
-        'Rechazo de documentos del conductor (alterno)'
+        `Rechazo de documentos del conductor (${table})`
       );
       if (altError) throw new Error(altError.message);
       return;
@@ -554,34 +793,35 @@ export async function updateTeamMemberRole(
   newRole: UserRole
 ): Promise<void> {
   const supabase = getSupabaseClient();
+  const table = await resolveUsersTable();
 
   const { error } = await withTimeout(
     supabase
-      .from('usuarios')
+      .from(table)
       .update({ rol: newRole })
       .eq('id', userId),
     10000,
-    'Actualización de rol de equipo en usuarios'
+    `Actualización de rol de equipo en ${table}`
   );
 
   if (error) {
     if (isMissingColumnError(error)) {
       const { error: roleErr } = await withTimeout(
         supabase
-          .from('usuarios')
+          .from(table)
           .update({ role: newRole })
           .eq('id', userId),
         10000,
-        'Actualización de rol de equipo (role)'
+        `Actualización de rol (${table}.role)`
       );
       if (roleErr && isMissingColumnError(roleErr)) {
         const { error: tipoErr } = await withTimeout(
           supabase
-            .from('usuarios')
+            .from(table)
             .update({ tipo: newRole })
             .eq('id', userId),
           10000,
-          'Actualización de rol de equipo (tipo)'
+          `Actualización de rol (${table}.tipo)`
         );
         if (tipoErr) throw new Error(tipoErr.message);
         return;
@@ -618,11 +858,16 @@ export async function fetchNotifications(): Promise<{
   missingTable: boolean;
 }> {
   const supabase = getSupabaseClient();
+  const { table, missing } = await resolveNotificationsTable();
+
+  if (missing) {
+    return { notifications: [], missingTable: true };
+  }
 
   const { data, error } = await withTimeout(
-    supabase.from('notificaciones').select('*').order('created_at', { ascending: false }).limit(60),
+    supabase.from(table).select('*').order('created_at', { ascending: false }).limit(60),
     10000,
-    'Carga de comunicados en notificaciones'
+    `Carga de comunicados en ${table}`
   );
 
   if (error) {
@@ -630,9 +875,9 @@ export async function fetchNotifications(): Promise<{
       return { notifications: [], missingTable: true };
     }
     const { data: fallbackData, error: fallbackError } = await withTimeout(
-      supabase.from('notificaciones').select('*').limit(60),
+      supabase.from(table).select('*').limit(60),
       10000,
-      'Carga de comunicados en notificaciones'
+      `Carga de comunicados en ${table}`
     );
     if (fallbackError) {
       if (isMissingTableError(fallbackError)) {
@@ -663,11 +908,12 @@ export async function sendMoxiNotification(payload: {
   enviado_por: string;
 }): Promise<MoxiNotification> {
   const supabase = getSupabaseClient();
+  const { table } = await resolveNotificationsTable();
 
-  // Strictly inserts into notificaciones table without modifying approval/user status
+  // Strictly inserts into notifications table without modifying approval/user status
   const { data, error } = await withTimeout(
     supabase
-      .from('notificaciones')
+      .from(table)
       .insert([
         {
           titulo: payload.titulo.trim(),
@@ -683,7 +929,7 @@ export async function sendMoxiNotification(payload: {
       .select()
       .single(),
     10000,
-    'Envío de comunicado en notificaciones'
+    `Envío de comunicado en ${table}`
   );
 
   if (error) {

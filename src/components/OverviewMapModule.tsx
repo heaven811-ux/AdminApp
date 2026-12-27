@@ -35,10 +35,13 @@ const ACTIVE_TRIP_STATES = new Set([
   'aceptado',
   'recogiendo',
   'en_camino',
+  'en_ruta',
   'in_progress',
   'active',
   'accepted',
   'picked_up',
+  'ongoing',
+  'started',
 ]);
 
 // Default center (Bogotá, CO) when no GPS coordinates exist yet
@@ -120,14 +123,10 @@ export const OverviewMapModule: React.FC<OverviewMapModuleProps> = ({
       attributionControl: true,
     });
 
-    L.tileLayer(
-      'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',
-      {
-        attribution: '&copy; OpenStreetMap &copy; CARTO',
-        subdomains: 'abcd',
-        maxZoom: 19,
-      }
-    ).addTo(map);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution: '&copy; OpenStreetMap contributors',
+      maxZoom: 19,
+    }).addTo(map);
 
     const layerGroup = L.layerGroup().addTo(map);
     mapInstanceRef.current = map;
