@@ -1,8 +1,10 @@
 import { getSupabaseClient, withTimeout } from './supabase';
 import type {
+  DocumentPhotoCategory,
   MoxiNotification,
   MoxiTrip,
   MoxiUser,
+  UserDocumentPhoto,
   UserRole,
   VerificationStatus,
 } from '../types/moxi';
@@ -10,6 +12,13 @@ import type {
 type RawRow = Record<string, unknown>;
 
 export const PRIMARY_ADMIN_EMAIL = 'heaven811@gmail.com';
+
+const DOCUMENT_TABLE_CANDIDATES = [
+  'vehiculos_documentos',
+  'documentos',
+  'vehiculos',
+  'vehiculos_docs',
+] as const;
 
 interface PostgrestLikeError {
   message?: string;
@@ -19,14 +28,29 @@ interface PostgrestLikeError {
 }
 
 interface DriverDocsRef {
+  tableName: string;
   filterColumn: string;
   filterValue: string;
 }
 
-const driverDocsRefMap = new Map<string, DriverDocsRef>();
+const driverDocsRefMap = new Map<string, DriverDocsRef[]>();
 
 export function isPrimaryAdminEmail(email?: string | null): boolean {
   return (email || '').trim().toLowerCase() === PRIMARY_ADMIN_EMAIL;
+}
+
+function isTableNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: string; message?: string };
+  const code = (e.code || '').toUpperCase();
+  const msg = (e.message || '').toLowerCase();
+  return (
+    code === 'PGRST205' ||
+    code === '42P01' ||
+    msg.includes('could not find the table') ||
+    msg.includes('schema cache') ||
+    msg.includes('does not exist')
+  );
 }
 
 function formatPostgrestError(table: string, error: PostgrestLikeError): string {
@@ -251,10 +275,283 @@ function normalizeVerification(row: RawRow): VerificationStatus {
   return 'pendiente';
 }
 
+const IMAGE_FIELD_HINT_RE =
+  /(foto|photo|url|img|imagen|image|avatar|selfie|rostro|licencia|license|pase|brevete|soat|seguro|poliza|tarjeta|propiedad|matricula|runt|cedula|dni|identidad|doc|documento|vehiculo|vehicle|moto|carro|placa|plate|frente|anverso|reverso|respaldo|back|front|tecnomecanica)/i;
+
+const IMAGE_EXTENSION_RE =
+  /\.(jpg|jpeg|png|webp|gif|bmp|avif|heic|svg)(\?.*)?$/i;
+
+function getSupabasePublicBase(): string {
+  const raw = import.meta.env.VITE_SUPABASE_URL;
+  return typeof raw === 'string' ? raw.trim().replace(/\/+$/, '') : '';
+}
+
+function resolveCandidateImageUrl(rawValue: string, fieldKey: string): string | null {
+  const trimmed = rawValue.trim();
+  if (
+    !trimmed ||
+    trimmed === 'null' ||
+    trimmed === 'undefined' ||
+    trimmed === 'N/A' ||
+    trimmed === '-'
+  ) {
+    return null;
+  }
+
+  // Reject obvious video or document non-image links only if not an image
+  if (/^data:image\//i.test(trimmed)) {
+    return trimmed;
+  }
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+
+  if (/supabase\.co\/storage\//i.test(trimmed)) {
+    return trimmed.startsWith('//') ? `https:${trimmed}` : `https://${trimmed.replace(/^\/+/, '')}`;
+  }
+
+  const baseUrl = getSupabasePublicBase();
+  if (trimmed.startsWith('/storage/v1/')) {
+    return baseUrl ? `${baseUrl}${trimmed}` : trimmed;
+  }
+
+  if (
+    IMAGE_FIELD_HINT_RE.test(fieldKey) &&
+    (IMAGE_EXTENSION_RE.test(trimmed) ||
+      trimmed.includes('/storage/') ||
+      (/^[a-z0-9_-]+\/.+/i.test(trimmed) && trimmed.includes('.')))
+  ) {
+    if (trimmed.startsWith('/')) {
+      return baseUrl ? `${baseUrl}${trimmed}` : trimmed;
+    }
+    if (baseUrl) {
+      return `${baseUrl}/storage/v1/object/public/${trimmed.replace(/^\/+/, '')}`;
+    }
+  }
+
+  return null;
+}
+
+function formatReadableFieldName(fieldKey: string): string {
+  return fieldKey
+    .replace(/\[\d+\]/g, '')
+    .replace(/[_.-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+function classifyDocumentField(fieldKey: string): {
+  category: DocumentPhotoCategory;
+  label: string;
+  subtitle: string;
+} {
+  const k = fieldKey.toLowerCase();
+  const isBack = /(reverso|respaldo|back|trasera|dorso|posterior)/i.test(k);
+  const isFront = /(frente|frontal|front|anverso|delantera)/i.test(k);
+
+  if (/(selfie|rostro|face|verificacion_facial)/i.test(k)) {
+    return {
+      category: 'perfil',
+      label: 'Selfie de verificación',
+      subtitle: 'Identidad facial registrada',
+    };
+  }
+
+  if (
+    /(avatar|perfil|profile|picture|foto_usuario|photo_url)/i.test(k) &&
+    !/(vehiculo|vehicle|moto|carro|placa|licencia|soat|tarjeta|cedula)/i.test(k)
+  ) {
+    return {
+      category: 'perfil',
+      label: 'Foto de perfil',
+      subtitle: 'Imagen principal de la cuenta',
+    };
+  }
+
+  if (/(licencia|license|pase|brevete|conduccion)/i.test(k)) {
+    const sideLabel = isBack ? ' (Respaldo)' : isFront ? ' (Frente)' : '';
+    return {
+      category: 'licencia',
+      label: `Licencia de conducción${sideLabel}`,
+      subtitle: isBack
+        ? 'Restricciones y categoría al respaldo'
+        : 'Frente, categoría y vigencia',
+    };
+  }
+
+  if (/(tarjeta|propiedad|matricula|ownership|property|runt)/i.test(k)) {
+    const sideLabel = isBack ? ' (Respaldo)' : isFront ? ' (Frente)' : '';
+    return {
+      category: 'tarjeta_propiedad',
+      label: `Tarjeta de propiedad / Matrícula${sideLabel}`,
+      subtitle: 'Datos del vehículo y propietario',
+    };
+  }
+
+  if (/(soat|seguro|poliza|insurance)/i.test(k)) {
+    return {
+      category: 'soat',
+      label: 'Póliza SOAT / Seguro',
+      subtitle: 'Vigencia y número de póliza',
+    };
+  }
+
+  if (/(cedula|dni|identidad|id_card|ine|dpi|pasaporte|documento_id|cc_)/i.test(k)) {
+    const sideLabel = isBack ? ' (Respaldo)' : isFront ? ' (Frente)' : '';
+    return {
+      category: 'identidad',
+      label: `Cédula / Documento de identidad${sideLabel}`,
+      subtitle: 'Documento oficial del usuario',
+    };
+  }
+
+  if (/(placa|plate)/i.test(k)) {
+    return {
+      category: 'vehiculo',
+      label: 'Foto de la placa / Vehículo',
+      subtitle: 'Matrícula visible del vehículo',
+    };
+  }
+
+  if (/(vehiculo|vehicle|moto|carro|auto|lateral|trasera|delantera)/i.test(k)) {
+    return {
+      category: 'vehiculo',
+      label: 'Foto del vehículo / moto',
+      subtitle: 'Vista del vehículo y placa',
+    };
+  }
+
+  return {
+    category: 'otro',
+    label: formatReadableFieldName(fieldKey) || 'Documento adjunto',
+    subtitle: 'Imagen detectada en expediente',
+  };
+}
+
+function collectImagesFromValue(
+  value: unknown,
+  fieldKey: string,
+  sourceTable: string,
+  out: UserDocumentPhoto[],
+  depth = 0
+): void {
+  if (value === null || value === undefined || depth > 2) return;
+
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return;
+
+    // Support serialized JSON object or array stored in a text column
+    if (
+      depth < 2 &&
+      ((trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+        (trimmed.startsWith('[') && trimmed.endsWith(']')))
+    ) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        collectImagesFromValue(parsed, fieldKey, sourceTable, out, depth + 1);
+        return;
+      } catch {
+        // Not valid JSON; continue as string URL check
+      }
+    }
+
+    const resolved = resolveCandidateImageUrl(trimmed, fieldKey);
+    if (resolved) {
+      const meta = classifyDocumentField(fieldKey);
+      out.push({
+        id: `${sourceTable}:${fieldKey}:${out.length}`,
+        fieldKey,
+        sourceTable,
+        category: meta.category,
+        label: meta.label,
+        subtitle: meta.subtitle,
+        url: resolved,
+      });
+    }
+    return;
+  }
+
+  if (Array.isArray(value)) {
+    value.forEach((item, index) => {
+      collectImagesFromValue(
+        item,
+        `${fieldKey}_${index + 1}`,
+        sourceTable,
+        out,
+        depth + 1
+      );
+    });
+    return;
+  }
+
+  if (typeof value === 'object') {
+    const obj = value as RawRow;
+    for (const [subKey, subVal] of Object.entries(obj)) {
+      collectImagesFromValue(
+        subVal,
+        fieldKey ? `${fieldKey}_${subKey}` : subKey,
+        sourceTable,
+        out,
+        depth + 1
+      );
+    }
+  }
+}
+
+export function extractUserDocumentPhotos(
+  row: RawRow,
+  sourceTable = 'usuarios'
+): UserDocumentPhoto[] {
+  const collected: UserDocumentPhoto[] = [];
+  for (const [key, val] of Object.entries(row)) {
+    collectImagesFromValue(val, key, sourceTable, collected, 0);
+  }
+  return deduplicateGalleryPhotos(collected);
+}
+
+function deduplicateGalleryPhotos(
+  photos: UserDocumentPhoto[]
+): UserDocumentPhoto[] {
+  const seenUrls = new Set<string>();
+  const result: UserDocumentPhoto[] = [];
+  const categoryOrder: Record<DocumentPhotoCategory, number> = {
+    perfil: 0,
+    vehiculo: 1,
+    licencia: 2,
+    tarjeta_propiedad: 3,
+    soat: 4,
+    identidad: 5,
+    otro: 6,
+  };
+
+  for (const photo of photos) {
+    const cleanUrl = photo.url.trim();
+    if (!cleanUrl || seenUrls.has(cleanUrl)) continue;
+    seenUrls.add(cleanUrl);
+    result.push(photo);
+  }
+
+  return result.sort(
+    (a, b) => categoryOrder[a.category] - categoryOrder[b.category]
+  );
+}
+
+function firstPhotoUrlByPredicate(
+  photos: UserDocumentPhoto[],
+  predicate: (p: UserDocumentPhoto) => boolean
+): string | null {
+  const found = photos.find(predicate);
+  return found ? found.url : null;
+}
+
 export function normalizeMoxiUser(
   row: RawRow,
   authEmail?: string | null,
-  defaultRole: UserRole = 'pasajero'
+  defaultRole: UserRole = 'pasajero',
+  sourceTable = 'usuarios'
 ): MoxiUser {
   const calificacion = asNumber(
     row.calificacion ??
@@ -291,6 +588,97 @@ export function normalizeMoxiUser(
     rawStatus === 'disponible' ||
     rawStatus === 'online' ||
     rawStatus === 'conectado';
+
+  const extractedGallery = extractUserDocumentPhotos(row, sourceTable);
+
+  const avatarUrl =
+    asNullableString(
+      row.avatar_url ??
+        row.foto_perfil ??
+        row.foto_perfil_url ??
+        row.selfie_url ??
+        row.foto_selfie ??
+        row.profile_photo_url ??
+        row.photo_url ??
+        row.avatar
+    ) ?? firstPhotoUrlByPredicate(extractedGallery, (p) => p.category === 'perfil');
+
+  const licenciaUrl =
+    asNullableString(
+      row.licencia_url ??
+        row.licencia_frente_url ??
+        row.foto_licencia ??
+        row.foto_licencia_frente ??
+        row.license_url ??
+        row.license_front_url ??
+        row.license_photo_url ??
+        row.licencia
+    ) ??
+    firstPhotoUrlByPredicate(
+      extractedGallery,
+      (p) => p.category === 'licencia' && !/reverso|respaldo|back/i.test(p.fieldKey)
+    ) ??
+    firstPhotoUrlByPredicate(extractedGallery, (p) => p.category === 'licencia');
+
+  const licenciaReversoUrl =
+    asNullableString(
+      row.licencia_reverso_url ??
+        row.licencia_respaldo_url ??
+        row.foto_licencia_reverso ??
+        row.foto_licencia_respaldo ??
+        row.license_back_url
+    ) ??
+    firstPhotoUrlByPredicate(
+      extractedGallery,
+      (p) => p.category === 'licencia' && /reverso|respaldo|back/i.test(p.fieldKey)
+    );
+
+  const soatUrl =
+    asNullableString(
+      row.soat_url ??
+        row.foto_soat ??
+        row.soat_photo_url ??
+        row.seguro_url ??
+        row.poliza_url ??
+        row.soat
+    ) ?? firstPhotoUrlByPredicate(extractedGallery, (p) => p.category === 'soat');
+
+  const tarjetaUrl =
+    asNullableString(
+      row.tarjeta_propiedad_url ??
+        row.foto_tarjeta_propiedad ??
+        row.matricula_url ??
+        row.foto_matricula ??
+        row.ownership_card_url ??
+        row.property_card_url ??
+        row.tarjeta_propiedad
+    ) ??
+    firstPhotoUrlByPredicate(
+      extractedGallery,
+      (p) => p.category === 'tarjeta_propiedad'
+    );
+
+  const vehiculoUrl =
+    asNullableString(
+      row.vehiculo_url ??
+        row.foto_vehiculo ??
+        row.foto_moto ??
+        row.foto_placa ??
+        row.vehicle_photo_url ??
+        row.foto_carro ??
+        row.vehiculo
+    ) ?? firstPhotoUrlByPredicate(extractedGallery, (p) => p.category === 'vehiculo');
+
+  const cedulaUrl =
+    asNullableString(
+      row.cedula_url ??
+        row.foto_cedula ??
+        row.documento_url ??
+        row.foto_documento ??
+        row.dni_url ??
+        row.identidad_url
+    ) ??
+    firstPhotoUrlByPredicate(extractedGallery, (p) => p.category === 'identidad');
 
   return {
     id: asString(row.id ?? row.user_id ?? row.usuario_id),
@@ -336,30 +724,14 @@ export function normalizeMoxiUser(
       row.vehiculo_color ?? row.color_vehiculo ?? row.vehicle_color ?? row.color,
       ''
     ),
-    licencia_url: asNullableString(
-      row.licencia_url ??
-        row.foto_licencia ??
-        row.license_url ??
-        row.license_photo_url ??
-        row.licencia
-    ),
-    soat_url: asNullableString(
-      row.soat_url ?? row.foto_soat ?? row.soat_photo_url ?? row.soat
-    ),
-    tarjeta_propiedad_url: asNullableString(
-      row.tarjeta_propiedad_url ??
-        row.foto_tarjeta_propiedad ??
-        row.ownership_card_url ??
-        row.property_card_url ??
-        row.tarjeta_propiedad
-    ),
-    vehiculo_url: asNullableString(
-      row.vehiculo_url ??
-        row.foto_vehiculo ??
-        row.vehicle_photo_url ??
-        row.foto_carro ??
-        row.vehiculo
-    ),
+    avatar_url: avatarUrl,
+    licencia_url: licenciaUrl,
+    licencia_reverso_url: licenciaReversoUrl,
+    soat_url: soatUrl,
+    tarjeta_propiedad_url: tarjetaUrl,
+    vehiculo_url: vehiculoUrl,
+    cedula_url: cedulaUrl,
+    documentos_galeria: extractedGallery,
     total_viajes: asNumber(
       row.total_viajes ?? row.viajes_completados ?? row.trips_count ?? row.total_rides,
       0
@@ -501,10 +873,14 @@ function buildPrimaryAdminFallback(userId: string, email: string): MoxiUser {
     vehiculo_modelo: '',
     vehiculo_placa: 'Sin placa',
     vehiculo_color: '',
+    avatar_url: null,
     licencia_url: null,
+    licencia_reverso_url: null,
     soat_url: null,
     tarjeta_propiedad_url: null,
     vehiculo_url: null,
+    cedula_url: null,
+    documentos_galeria: [],
     total_viajes: 0,
     created_at: new Date().toISOString(),
   };
@@ -591,21 +967,23 @@ export async function fetchAllUsers(): Promise<{
   const supabase = getSupabaseClient();
   const warnings: string[] = [];
 
-  const [usuariosRes, docsRes, ratingsRes] = await Promise.allSettled([
+  const [usuariosRes, ratingsRes, ...docTableResults] = await Promise.allSettled([
     withTimeout(
       supabase.from('usuarios').select('*'),
       10000,
       'Carga de tabla usuarios'
     ),
     withTimeout(
-      supabase.from('vehiculos_docs').select('*'),
-      10000,
-      'Carga de tabla vehiculos_docs'
-    ),
-    withTimeout(
       supabase.from('calificaciones').select('*'),
       10000,
       'Carga de tabla calificaciones'
+    ),
+    ...DOCUMENT_TABLE_CANDIDATES.map((tableName) =>
+      withTimeout(
+        supabase.from(tableName).select('*'),
+        10000,
+        `Carga de tabla ${tableName}`
+      )
     ),
   ]);
 
@@ -628,13 +1006,15 @@ export async function fetchAllUsers(): Promise<{
       r.score !== undefined
   );
 
-  // Build lookup from calificaciones if available
+  // Build lookup from calificaciones if available (ignore PGRST205 silently)
   const ratingBuckets = new Map<string, number[]>();
   if (ratingsRes.status === 'fulfilled') {
     if (ratingsRes.value.error) {
-      warnings.push(
-        formatPostgrestError('calificaciones', ratingsRes.value.error)
-      );
+      if (!isTableNotFoundError(ratingsRes.value.error)) {
+        warnings.push(
+          formatPostgrestError('calificaciones', ratingsRes.value.error)
+        );
+      }
     } else {
       const ratingRows = (ratingsRes.value.data as RawRow[]) || [];
       for (const rRow of ratingRows) {
@@ -666,48 +1046,77 @@ export async function fetchAllUsers(): Promise<{
     console.error('[Moxi Supabase Error] calificaciones:', ratingsRes.reason);
   }
 
-  // Build lookup from vehiculos_docs if available
-  const docsByUserId = new Map<string, RawRow>();
+  // Dynamically combine rows from existing document/vehicle tables
+  // Silently skip any candidate table that returns PGRST205 / table not found
+  const docsByUserId = new Map<string, Array<{ tableName: string; row: RawRow }>>();
   driverDocsRefMap.clear();
-  if (docsRes.status === 'fulfilled') {
-    if (docsRes.value.error) {
-      warnings.push(formatPostgrestError('vehiculos_docs', docsRes.value.error));
-    } else {
-      const docRows = (docsRes.value.data as RawRow[]) || [];
-      for (const dRow of docRows) {
-        const ownerCol =
-          dRow.conductor_id !== undefined
-            ? 'conductor_id'
-            : dRow.usuario_id !== undefined
-            ? 'usuario_id'
-            : dRow.user_id !== undefined
-            ? 'user_id'
-            : 'id';
-        const ownerId = asString(
-          dRow.conductor_id ?? dRow.usuario_id ?? dRow.user_id ?? dRow.id
-        );
-        if (ownerId) {
-          docsByUserId.set(ownerId, dRow);
-          driverDocsRefMap.set(ownerId, {
-            filterColumn: ownerCol,
-            filterValue: ownerId,
-          });
-        }
+
+  DOCUMENT_TABLE_CANDIDATES.forEach((tableName, idx) => {
+    const res = docTableResults[idx];
+    if (!res) return;
+
+    if (res.status === 'rejected') {
+      console.warn(`[Moxi] Tabla opcional "${tableName}" omitida:`, res.reason);
+      return;
+    }
+
+    if (res.value.error) {
+      // Silently ignore PGRST205 / missing table so no red banner appears
+      if (isTableNotFoundError(res.value.error)) {
+        return;
+      }
+      warnings.push(formatPostgrestError(tableName, res.value.error));
+      return;
+    }
+
+    const docRows = (res.value.data as RawRow[]) || [];
+    for (const dRow of docRows) {
+      const ownerCol =
+        dRow.conductor_id !== undefined
+          ? 'conductor_id'
+          : dRow.usuario_id !== undefined
+          ? 'usuario_id'
+          : dRow.user_id !== undefined
+          ? 'user_id'
+          : 'id';
+      const ownerId = asString(
+        dRow.conductor_id ?? dRow.usuario_id ?? dRow.user_id ?? dRow.id
+      );
+      if (ownerId) {
+        const list = docsByUserId.get(ownerId) || [];
+        list.push({ tableName, row: dRow });
+        docsByUserId.set(ownerId, list);
+
+        const refs = driverDocsRefMap.get(ownerId) || [];
+        refs.push({
+          tableName,
+          filterColumn: ownerCol,
+          filterValue: ownerId,
+        });
+        driverDocsRefMap.set(ownerId, refs);
       }
     }
-  } else {
-    console.error('[Moxi Supabase Error] vehiculos_docs:', docsRes.reason);
-  }
+  });
 
   const usersById = new Map<string, MoxiUser>();
 
   for (const row of userRows) {
-    const user = normalizeMoxiUser(row);
-    const docRow = docsByUserId.get(user.id);
+    const user = normalizeMoxiUser(row, null, 'pasajero', 'usuarios');
+    const docEntries = docsByUserId.get(user.id) || [];
+    const combinedGallery: UserDocumentPhoto[] = [...user.documentos_galeria];
 
-    if (docRow) {
-      const docNormalized = normalizeMoxiUser(docRow, null, 'conductor');
-      user.rol = user.rol === 'pasajero' ? 'conductor' : user.rol;
+    for (const { tableName, row: docRow } of docEntries) {
+      const docNormalized = normalizeMoxiUser(
+        docRow,
+        null,
+        'conductor',
+        tableName
+      );
+
+      if (tableName !== 'documentos' && user.rol === 'pasajero') {
+        user.rol = 'conductor';
+      }
+
       user.vehiculo_marca = docNormalized.vehiculo_marca || user.vehiculo_marca;
       user.vehiculo_modelo =
         docNormalized.vehiculo_modelo || user.vehiculo_modelo;
@@ -716,11 +1125,19 @@ export async function fetchAllUsers(): Promise<{
           ? docNormalized.vehiculo_placa
           : user.vehiculo_placa;
       user.vehiculo_color = docNormalized.vehiculo_color || user.vehiculo_color;
+
+      user.avatar_url = user.avatar_url || docNormalized.avatar_url;
       user.licencia_url = docNormalized.licencia_url || user.licencia_url;
+      user.licencia_reverso_url =
+        docNormalized.licencia_reverso_url || user.licencia_reverso_url;
       user.soat_url = docNormalized.soat_url || user.soat_url;
       user.tarjeta_propiedad_url =
         docNormalized.tarjeta_propiedad_url || user.tarjeta_propiedad_url;
       user.vehiculo_url = docNormalized.vehiculo_url || user.vehiculo_url;
+      user.cedula_url = docNormalized.cedula_url || user.cedula_url;
+
+      combinedGallery.push(...docNormalized.documentos_galeria);
+
       if (
         docRow.estado_verificacion !== undefined ||
         docRow.verificado !== undefined ||
@@ -731,6 +1148,8 @@ export async function fetchAllUsers(): Promise<{
       }
       user.motivo_rechazo = docNormalized.motivo_rechazo ?? user.motivo_rechazo;
     }
+
+    user.documentos_galeria = deduplicateGalleryPhotos(combinedGallery);
 
     if (!hasExplicitRatingInUsuarios) {
       const scores = ratingBuckets.get(user.id);
@@ -891,33 +1310,37 @@ export async function approveDriverAccount(driverId: string): Promise<void> {
     throw new Error(formatPostgrestError('usuarios', error));
   }
 
-  const docRef = driverDocsRefMap.get(driverId);
-  if (docRef) {
+  const docRefs = driverDocsRefMap.get(driverId) || [];
+  for (const docRef of docRefs) {
     const { error: docErr } = await withTimeout(
       supabase
-        .from('vehiculos_docs')
+        .from(docRef.tableName)
         .update({
           estado_verificacion: 'aprobado',
           motivo_rechazo: null,
         })
         .eq(docRef.filterColumn, docRef.filterValue),
       10000,
-      'Aprobación en vehiculos_docs'
+      `Aprobación en ${docRef.tableName}`
     );
     if (docErr && isMissingColumnError(docErr)) {
       const { error: docAltErr } = await withTimeout(
         supabase
-          .from('vehiculos_docs')
+          .from(docRef.tableName)
           .update({ verificado: true })
           .eq(docRef.filterColumn, docRef.filterValue),
         10000,
-        'Aprobación en vehiculos_docs (verificado)'
+        `Aprobación en ${docRef.tableName} (verificado)`
       );
-      if (docAltErr && !isMissingColumnError(docAltErr)) {
-        throw new Error(formatPostgrestError('vehiculos_docs', docAltErr));
+      if (
+        docAltErr &&
+        !isMissingColumnError(docAltErr) &&
+        !isTableNotFoundError(docAltErr)
+      ) {
+        throw new Error(formatPostgrestError(docRef.tableName, docAltErr));
       }
-    } else if (docErr) {
-      throw new Error(formatPostgrestError('vehiculos_docs', docErr));
+    } else if (docErr && !isTableNotFoundError(docErr)) {
+      throw new Error(formatPostgrestError(docRef.tableName, docErr));
     }
   }
 }
@@ -957,33 +1380,37 @@ export async function rejectDriverAccount(
     throw new Error(formatPostgrestError('usuarios', error));
   }
 
-  const docRef = driverDocsRefMap.get(driverId);
-  if (docRef) {
+  const docRefs = driverDocsRefMap.get(driverId) || [];
+  for (const docRef of docRefs) {
     const { error: docErr } = await withTimeout(
       supabase
-        .from('vehiculos_docs')
+        .from(docRef.tableName)
         .update({
           estado_verificacion: 'rechazado',
           motivo_rechazo: cleanReason,
         })
         .eq(docRef.filterColumn, docRef.filterValue),
       10000,
-      'Rechazo en vehiculos_docs'
+      `Rechazo en ${docRef.tableName}`
     );
     if (docErr && isMissingColumnError(docErr)) {
       const { error: docAltErr } = await withTimeout(
         supabase
-          .from('vehiculos_docs')
+          .from(docRef.tableName)
           .update({ verificado: false, motivo_rechazo: cleanReason })
           .eq(docRef.filterColumn, docRef.filterValue),
         10000,
-        'Rechazo en vehiculos_docs (alterno)'
+        `Rechazo en ${docRef.tableName} (alterno)`
       );
-      if (docAltErr && !isMissingColumnError(docAltErr)) {
-        throw new Error(formatPostgrestError('vehiculos_docs', docAltErr));
+      if (
+        docAltErr &&
+        !isMissingColumnError(docAltErr) &&
+        !isTableNotFoundError(docAltErr)
+      ) {
+        throw new Error(formatPostgrestError(docRef.tableName, docAltErr));
       }
-    } else if (docErr) {
-      throw new Error(formatPostgrestError('vehiculos_docs', docErr));
+    } else if (docErr && !isTableNotFoundError(docErr)) {
+      throw new Error(formatPostgrestError(docRef.tableName, docErr));
     }
   }
 }

@@ -265,7 +265,32 @@ export default function App() {
               payload.new as Record<string, unknown>
             );
             setUsers((prev) =>
-              prev.map((u) => (u.id === updated.id ? { ...u, ...updated } : u))
+              prev.map((u) => {
+                if (u.id !== updated.id) return u;
+                const externalDocs = u.documentos_galeria.filter(
+                  (doc) => doc.sourceTable !== 'usuarios'
+                );
+                const seenUrls = new Set(
+                  updated.documentos_galeria.map((d) => d.url)
+                );
+                return {
+                  ...u,
+                  ...updated,
+                  avatar_url: updated.avatar_url || u.avatar_url,
+                  licencia_url: updated.licencia_url || u.licencia_url,
+                  licencia_reverso_url:
+                    updated.licencia_reverso_url || u.licencia_reverso_url,
+                  soat_url: updated.soat_url || u.soat_url,
+                  tarjeta_propiedad_url:
+                    updated.tarjeta_propiedad_url || u.tarjeta_propiedad_url,
+                  vehiculo_url: updated.vehiculo_url || u.vehiculo_url,
+                  cedula_url: updated.cedula_url || u.cedula_url,
+                  documentos_galeria: [
+                    ...updated.documentos_galeria,
+                    ...externalDocs.filter((d) => !seenUrls.has(d.url)),
+                  ],
+                };
+              })
             );
           } else if (payload.eventType === 'DELETE' && payload.old) {
             const deletedId = String(

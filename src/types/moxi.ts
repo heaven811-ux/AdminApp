@@ -12,6 +12,25 @@ export type ModuleId =
   | 'messaging'
   | 'team';
 
+export type DocumentPhotoCategory =
+  | 'perfil'
+  | 'vehiculo'
+  | 'licencia'
+  | 'tarjeta_propiedad'
+  | 'soat'
+  | 'identidad'
+  | 'otro';
+
+export interface UserDocumentPhoto {
+  id: string;
+  fieldKey: string;
+  sourceTable: string;
+  category: DocumentPhotoCategory;
+  label: string;
+  subtitle: string;
+  url: string;
+}
+
 export interface MoxiUser {
   id: string;
   nombre: string;
@@ -29,10 +48,14 @@ export interface MoxiUser {
   vehiculo_modelo: string;
   vehiculo_placa: string;
   vehiculo_color: string;
+  avatar_url: string | null;
   licencia_url: string | null;
+  licencia_reverso_url: string | null;
   soat_url: string | null;
   tarjeta_propiedad_url: string | null;
   vehiculo_url: string | null;
+  cedula_url: string | null;
+  documentos_galeria: UserDocumentPhoto[];
   total_viajes: number;
   created_at: string;
 }

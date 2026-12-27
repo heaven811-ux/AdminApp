@@ -1,20 +1,20 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertCircle,
+  Camera,
   Car,
   CheckCircle2,
   FileText,
-  ImageOff,
   Loader2,
-  Maximize2,
-  RotateCw,
   Search,
-  X,
   XCircle,
-  ZoomIn,
-  ZoomOut,
 } from 'lucide-react';
 import { approveDriverAccount, rejectDriverAccount } from '../lib/moxiService';
+import {
+  PRESET_REJECTION_REASONS,
+  UserDocumentsGallery,
+  buildUserGalleryCards,
+} from './UserDocumentsGallery';
 import type { MoxiUser, VerificationStatus } from '../types/moxi';
 
 interface DriverApprovalModuleProps {
@@ -25,20 +25,6 @@ interface DriverApprovalModuleProps {
 
 type StatusFilter = 'pendiente' | 'aprobado' | 'rechazado' | 'all';
 
-interface DocumentSlot {
-  key: 'licencia' | 'soat' | 'tarjeta' | 'vehiculo';
-  title: string;
-  subtitle: string;
-  url: string | null;
-}
-
-const PRESET_REJECTION_REASONS = [
-  'Licencia de conducción vencida o ilegible',
-  'SOAT no vigente o número de póliza borroso',
-  'Tarjeta de propiedad no coincide con la placa registrada',
-  'Fotografía del vehículo con baja iluminación o placa oculta',
-];
-
 export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
   users,
   loading,
@@ -47,10 +33,6 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('pendiente');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedDriverId, setSelectedDriverId] = useState<string | null>(null);
-  const [activeDocKey, setActiveDocKey] = useState<DocumentSlot['key']>('licencia');
-  const [lightboxOpen, setLightboxOpen] = useState(false);
-  const [zoom, setZoom] = useState(1);
-  const [rotation, setRotation] = useState(0);
 
   const [rejectComposerOpen, setRejectComposerOpen] = useState(false);
   const [rejectionReason, setRejectionReason] = useState('');
@@ -61,10 +43,12 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
     type: 'success' | 'error';
     text: string;
   } | null>(null);
-  const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
 
   const drivers = useMemo(
-    () => users.filter((u) => u.rol === 'conductor'),
+    () =>
+      users.filter(
+        (u) => u.rol === 'conductor' || u.documentos_galeria.length > 0
+      ),
     [users]
   );
 
@@ -108,45 +92,10 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
     return found || filteredDrivers[0];
   }, [filteredDrivers, selectedDriverId]);
 
-  const documentSlots: DocumentSlot[] = useMemo(() => {
-    if (!selectedDriver) return [];
-    return [
-      {
-        key: 'licencia',
-        title: 'Licencia de Conducción',
-        subtitle: 'Frente y categoría vigente',
-        url: selectedDriver.licencia_url,
-      },
-      {
-        key: 'soat',
-        title: 'Póliza SOAT',
-        subtitle: 'Vigencia y placa verificable',
-        url: selectedDriver.soat_url,
-      },
-      {
-        key: 'tarjeta',
-        title: 'Tarjeta de Propiedad',
-        subtitle: 'Datos del vehículo y propietario',
-        url: selectedDriver.tarjeta_propiedad_url,
-      },
-      {
-        key: 'vehiculo',
-        title: 'Fotografía del Vehículo',
-        subtitle: 'Vista exterior y placa visible',
-        url: selectedDriver.vehiculo_url,
-      },
-    ];
+  const uploadedPhotosCount = useMemo(() => {
+    if (!selectedDriver) return 0;
+    return buildUserGalleryCards(selectedDriver, false).length;
   }, [selectedDriver]);
-
-  const activeDoc =
-    documentSlots.find((s) => s.key === activeDocKey) || documentSlots[0] || null;
-
-  const openLightboxFor = (key: DocumentSlot['key']) => {
-    setActiveDocKey(key);
-    setZoom(1);
-    setRotation(0);
-    setLightboxOpen(true);
-  };
 
   const handleApprove = async () => {
     if (!selectedDriver) return;
@@ -176,10 +125,9 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
     }
   };
 
-  const handleReject = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const executeReject = async (reason: string) => {
     if (!selectedDriver) return;
-    if (!rejectionReason.trim()) {
+    if (!reason.trim()) {
       setFeedback({
         type: 'error',
         text: 'Escribe o selecciona un motivo claro antes de rechazar.',
@@ -190,10 +138,10 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
     setFeedback(null);
     setActionLoading('reject');
     try {
-      await rejectDriverAccount(selectedDriver.id, rejectionReason.trim());
+      await rejectDriverAccount(selectedDriver.id, reason.trim());
       onDriverUpdated(selectedDriver.id, {
         estado_verificacion: 'rechazado',
-        motivo_rechazo: rejectionReason.trim(),
+        motivo_rechazo: reason.trim(),
       });
       setRejectComposerOpen(false);
       setRejectionReason('');
@@ -212,6 +160,11 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
     } finally {
       setActionLoading(null);
     }
+  };
+
+  const handleReject = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await executeReject(rejectionReason);
   };
 
   const getStatusLabel = (status: VerificationStatus) => {
@@ -234,8 +187,8 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
           Aprobación de Conductores y Documentos
         </h2>
         <p className="mt-1 text-sm text-[#94A3B8]">
-          Inspección en alta resolución de licencia, SOAT, tarjeta de propiedad
-          y vehículo para habilitar conductores.
+          Galería completa de selfie, vehículo, placa, licencia frente/respaldo,
+          tarjeta de propiedad, SOAT y cédula detectados en Supabase.
         </p>
       </div>
 
@@ -269,7 +222,7 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
       {/* Split View */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-[360px_1fr] items-start">
         {/* Left Column: Drivers Queue */}
-        <div className="flex h-[680px] flex-col overflow-hidden rounded-xl border border-white/10 bg-[#151E32]">
+        <div className="flex h-[700px] flex-col overflow-hidden rounded-xl border border-white/10 bg-[#151E32]">
           <div className="space-y-3 border-b border-white/10 p-4">
             <div className="grid grid-cols-4 gap-1 rounded-lg border border-white/10 bg-[#0B1120] p-1">
               {(
@@ -327,6 +280,8 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
               filteredDrivers.map((driver) => {
                 const isSelected = selectedDriver?.id === driver.id;
                 const statusInfo = getStatusLabel(driver.estado_verificacion);
+                const photoCount = buildUserGalleryCards(driver, false).length;
+
                 return (
                   <button
                     key={driver.id}
@@ -356,9 +311,15 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
                         {driver.vehiculo_placa}
                       </span>
                     </p>
-                    <p className="mt-0.5 text-[11px] text-[#64748B] truncate">
-                      {driver.email} · {driver.telefono}
-                    </p>
+                    <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-[#64748B]">
+                      <span className="truncate">
+                        {driver.email || driver.telefono}
+                      </span>
+                      <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[#94A3B8] tabular-nums">
+                        <Camera className="h-3 w-3 text-[#FACC15]" />
+                        {photoCount}
+                      </span>
+                    </div>
                   </button>
                 );
               })
@@ -369,56 +330,74 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
         {/* Right Column: Large Document Inspector */}
         <div className="rounded-xl border border-white/10 bg-[#151E32] p-6">
           {!selectedDriver ? (
-            <div className="flex h-[630px] flex-col items-center justify-center text-center">
+            <div className="flex h-[650px] flex-col items-center justify-center text-center">
               <Car className="h-10 w-10 text-[#475569]" />
               <p className="mt-3 text-base font-semibold text-white">
                 Selecciona un conductor para revisar su expediente
               </p>
               <p className="mt-1 text-sm text-[#94A3B8]">
-                Las cuatro fotografías reglamentarias se mostrarán en formato
-                ampliado.
+                Todas las fotografías y documentos detectados se mostrarán en
+                pantalla completa al hacer clic.
               </p>
             </div>
           ) : (
             <div className="space-y-6">
               {/* Driver Header */}
               <div className="flex flex-wrap items-start justify-between gap-4 border-b border-white/10 pb-5">
-                <div className="space-y-1">
-                  <div className="flex items-center gap-3">
-                    <h3 className="text-xl font-bold text-white">
-                      {selectedDriver.nombre}
-                    </h3>
-                    <span
-                      className={`text-xs font-semibold ${
-                        getStatusLabel(selectedDriver.estado_verificacion).color
-                      }`}
-                    >
-                      · {getStatusLabel(selectedDriver.estado_verificacion).text}
-                    </span>
-                  </div>
-                  <p className="text-xs text-[#94A3B8]">
-                    {selectedDriver.email || 'Sin correo'} ·{' '}
-                    {selectedDriver.telefono} · Vehículo:{' '}
-                    <span className="text-[#E2E8F0]">
-                      {selectedDriver.vehiculo_marca || 'Marca N/D'}{' '}
-                      {selectedDriver.vehiculo_modelo}
-                      {selectedDriver.vehiculo_color
-                        ? ` (${selectedDriver.vehiculo_color})`
-                        : ''}
-                    </span>{' '}
-                    · Placa{' '}
-                    <span className="font-mono font-semibold text-[#FACC15]">
-                      {selectedDriver.vehiculo_placa}
-                    </span>
-                  </p>
-                  {selectedDriver.motivo_rechazo && (
-                    <p className="pt-1 text-xs text-red-300">
-                      Motivo de rechazo anterior:{' '}
-                      <span className="font-medium">
-                        {selectedDriver.motivo_rechazo}
+                <div className="flex items-start gap-4">
+                  {selectedDriver.avatar_url && (
+                    <img
+                      src={selectedDriver.avatar_url}
+                      alt={selectedDriver.nombre}
+                      referrerPolicy="no-referrer"
+                      className="h-14 w-14 shrink-0 rounded-xl border border-white/15 object-cover bg-[#0B1120]"
+                    />
+                  )}
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-3">
+                      <h3 className="text-xl font-bold text-white">
+                        {selectedDriver.nombre}
+                      </h3>
+                      <span
+                        className={`text-xs font-semibold ${
+                          getStatusLabel(selectedDriver.estado_verificacion)
+                            .color
+                        }`}
+                      >
+                        ·{' '}
+                        {
+                          getStatusLabel(selectedDriver.estado_verificacion)
+                            .text
+                        }
+                      </span>
+                      <span className="font-mono text-xs text-[#94A3B8] tabular-nums">
+                        · {uploadedPhotosCount} fotos cargadas
+                      </span>
+                    </div>
+                    <p className="text-xs text-[#94A3B8]">
+                      {selectedDriver.email || 'Sin correo'} ·{' '}
+                      {selectedDriver.telefono} · Vehículo:{' '}
+                      <span className="text-[#E2E8F0]">
+                        {selectedDriver.vehiculo_marca || 'Marca N/D'}{' '}
+                        {selectedDriver.vehiculo_modelo}
+                        {selectedDriver.vehiculo_color
+                          ? ` (${selectedDriver.vehiculo_color})`
+                          : ''}
+                      </span>{' '}
+                      · Placa{' '}
+                      <span className="font-mono font-semibold text-[#FACC15]">
+                        {selectedDriver.vehiculo_placa}
                       </span>
                     </p>
-                  )}
+                    {selectedDriver.motivo_rechazo && (
+                      <p className="pt-1 text-xs text-red-300">
+                        Motivo de rechazo anterior:{' '}
+                        <span className="font-medium">
+                          {selectedDriver.motivo_rechazo}
+                        </span>
+                      </p>
+                    )}
+                  </div>
                 </div>
 
                 {/* Quick Decision Buttons */}
@@ -435,7 +414,7 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
 
                   <button
                     type="button"
-                    onClick={handleApprove}
+                    onClick={() => void handleApprove()}
                     disabled={actionLoading !== null}
                     className="inline-flex items-center gap-2 rounded-xl bg-[#FACC15] px-5 py-2.5 text-xs font-semibold text-[#0B1120] transition hover:bg-[#FDE047] disabled:opacity-50 whitespace-nowrap cursor-pointer"
                   >
@@ -457,7 +436,7 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
               {/* Inline Rejection Reason Form */}
               {rejectComposerOpen && (
                 <form
-                  onSubmit={handleReject}
+                  onSubmit={(e) => void handleReject(e)}
                   className="space-y-4 rounded-xl border border-red-500/35 bg-[#0B1120] p-5"
                 >
                   <div className="flex items-center justify-between">
@@ -514,154 +493,19 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
                 </form>
               )}
 
-              {/* 4 Large Document Cards Grid */}
-              <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
-                {documentSlots.map((slot) => {
-                  const cacheKey = `${selectedDriver.id}-${slot.key}-${slot.url || ''}`;
-                  const isMissingOrBroken =
-                    !slot.url || Boolean(brokenImages[cacheKey]);
-
-                  return (
-                    <div
-                      key={slot.key}
-                      className="overflow-hidden rounded-xl border border-white/10 bg-[#0B1120]"
-                    >
-                      <div className="flex items-center justify-between border-b border-white/10 px-4 py-3">
-                        <div>
-                          <p className="text-sm font-semibold text-white">
-                            {slot.title}
-                          </p>
-                          <p className="text-xs text-[#94A3B8]">
-                            {slot.subtitle}
-                          </p>
-                        </div>
-                        {!isMissingOrBroken && (
-                          <button
-                            type="button"
-                            onClick={() => openLightboxFor(slot.key)}
-                            className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#151E32] px-2.5 py-1.5 text-xs font-medium text-[#CBD5E1] transition hover:border-[#FACC15]/50 hover:text-[#FACC15] cursor-pointer whitespace-nowrap"
-                          >
-                            <Maximize2 className="h-3.5 w-3.5" />
-                            Ampliar
-                          </button>
-                        )}
-                      </div>
-
-                      <div className="relative h-64 w-full bg-[#090E1A]">
-                        {!isMissingOrBroken && slot.url ? (
-                          <button
-                            type="button"
-                            onClick={() => openLightboxFor(slot.key)}
-                            className="group relative h-full w-full cursor-zoom-in overflow-hidden"
-                          >
-                            <img
-                              src={slot.url}
-                              alt={`${slot.title} de ${selectedDriver.nombre}`}
-                              referrerPolicy="no-referrer"
-                              onError={() =>
-                                setBrokenImages((prev) => ({
-                                  ...prev,
-                                  [cacheKey]: true,
-                                }))
-                              }
-                              className="h-full w-full object-contain transition-transform duration-200 group-hover:scale-[1.02]"
-                            />
-                          </button>
-                        ) : (
-                          <div className="flex h-full w-full flex-col items-center justify-center px-6 text-center">
-                            <ImageOff className="h-8 w-8 text-[#475569]" />
-                            <p className="mt-2.5 text-xs font-medium text-[#94A3B8]">
-                              {slot.url
-                                ? 'No se pudo cargar la imagen del documento'
-                                : 'Documento no adjuntado por el conductor'}
-                            </p>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+              {/* Dynamic Gallery of All Photos & Documents */}
+              <UserDocumentsGallery
+                user={selectedDriver}
+                showMissingDriverSlots={true}
+                onApprove={handleApprove}
+                onRejectWithReason={executeReject}
+                actionLoading={actionLoading}
+                columnsClassName="grid-cols-1 gap-5 md:grid-cols-2"
+              />
             </div>
           )}
         </div>
       </div>
-
-      {/* High-Resolution Zoomable Lightbox Modal */}
-      {lightboxOpen && activeDoc && selectedDriver && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={`Inspección de ${activeDoc.title}`}
-          className="fixed inset-0 z-50 flex flex-col bg-[#0B1120]/95 backdrop-blur-sm"
-        >
-          <div className="flex items-center justify-between border-b border-white/10 bg-[#151E32] px-6 py-4">
-            <div>
-              <h4 className="text-base font-bold text-white">
-                {activeDoc.title} — {selectedDriver.nombre}
-              </h4>
-              <p className="text-xs text-[#94A3B8]">
-                Placa {selectedDriver.vehiculo_placa} · {activeDoc.subtitle}
-              </p>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setZoom((z) => Math.max(0.5, z - 0.25))}
-                className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#0B1120] px-3 py-1.5 text-xs text-white hover:border-[#FACC15]/50 cursor-pointer"
-              >
-                <ZoomOut className="h-3.5 w-3.5" />
-                Alejar
-              </button>
-              <span className="font-mono text-xs text-[#CBD5E1] px-2 tabular-nums">
-                {Math.round(zoom * 100)}%
-              </span>
-              <button
-                type="button"
-                onClick={() => setZoom((z) => Math.min(3, z + 0.25))}
-                className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#0B1120] px-3 py-1.5 text-xs text-white hover:border-[#FACC15]/50 cursor-pointer"
-              >
-                <ZoomIn className="h-3.5 w-3.5" />
-                Acercar
-              </button>
-              <button
-                type="button"
-                onClick={() => setRotation((r) => (r + 90) % 360)}
-                className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#0B1120] px-3 py-1.5 text-xs text-white hover:border-[#FACC15]/50 cursor-pointer"
-              >
-                <RotateCw className="h-3.5 w-3.5" />
-                Rotar 90°
-              </button>
-              <button
-                type="button"
-                onClick={() => setLightboxOpen(false)}
-                className="ml-2 inline-flex items-center gap-1 rounded-lg bg-[#FACC15] px-3.5 py-1.5 text-xs font-semibold text-[#0B1120] hover:bg-[#FDE047] cursor-pointer"
-              >
-                <X className="h-3.5 w-3.5" />
-                Cerrar
-              </button>
-            </div>
-          </div>
-
-          <div className="flex-1 overflow-auto flex items-center justify-center p-8">
-            {activeDoc.url ? (
-              <img
-                src={activeDoc.url}
-                alt={activeDoc.title}
-                referrerPolicy="no-referrer"
-                style={{
-                  transform: `scale(${zoom}) rotate(${rotation}deg)`,
-                  transition: 'transform 150ms cubic-bezier(0.16, 1, 0.3, 1)',
-                }}
-                className="max-h-[78vh] max-w-full object-contain rounded-lg"
-              />
-            ) : (
-              <p className="text-sm text-[#94A3B8]">Imagen no disponible</p>
-            )}
-          </div>
-        </div>
-      )}
     </div>
   );
 };

@@ -1,15 +1,28 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertCircle,
+  Camera,
   CheckCircle2,
+  Eye,
   Loader2,
   Search,
   ShieldAlert,
   ShieldCheck,
   Unlock,
   UserX,
+  X,
+  XCircle,
 } from 'lucide-react';
-import { unblockUserWithResetRating } from '../lib/moxiService';
+import {
+  approveDriverAccount,
+  rejectDriverAccount,
+  unblockUserWithResetRating,
+} from '../lib/moxiService';
+import {
+  PRESET_REJECTION_REASONS,
+  UserDocumentsGallery,
+  buildUserGalleryCards,
+} from './UserDocumentsGallery';
 import {
   formatRoleLabel,
   getTrustTier,
@@ -35,6 +48,12 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
   const [roleFilter, setRoleFilter] = useState<RoleFilter>('all');
   const [tierFilter, setTierFilter] = useState<TierFilter>('all');
   const [unblockingId, setUnblockingId] = useState<string | null>(null);
+  const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
+  const [detailActionLoading, setDetailActionLoading] = useState<
+    'approve' | 'reject' | null
+  >(null);
+  const [rejectComposerOpen, setRejectComposerOpen] = useState(false);
+  const [rejectionReason, setRejectionReason] = useState('');
   const [feedback, setFeedback] = useState<{
     type: 'success' | 'error';
     text: string;
@@ -45,6 +64,11 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
     () =>
       users.filter((u) => u.rol === 'conductor' || u.rol === 'pasajero'),
     [users]
+  );
+
+  const selectedUser = useMemo(
+    () => users.find((u) => u.id === selectedUserId) || null,
+    [users, selectedUserId]
   );
 
   const tierCounts = useMemo(() => {
@@ -105,6 +129,75 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
     }
   };
 
+  const handleApproveUser = async (user: MoxiUser) => {
+    setFeedback(null);
+    setDetailActionLoading('approve');
+    try {
+      await approveDriverAccount(user.id);
+      onUserUpdated(user.id, {
+        estado_verificacion: 'aprobado',
+        motivo_rechazo: null,
+      });
+      setRejectComposerOpen(false);
+      setFeedback({
+        type: 'success',
+        text: `${user.nombre} ha sido aprobado correctamente.`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? `No se pudo aprobar a ${user.nombre}: ${err.message}`
+            : 'Error al aprobar cuenta.',
+      });
+    } finally {
+      setDetailActionLoading(null);
+    }
+  };
+
+  const handleRejectUser = async (user: MoxiUser, reason: string) => {
+    if (!reason.trim()) {
+      setFeedback({
+        type: 'error',
+        text: 'Escribe o selecciona un motivo antes de rechazar.',
+      });
+      return;
+    }
+
+    setFeedback(null);
+    setDetailActionLoading('reject');
+    try {
+      await rejectDriverAccount(user.id, reason.trim());
+      onUserUpdated(user.id, {
+        estado_verificacion: 'rechazado',
+        motivo_rechazo: reason.trim(),
+      });
+      setRejectComposerOpen(false);
+      setRejectionReason('');
+      setFeedback({
+        type: 'success',
+        text: `Verificación de ${user.nombre} rechazada con motivo registrado.`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? `No se pudo rechazar a ${user.nombre}: ${err.message}`
+            : 'Error al registrar rechazo.',
+      });
+    } finally {
+      setDetailActionLoading(null);
+    }
+  };
+
+  const openUserDetail = (userId: string) => {
+    setSelectedUserId(userId);
+    setRejectComposerOpen(false);
+    setRejectionReason('');
+  };
+
   return (
     <div className="space-y-6">
       <div>
@@ -112,8 +205,8 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
           Moderación y Semáforo de Usuarios
         </h2>
         <p className="mt-1 text-sm text-[#94A3B8]">
-          Control de confiabilidad para conductores y pasajeros según su
-          calificación histórica y bloqueos automáticos.
+          Control de confiabilidad para conductores y pasajeros, inspección de
+          fotografías/documentos y desbloqueo de cuentas.
         </p>
       </div>
 
@@ -321,6 +414,7 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
                 <th className="px-4 py-3.5">Rol</th>
                 <th className="px-4 py-3.5 text-right">Calificación</th>
                 <th className="px-4 py-3.5">Semáforo de Confiabilidad</th>
+                <th className="px-4 py-3.5 text-right">Fotos / Docs</th>
                 <th className="px-4 py-3.5 text-right">Viajes</th>
                 <th className="px-5 py-3.5 text-right">Acciones</th>
               </tr>
@@ -344,6 +438,9 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
                     <td className="px-4 py-4">
                       <div className="ml-auto h-4 w-10 rounded bg-white/10" />
                     </td>
+                    <td className="px-4 py-4">
+                      <div className="ml-auto h-4 w-10 rounded bg-white/10" />
+                    </td>
                     <td className="px-5 py-4">
                       <div className="ml-auto h-8 w-28 rounded bg-white/10" />
                     </td>
@@ -352,7 +449,7 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
               ) : filteredUsers.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={6}
+                    colSpan={7}
                     className="px-6 py-12 text-center text-sm text-[#94A3B8]"
                   >
                     No se encontraron usuarios con los filtros actuales.
@@ -363,24 +460,45 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
                   const trust = getTrustTier(u.calificacion, u.bloqueado);
                   const isBlocked = trust.tier === 'bloqueado';
                   const isUpdating = unblockingId === u.id;
+                  const photoCount = buildUserGalleryCards(u, false).length;
 
                   return (
                     <tr
                       key={u.id}
-                      className={`transition-colors ${
+                      onClick={() => openUserDetail(u.id)}
+                      className={`cursor-pointer transition-colors ${
                         isBlocked
                           ? 'bg-red-500/[0.04] hover:bg-red-500/[0.08]'
-                          : 'hover:bg-white/[0.025]'
+                          : 'hover:bg-white/[0.03]'
                       }`}
                     >
                       <td className="px-5 py-3.5">
-                        <p className="font-semibold text-white">{u.nombre}</p>
-                        <p className="mt-0.5 text-xs text-[#94A3B8]">
-                          {u.email || 'Sin correo'} · {u.telefono}
-                          {u.rol === 'conductor' && u.vehiculo_placa !== 'Sin placa'
-                            ? ` · Placa ${u.vehiculo_placa}`
-                            : ''}
-                        </p>
+                        <div className="flex items-center gap-3">
+                          {u.avatar_url ? (
+                            <img
+                              src={u.avatar_url}
+                              alt={u.nombre}
+                              referrerPolicy="no-referrer"
+                              className="h-9 w-9 shrink-0 rounded-lg border border-white/10 object-cover bg-[#0B1120]"
+                            />
+                          ) : (
+                            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-[#0B1120] text-xs font-bold text-[#94A3B8]">
+                              {u.nombre.slice(0, 2).toUpperCase()}
+                            </div>
+                          )}
+                          <div className="min-w-0">
+                            <p className="font-semibold text-white truncate">
+                              {u.nombre}
+                            </p>
+                            <p className="mt-0.5 text-xs text-[#94A3B8] truncate">
+                              {u.email || 'Sin correo'} · {u.telefono}
+                              {u.rol === 'conductor' &&
+                              u.vehiculo_placa !== 'Sin placa'
+                                ? ` · Placa ${u.vehiculo_placa}`
+                                : ''}
+                            </p>
+                          </div>
+                        </div>
                       </td>
 
                       <td className="px-4 py-3.5 text-xs font-medium text-[#CBD5E1]">
@@ -415,40 +533,59 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
                       </td>
 
                       <td className="px-4 py-3.5 text-right font-mono text-xs text-[#CBD5E1] tabular-nums">
+                        <span className="inline-flex items-center gap-1">
+                          <Camera className="h-3.5 w-3.5 text-[#FACC15]" />
+                          {photoCount}
+                        </span>
+                      </td>
+
+                      <td className="px-4 py-3.5 text-right font-mono text-xs text-[#CBD5E1] tabular-nums">
                         {u.total_viajes}
                       </td>
 
-                      <td className="px-5 py-3.5 text-right">
-                        {isBlocked ? (
+                      <td
+                        className="px-5 py-3.5 text-right"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <div className="inline-flex items-center justify-end gap-2">
                           <button
                             type="button"
-                            onClick={() => handleUnblock(u)}
-                            disabled={isUpdating}
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-[#FACC15] px-3.5 py-2 text-xs font-semibold text-[#0B1120] transition hover:bg-[#FDE047] disabled:opacity-60 whitespace-nowrap cursor-pointer"
+                            onClick={() => openUserDetail(u.id)}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#0B1120] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] transition hover:border-[#FACC15]/50 hover:text-[#FACC15] whitespace-nowrap cursor-pointer"
                           >
-                            {isUpdating ? (
-                              <>
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                Desbloqueando...
-                              </>
-                            ) : (
-                              <>
-                                <Unlock className="h-3.5 w-3.5" />
-                                Desbloquear usuario
-                              </>
-                            )}
+                            <Eye className="h-3.5 w-3.5" />
+                            Ver expediente
                           </button>
-                        ) : trust.tier === 'precaucion' ? (
-                          <span className="inline-flex items-center gap-1.5 text-xs text-orange-400">
-                            <ShieldAlert className="h-3.5 w-3.5" />
-                            Bajo observación
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1.5 text-xs text-[#64748B]">
-                            <ShieldCheck className="h-3.5 w-3.5 text-emerald-500/70" />
-                            Cuenta activa
-                          </span>
-                        )}
+
+                          {isBlocked ? (
+                            <button
+                              type="button"
+                              onClick={() => void handleUnblock(u)}
+                              disabled={isUpdating}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-[#FACC15] px-3 py-1.5 text-xs font-semibold text-[#0B1120] transition hover:bg-[#FDE047] disabled:opacity-60 whitespace-nowrap cursor-pointer"
+                            >
+                              {isUpdating ? (
+                                <>
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  Desbloqueando...
+                                </>
+                              ) : (
+                                <>
+                                  <Unlock className="h-3.5 w-3.5" />
+                                  Desbloquear
+                                </>
+                              )}
+                            </button>
+                          ) : trust.tier === 'precaucion' ? (
+                            <span className="inline-flex items-center gap-1 text-xs text-orange-400">
+                              <ShieldAlert className="h-3.5 w-3.5" />
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 text-xs text-emerald-500/70">
+                              <ShieldCheck className="h-3.5 w-3.5" />
+                            </span>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );
@@ -462,7 +599,8 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
           <div className="flex items-center justify-between border-t border-white/10 bg-[#0E1629] px-5 py-3 text-xs text-[#94A3B8]">
             <span className="tabular-nums">
               Mostrando {filteredUsers.length} de {operationalUsers.length}{' '}
-              usuarios
+              usuarios · Haz clic en cualquier fila para ver sus fotos y
+              documentos
             </span>
             <span className="inline-flex items-center gap-1.5">
               <UserX className="h-3.5 w-3.5 text-red-400" />
@@ -472,6 +610,221 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
           </div>
         )}
       </div>
+
+      {/* User Detail Modal with Full Photo/Document Gallery & Direct Approve/Reject */}
+      {selectedUser && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Expediente de ${selectedUser.nombre}`}
+          className="fixed inset-0 z-40 flex items-center justify-center bg-[#0B1120]/85 p-4 backdrop-blur-sm"
+        >
+          <div className="flex max-h-[90vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#151E32] shadow-2xl">
+            {/* Modal Header */}
+            <div className="flex flex-wrap items-start justify-between gap-4 border-b border-white/10 bg-[#0E1629] px-6 py-5">
+              <div className="flex items-start gap-4">
+                {selectedUser.avatar_url ? (
+                  <img
+                    src={selectedUser.avatar_url}
+                    alt={selectedUser.nombre}
+                    referrerPolicy="no-referrer"
+                    className="h-14 w-14 shrink-0 rounded-xl border border-white/15 object-cover bg-[#0B1120]"
+                  />
+                ) : (
+                  <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl border border-white/15 bg-[#0B1120] text-base font-bold text-[#FACC15]">
+                    {selectedUser.nombre.slice(0, 2).toUpperCase()}
+                  </div>
+                )}
+
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <h3 className="text-xl font-bold text-white">
+                      {selectedUser.nombre}
+                    </h3>
+                    <span className="text-xs font-semibold text-[#FACC15]">
+                      · {formatRoleLabel(selectedUser.rol)}
+                    </span>
+                    <span
+                      className={`text-xs font-semibold ${
+                        getTrustTier(
+                          selectedUser.calificacion,
+                          selectedUser.bloqueado
+                        ).textColor
+                      }`}
+                    >
+                      · {selectedUser.calificacion.toFixed(1)} ★ (
+                      {
+                        getTrustTier(
+                          selectedUser.calificacion,
+                          selectedUser.bloqueado
+                        ).label
+                      }
+                      )
+                    </span>
+                  </div>
+
+                  <p className="text-xs text-[#94A3B8]">
+                    {selectedUser.email || 'Sin correo'} ·{' '}
+                    {selectedUser.telefono}
+                    {selectedUser.rol === 'conductor' ||
+                    selectedUser.vehiculo_placa !== 'Sin placa'
+                      ? ` · ${selectedUser.vehiculo_marca || 'Vehículo'} ${
+                          selectedUser.vehiculo_modelo
+                        } · Placa ${selectedUser.vehiculo_placa}`
+                      : ''}
+                  </p>
+
+                  <p className="text-xs text-[#94A3B8]">
+                    Estado de verificación:{' '}
+                    <span className="font-semibold text-white">
+                      {selectedUser.estado_verificacion}
+                    </span>
+                    {selectedUser.motivo_rechazo
+                      ? ` · Motivo anterior: ${selectedUser.motivo_rechazo}`
+                      : ''}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                {(selectedUser.bloqueado || selectedUser.calificacion <= 1.4) && (
+                  <button
+                    type="button"
+                    onClick={() => void handleUnblock(selectedUser)}
+                    disabled={unblockingId === selectedUser.id}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[#FACC15]/40 bg-[#FACC15]/10 px-3.5 py-2 text-xs font-semibold text-[#FACC15] transition hover:bg-[#FACC15]/20 disabled:opacity-50 cursor-pointer"
+                  >
+                    {unblockingId === selectedUser.id ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Unlock className="h-3.5 w-3.5" />
+                    )}
+                    Desbloquear (2.0 ★)
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setRejectComposerOpen((prev) => !prev)}
+                  disabled={detailActionLoading !== null}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-red-500/40 bg-red-500/10 px-3.5 py-2 text-xs font-semibold text-red-300 transition hover:bg-red-500/20 disabled:opacity-50 cursor-pointer"
+                >
+                  <XCircle className="h-4 w-4" />
+                  Rechazar con motivo
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleApproveUser(selectedUser)}
+                  disabled={detailActionLoading !== null}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#FACC15] px-4 py-2 text-xs font-semibold text-[#0B1120] transition hover:bg-[#FDE047] disabled:opacity-50 cursor-pointer"
+                >
+                  {detailActionLoading === 'approve' ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      Aprobando...
+                    </>
+                  ) : (
+                    <>
+                      <CheckCircle2 className="h-4 w-4" />
+                      Aprobar
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  aria-label="Cerrar expediente"
+                  onClick={() => setSelectedUserId(null)}
+                  className="rounded-xl border border-white/10 bg-[#151E32] p-2 text-[#94A3B8] transition hover:border-white/25 hover:text-white cursor-pointer"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            {/* Modal Body */}
+            <div className="flex-1 overflow-y-auto p-6 space-y-5">
+              {rejectComposerOpen && (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleRejectUser(selectedUser, rejectionReason);
+                  }}
+                  className="space-y-3 rounded-xl border border-red-500/35 bg-[#0B1120] p-4"
+                >
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-sm font-semibold text-red-300">
+                      Especificar motivo de rechazo
+                    </h4>
+                    <button
+                      type="button"
+                      onClick={() => setRejectComposerOpen(false)}
+                      className="text-xs text-[#94A3B8] hover:text-white cursor-pointer"
+                    >
+                      Cancelar
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2">
+                    {PRESET_REJECTION_REASONS.map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setRejectionReason(preset)}
+                        className="rounded-lg border border-white/10 bg-[#151E32] px-3 py-1.5 text-xs text-[#CBD5E1] transition hover:border-red-400/50 hover:text-white cursor-pointer"
+                      >
+                        {preset}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-3">
+                    <input
+                      type="text"
+                      required
+                      value={rejectionReason}
+                      onChange={(e) => setRejectionReason(e.target.value)}
+                      placeholder="Describe el motivo de rechazo..."
+                      className="flex-1 min-w-[260px] rounded-lg border border-white/10 bg-[#151E32] px-3.5 py-2 text-sm text-white placeholder-[#64748B] outline-none focus:border-red-400"
+                    />
+                    <button
+                      type="submit"
+                      disabled={detailActionLoading === 'reject'}
+                      className="inline-flex items-center gap-2 rounded-lg bg-red-500 px-4 py-2 text-xs font-semibold text-white hover:bg-red-600 disabled:opacity-60 cursor-pointer"
+                    >
+                      {detailActionLoading === 'reject' ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          Rechazando...
+                        </>
+                      ) : (
+                        'Confirmar rechazo'
+                      )}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              <div>
+                <h4 className="mb-3 text-sm font-semibold text-white">
+                  Galería de fotografías y documentos del usuario
+                </h4>
+                <UserDocumentsGallery
+                  user={selectedUser}
+                  showMissingDriverSlots={selectedUser.rol === 'conductor'}
+                  onApprove={() => handleApproveUser(selectedUser)}
+                  onRejectWithReason={(reason) =>
+                    handleRejectUser(selectedUser, reason)
+                  }
+                  actionLoading={detailActionLoading}
+                  columnsClassName="grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
