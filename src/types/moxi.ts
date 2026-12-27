@@ -1,0 +1,155 @@
+export type TeamRole = 'admin' | 'coordinador' | 'moderador';
+export type UserRole = TeamRole | 'conductor' | 'pasajero';
+
+export type TrustTier = 'confiable' | 'moderado' | 'precaucion' | 'bloqueado';
+
+export type VerificationStatus = 'pendiente' | 'en_revision' | 'aprobado' | 'rechazado';
+
+export type ModuleId =
+  | 'overview'
+  | 'moderation'
+  | 'approvals'
+  | 'messaging'
+  | 'team';
+
+export interface MoxiUser {
+  id: string;
+  nombre: string;
+  email: string;
+  telefono: string;
+  rol: UserRole;
+  calificacion: number;
+  bloqueado: boolean;
+  disponible: boolean;
+  latitud: number | null;
+  longitud: number | null;
+  estado_verificacion: VerificationStatus;
+  motivo_rechazo: string | null;
+  vehiculo_marca: string;
+  vehiculo_modelo: string;
+  vehiculo_placa: string;
+  vehiculo_color: string;
+  licencia_url: string | null;
+  soat_url: string | null;
+  tarjeta_propiedad_url: string | null;
+  vehiculo_url: string | null;
+  total_viajes: number;
+  created_at: string;
+}
+
+export interface MoxiTrip {
+  id: string;
+  estado: string;
+  origen_texto: string;
+  destino_texto: string;
+  origen_lat: number | null;
+  origen_lng: number | null;
+  destino_lat: number | null;
+  destino_lng: number | null;
+  conductor_id: string | null;
+  pasajero_id: string | null;
+  conductor_nombre: string;
+  pasajero_nombre: string;
+  vehiculo_placa: string;
+  tarifa: number | null;
+  created_at: string;
+}
+
+export type MessagePriority = 'informativo' | 'importante' | 'urgente';
+export type MessageScope = 'masivo' | 'directo';
+export type BroadcastAudience = 'todos' | 'conductores' | 'pasajeros';
+
+export interface MoxiNotification {
+  id: string;
+  titulo: string;
+  mensaje: string;
+  tipo: MessageScope;
+  audiencia: string;
+  destinatario_id: string | null;
+  destinatario_nombre: string | null;
+  prioridad: MessagePriority;
+  enviado_por: string;
+  created_at: string;
+}
+
+export interface TrustTierMeta {
+  tier: TrustTier;
+  label: string;
+  rangeLabel: string;
+  dotColor: string;
+  textColor: string;
+  borderColor: string;
+  surfaceBg: string;
+}
+
+export function getTrustTier(calificacion: number, bloqueado: boolean): TrustTierMeta {
+  const score = Number.isFinite(calificacion) ? calificacion : 5.0;
+
+  if (bloqueado || score <= 1.4) {
+    return {
+      tier: 'bloqueado',
+      label: 'Bloqueado',
+      rangeLabel: '≤ 1.4 ★',
+      dotColor: 'bg-red-500',
+      textColor: 'text-red-400',
+      borderColor: 'border-red-500/30',
+      surfaceBg: 'bg-red-500/10',
+    };
+  }
+
+  if (score >= 4.5) {
+    return {
+      tier: 'confiable',
+      label: 'Confiable',
+      rangeLabel: '4.5 – 5.0 ★',
+      dotColor: 'bg-emerald-500',
+      textColor: 'text-emerald-400',
+      borderColor: 'border-emerald-500/30',
+      surfaceBg: 'bg-emerald-500/10',
+    };
+  }
+
+  if (score >= 3.5) {
+    return {
+      tier: 'moderado',
+      label: 'Moderado',
+      rangeLabel: '3.5 – 4.4 ★',
+      dotColor: 'bg-[#FACC15]',
+      textColor: 'text-[#FACC15]',
+      borderColor: 'border-[#FACC15]/30',
+      surfaceBg: 'bg-[#FACC15]/10',
+    };
+  }
+
+  return {
+    tier: 'precaucion',
+    label: 'Precaución',
+    rangeLabel: '1.5 – 3.4 ★',
+    dotColor: 'bg-orange-500',
+    textColor: 'text-orange-400',
+    borderColor: 'border-orange-500/30',
+    surfaceBg: 'bg-orange-500/10',
+  };
+}
+
+export function isTeamRole(role: string | undefined | null): role is TeamRole {
+  const normalized = (role || '').toLowerCase().trim();
+  return normalized === 'admin' || normalized === 'coordinador' || normalized === 'moderador';
+}
+
+export function formatRoleLabel(role: UserRole): string {
+  switch (role) {
+    case 'admin':
+      return 'Administrador';
+    case 'coordinador':
+      return 'Coordinador';
+    case 'moderador':
+      return 'Moderador';
+    case 'conductor':
+      return 'Conductor';
+    case 'pasajero':
+      return 'Pasajero';
+    default:
+      return role;
+  }
+}
