@@ -29,7 +29,9 @@ interface SignedUrlCacheEntry {
 }
 
 const SIGNED_URL_TTL_MS = 50 * 60 * 1000;
+const MISSING_FILE_CACHE_TTL_MS = 60 * 1000;
 const signedUrlCache = new Map<string, SignedUrlCacheEntry>();
+const missingStoragePathCache = new Map<string, number>();
 
 interface PostgrestLikeError {
   message?: string;
@@ -761,7 +763,7 @@ function classifyDocumentField(fieldKey: string): {
     return {
       category: 'perfil',
       slotKey: 'avatar',
-      label: 'Selfie de perfil',
+      label: 'Foto de perfil en vivo',
       subtitle: 'Imagen principal de la cuenta',
     };
   }
@@ -776,7 +778,7 @@ function classifyDocumentField(fieldKey: string): {
     return {
       category: 'tarjeta_propiedad',
       slotKey: 'tarjeta_propiedad',
-      label: `Tarjeta de propiedad / Licencia de tránsito${sideLabel}`,
+      label: `Tarjeta / Licencia de tránsito${sideLabel}`,
       subtitle: 'Datos del vehículo y propietario',
     };
   }
@@ -817,9 +819,7 @@ function classifyDocumentField(fieldKey: string): {
     return {
       category: 'identidad',
       slotKey,
-      label: isBack
-        ? 'Cédula de ciudadanía (Reverso / código de barras)'
-        : 'Cédula de ciudadanía (Frente)',
+      label: isBack ? 'Cédula (Reverso)' : 'Cédula (Frente)',
       subtitle: isBack
         ? 'Reverso y código de barras legible'
         : 'Anverso del documento de identidad',
@@ -2810,6 +2810,71 @@ export async function fetchAllUsers(): Promise<{
     })
   );
 
+  // Auto-map confirmed canonical files inside kyc-documentos/{userId}/ via createSignedUrl
+  // even when corresponding columns in usuarios / vehiculos_documentos are null.
+  await Promise.allSettled(
+    users.map(async (u) => {
+      const canonicalMap = await resolveUserStorageKycFiles(u);
+      const entries = Object.values(canonicalMap);
+      if (entries.length === 0) return;
+
+      const addedDocs: UserDocumentPhoto[] = [];
+      for (const entry of entries) {
+        if (entry.slotKey === 'avatar' && !u.avatar_url) {
+          u.avatar_url = entry.url;
+        } else if (entry.slotKey === 'cedula_frente' && !u.cedula_url) {
+          u.cedula_url = entry.url;
+        } else if (entry.slotKey === 'cedula_reverso' && !u.cedula_reverso_url) {
+          u.cedula_reverso_url = entry.url;
+        } else if (entry.slotKey === 'licencia_frente' && !u.licencia_url) {
+          u.licencia_url = entry.url;
+        } else if (
+          entry.slotKey === 'tarjeta_propiedad' &&
+          !u.tarjeta_propiedad_url
+        ) {
+          u.tarjeta_propiedad_url = entry.url;
+        } else if (entry.slotKey === 'placa' && !u.placa_url) {
+          u.placa_url = entry.url;
+        }
+
+        const alreadyHasSlot = u.documentos_galeria.some(
+          (doc) =>
+            doc.slotKey === entry.slotKey ||
+            canonicalizePhotoIdentity(doc.rawPath || doc.url) ===
+              canonicalizePhotoIdentity(entry.storagePath)
+        );
+        if (!alreadyHasSlot) {
+          const fallbackStatus: DocumentPhotoStatus =
+            u.estado_verificacion === 'aprobado'
+              ? 'aprobado'
+              : u.estado_verificacion === 'rechazado'
+              ? 'rechazado'
+              : 'pendiente';
+          addedDocs.push({
+            id: `storage:${entry.slotKey}:${u.id}`,
+            fieldKey: entry.filename,
+            sourceTable: KYC_STORAGE_BUCKET,
+            category: entry.category,
+            slotKey: entry.slotKey,
+            label: entry.label,
+            subtitle: entry.subtitle,
+            url: entry.url,
+            rawPath: entry.storagePath,
+            estado: fallbackStatus,
+            motivo_rechazo: null,
+          });
+        }
+      }
+
+      if (addedDocs.length > 0) {
+        u.documentos_galeria = deduplicateGalleryPhotos([
+          ...u.documentos_galeria,
+          ...addedDocs,
+        ]);
+      }
+    })
+  );
+
   return {
     users: sortByDateDesc(users),
     warnings,
@@ -4212,6 +4277,223 @@ function collectUserStorageFolders(user: MoxiUser): string[] {
   return Array.from(folders);
 }
 
+export interface CanonicalKycFileSpec {
+  filename: string;
+  stem: string;
+  slotKey: KycDocumentSlotKey;
+  category: DocumentPhotoCategory;
+  label: string;
+  subtitle: string;
+}
+
+export const CANONICAL_KYC_STORAGE_FILES: CanonicalKycFileSpec[] = [
+  {
+    filename: 'profile_live.jpg',
+    stem: 'profile_live',
+    slotKey: 'avatar',
+    category: 'perfil',
+    label: 'Foto de perfil en vivo',
+    subtitle: 'Imagen principal de la cuenta',
+  },
+  {
+    filename: 'cedula_front.jpg',
+    stem: 'cedula_front',
+    slotKey: 'cedula_frente',
+    category: 'identidad',
+    label: 'Cédula (Frente)',
+    subtitle: 'Anverso del documento de identidad',
+  },
+  {
+    filename: 'cedula_back.jpg',
+    stem: 'cedula_back',
+    slotKey: 'cedula_reverso',
+    category: 'identidad',
+    label: 'Cédula (Reverso)',
+    subtitle: 'Reverso y código de barras legible',
+  },
+  {
+    filename: 'driver_license.jpg',
+    stem: 'driver_license',
+    slotKey: 'licencia_frente',
+    category: 'licencia',
+    label: 'Licencia de conducción (Pase)',
+    subtitle: 'Vigencia, categoría y número del pase',
+  },
+  {
+    filename: 'property_card.jpg',
+    stem: 'property_card',
+    slotKey: 'tarjeta_propiedad',
+    category: 'tarjeta_propiedad',
+    label: 'Tarjeta / Licencia de tránsito',
+    subtitle: 'Datos del vehículo y propietario',
+  },
+  {
+    filename: 'plate_photo.jpg',
+    stem: 'plate_photo',
+    slotKey: 'placa',
+    category: 'vehiculo',
+    label: 'Foto de placa en vivo',
+    subtitle: 'Verificación visual de la matrícula',
+  },
+];
+
+export interface ResolvedCanonicalKycFile {
+  slotKey: KycDocumentSlotKey;
+  category: DocumentPhotoCategory;
+  label: string;
+  subtitle: string;
+  filename: string;
+  storagePath: string;
+  url: string;
+}
+
+async function createSignedUrlIfExists(
+  storagePath: string,
+  options?: { forceSign?: boolean }
+): Promise<string | null> {
+  const cleanPath = storagePath.trim().replace(/^\/+/, '');
+  if (!cleanPath) return null;
+
+  const cacheKey = `${KYC_STORAGE_BUCKET}:${cleanPath}`;
+  if (!options?.forceSign) {
+    const cached = signedUrlCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now() && cached.source === 'signed' && cached.url) {
+      return cached.url;
+    }
+    const missingUntil = missingStoragePathCache.get(cacheKey);
+    if (missingUntil && missingUntil > Date.now()) {
+      return null;
+    }
+  }
+
+  const supabase = getSupabaseClient();
+  try {
+    const { data, error } = await withTimeout(
+      supabase.storage
+        .from(KYC_STORAGE_BUCKET)
+        .createSignedUrl(cleanPath, 3600),
+      8000,
+      `Firma directa de ${cleanPath}`
+    );
+
+    if (!error && data?.signedUrl) {
+      missingStoragePathCache.delete(cacheKey);
+      signedUrlCache.set(cacheKey, {
+        url: data.signedUrl,
+        source: 'signed',
+        storagePath: cleanPath,
+        expiresAt: Date.now() + SIGNED_URL_TTL_MS,
+      });
+      return data.signedUrl;
+    }
+
+    missingStoragePathCache.set(
+      cacheKey,
+      Date.now() + MISSING_FILE_CACHE_TTL_MS
+    );
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves the real KYC files saved inside `kyc-documentos/{userId}/` directly
+ * using `createSignedUrl("{userId}/{nombre_archivo}", 3600)` so every image loads
+ * even when the corresponding column in `usuarios` or `vehiculos_documentos` is null.
+ */
+export async function resolveUserStorageKycFiles(
+  user: MoxiUser,
+  options?: { forceSign?: boolean }
+): Promise<Partial<Record<KycDocumentSlotKey, ResolvedCanonicalKycFile>>> {
+  const folders = collectUserStorageFolders(user);
+  const primaryFolder = (user.id || '').trim().replace(/^\/+|\/+$/g, '') || folders[0];
+  if (!primaryFolder) return {};
+
+  const candidateFolders = Array.from(new Set([primaryFolder, ...folders]));
+  const result: Partial<Record<KycDocumentSlotKey, ResolvedCanonicalKycFile>> = {};
+
+  // Check exact "{userId}/{nombre_archivo}" via createSignedUrl in parallel
+  await Promise.allSettled(
+    CANONICAL_KYC_STORAGE_FILES.map(async (spec) => {
+      for (const folder of candidateFolders) {
+        const storagePath = `${folder}/${spec.filename}`;
+        const signedUrl = await createSignedUrlIfExists(storagePath, options);
+        if (signedUrl) {
+          result[spec.slotKey] = {
+            slotKey: spec.slotKey,
+            category: spec.category,
+            label: spec.label,
+            subtitle: spec.subtitle,
+            filename: spec.filename,
+            storagePath,
+            url: signedUrl,
+          };
+          return;
+        }
+      }
+    })
+  );
+
+  // If any canonical slot wasn't found by exact .jpg name, inspect Storage folder listing once
+  const missingSpecs = CANONICAL_KYC_STORAGE_FILES.filter(
+    (spec) => !result[spec.slotKey]
+  );
+  if (missingSpecs.length > 0) {
+    const supabase = getSupabaseClient();
+    const listedPaths: string[] = [];
+
+    for (const folder of candidateFolders.slice(0, 3)) {
+      try {
+        const { data, error } = await withTimeout(
+          supabase.storage
+            .from(KYC_STORAGE_BUCKET)
+            .list(folder, { limit: 100 }),
+          8000,
+          `Listado de ${KYC_STORAGE_BUCKET}/${folder}`
+        );
+        if (error || !Array.isArray(data)) continue;
+        for (const item of data) {
+          if (!item?.name || item.name.startsWith('.')) continue;
+          if (item.id === null && !IMAGE_EXTENSION_RE.test(item.name)) continue;
+          listedPaths.push(`${folder}/${item.name}`);
+        }
+      } catch {
+        // Ignore unreachable folders silently
+      }
+    }
+
+    await Promise.allSettled(
+      missingSpecs.map(async (spec) => {
+        const matchPath = listedPaths.find((fullPath) => {
+          const base = (fullPath.split('/').pop() || '').toLowerCase();
+          const baseStem = base.replace(/\.[^.]+$/, '');
+          return (
+            base === spec.filename.toLowerCase() ||
+            baseStem === spec.stem ||
+            (spec.slotKey === 'placa' && /(placa|plate)/i.test(base))
+          );
+        });
+        if (!matchPath) return;
+        const signedUrl = await createSignedUrlIfExists(matchPath, options);
+        if (signedUrl) {
+          result[spec.slotKey] = {
+            slotKey: spec.slotKey,
+            category: spec.category,
+            label: spec.label,
+            subtitle: spec.subtitle,
+            filename: matchPath.split('/').pop() || spec.filename,
+            storagePath: matchPath,
+            url: signedUrl,
+          };
+        }
+      })
+    );
+  }
+
+  return result;
+}
+
 /**
  * Lists files inside the user's folder(s) in Supabase Storage bucket `kyc-documentos`
  * and locates any image matching placa, plate, vehiculo, or moto.
@@ -4342,7 +4624,7 @@ export async function uploadDriverPlatePhoto(
   const targetFolder = folders[0] || user.id;
   const rawExt = (file.name.split('.').pop() || 'jpg').toLowerCase();
   const ext = /^(jpg|jpeg|png|webp|gif|avif|heic)$/.test(rawExt) ? rawExt : 'jpg';
-  const storagePath = `${targetFolder}/placa_${Date.now()}.${ext}`;
+  const storagePath = `${targetFolder}/plate_photo.${ext === 'jpeg' ? 'jpg' : ext}`;
 
   const { error: uploadError } = await withTimeout(
     supabase.storage.from(KYC_STORAGE_BUCKET).upload(storagePath, file, {
@@ -4358,6 +4640,10 @@ export async function uploadDriverPlatePhoto(
       `Error al subir imagen a ${KYC_STORAGE_BUCKET}: ${uploadError.message}`
     );
   }
+
+  const cacheKey = `${KYC_STORAGE_BUCKET}:${storagePath}`;
+  signedUrlCache.delete(cacheKey);
+  missingStoragePathCache.delete(cacheKey);
 
   const signed = await resolveKycPhotoUrl(storagePath, { forceSign: true });
   const finalUrl = signed.url || storagePath;
@@ -4450,6 +4736,7 @@ export const supabaseService = {
   updateIndividualDocumentStatus,
   updateDriverLicenseExpiry,
   findUserPlatePhotoInStorage,
+  resolveUserStorageKycFiles,
   uploadDriverPlatePhoto,
   canonicalizePhotoIdentity,
   resolveKycPhotoUrl,

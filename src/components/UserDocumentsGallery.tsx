@@ -19,11 +19,12 @@ import {
 import {
   canonicalizePhotoIdentity,
   extractKycStoragePath,
-  findUserPlatePhotoInStorage,
   resolveKycPhotoUrl,
+  resolveUserStorageKycFiles,
   updateDriverLicenseExpiry,
   updateIndividualDocumentStatus,
   uploadDriverPlatePhoto,
+  type ResolvedCanonicalKycFile,
 } from '../lib/moxiService';
 import type {
   DocumentPhotoCategory,
@@ -110,7 +111,7 @@ const PASSENGER_CORE_SLOTS: Array<{
   {
     slotKey: 'avatar',
     category: 'perfil',
-    title: 'Foto de perfil / Selfie',
+    title: 'Foto de perfil en vivo',
     subtitle: 'Imagen principal de la cuenta',
   },
   {
@@ -122,13 +123,13 @@ const PASSENGER_CORE_SLOTS: Array<{
   {
     slotKey: 'cedula_frente',
     category: 'identidad',
-    title: 'Cédula de ciudadanía (Frente)',
+    title: 'Cédula (Frente)',
     subtitle: 'Anverso del documento de identidad',
   },
   {
     slotKey: 'cedula_reverso',
     category: 'identidad',
-    title: 'Cédula de ciudadanía (Reverso / código de barras)',
+    title: 'Cédula (Reverso)',
     subtitle: 'Reverso y código de barras legible',
   },
 ];
@@ -149,7 +150,7 @@ const DRIVER_CORE_SLOTS: Array<{
   {
     slotKey: 'tarjeta_propiedad',
     category: 'tarjeta_propiedad',
-    title: 'Tarjeta de propiedad / Licencia de tránsito',
+    title: 'Tarjeta / Licencia de tránsito',
     subtitle: 'Datos del vehículo y propietario',
   },
   {
@@ -389,7 +390,7 @@ export function buildUserGalleryCards(
       url: user.avatar_url,
       category: 'perfil',
       slotKey: 'avatar',
-      title: 'Selfie de perfil',
+      title: 'Foto de perfil en vivo',
       subtitle: 'Imagen principal de la cuenta',
       fieldKey: 'avatar_url',
     },
@@ -405,7 +406,7 @@ export function buildUserGalleryCards(
       url: user.cedula_url,
       category: 'identidad',
       slotKey: 'cedula_frente',
-      title: 'Cédula de ciudadanía (Frente)',
+      title: 'Cédula (Frente)',
       subtitle: 'Anverso del documento de identidad',
       fieldKey: 'cedula_url',
     },
@@ -413,7 +414,7 @@ export function buildUserGalleryCards(
       url: user.cedula_reverso_url,
       category: 'identidad',
       slotKey: 'cedula_reverso',
-      title: 'Cédula de ciudadanía (Reverso / código de barras)',
+      title: 'Cédula (Reverso)',
       subtitle: 'Reverso y código de barras legible',
       fieldKey: 'cedula_reverso_url',
     },
@@ -437,7 +438,7 @@ export function buildUserGalleryCards(
       url: user.tarjeta_propiedad_url,
       category: 'tarjeta_propiedad',
       slotKey: 'tarjeta_propiedad',
-      title: 'Tarjeta de propiedad / Licencia de tránsito',
+      title: 'Tarjeta / Licencia de tránsito',
       subtitle: 'Datos del vehículo y propietario',
       fieldKey: 'tarjeta_propiedad_url',
     },
@@ -577,20 +578,10 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
     [user, showMissingDriverSlots, mode]
   );
 
-  // Storage folder auto-discovery for missing live plate photo
-  const [plateStorageLookup, setPlateStorageLookup] = useState<{
-    searching: boolean;
-    url: string | null;
-    storagePath: string | null;
-    listedFolders: string[];
-    allFiles: string[];
-  }>({
-    searching: false,
-    url: null,
-    storagePath: null,
-    listedFolders: [],
-    allFiles: [],
-  });
+  // Direct signed-URL resolution for canonical files inside kyc-documentos/{userId}/
+  const [storageKycFiles, setStorageKycFiles] = useState<
+    Partial<Record<KycDocumentSlotKey, ResolvedCanonicalKycFile>>
+  >({});
   const [uploadingPlatePhoto, setUploadingPlatePhoto] = useState(false);
   const plateFileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -608,44 +599,27 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
     setRetriedIds({});
     setBrokenImages({});
     setLicenseExpiryInput(user.licencia_vencimiento || '');
-    setPlateStorageLookup({
-      searching: false,
-      url: null,
-      storagePath: null,
-      listedFolders: [],
-      allFiles: [],
-    });
+    setStorageKycFiles({});
   }, [user.id, user.licencia_vencimiento]);
 
-  // If the placa card is missing or null in DB, list kyc-documentos/<userId> automatically
+  // Always resolve canonical Storage files (profile_live.jpg, cedula_front.jpg,
+  // cedula_back.jpg, driver_license.jpg, property_card.jpg, plate_photo.jpg)
+  // directly via createSignedUrl("{userId}/{nombre_archivo}", 3600)
   useEffect(() => {
-    const plateCard = rawCards.find((c) => c.slotKey === 'placa');
-    if (!plateCard) return;
-    if (plateCard.url && !brokenImages[`${user.id}-${plateCard.id}`]) return;
-
     let active = true;
-    setPlateStorageLookup((prev) => ({ ...prev, searching: true }));
-
-    void findUserPlatePhotoInStorage(user)
-      .then((res) => {
+    void resolveUserStorageKycFiles(user)
+      .then((found) => {
         if (!active) return;
-        setPlateStorageLookup({
-          searching: false,
-          url: res.url,
-          storagePath: res.storagePath,
-          listedFolders: res.listedFolders,
-          allFiles: res.allFiles,
-        });
+        setStorageKycFiles(found);
       })
       .catch(() => {
-        if (!active) return;
-        setPlateStorageLookup((prev) => ({ ...prev, searching: false }));
+        // Ignore transient Storage errors silently
       });
 
     return () => {
       active = false;
     };
-  }, [rawCards, user, brokenImages]);
+  }, [user.id]);
 
   const handlePlateFileSelected = async (
     e: React.ChangeEvent<HTMLInputElement>
@@ -658,13 +632,18 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
     setUploadingPlatePhoto(true);
     try {
       const result = await uploadDriverPlatePhoto(user, file);
-      setPlateStorageLookup({
-        searching: false,
-        url: result.signedUrl,
-        storagePath: result.storagePath,
-        listedFolders: [],
-        allFiles: [],
-      });
+      setStorageKycFiles((prev) => ({
+        ...prev,
+        placa: {
+          slotKey: 'placa',
+          category: 'vehiculo',
+          label: 'Foto de placa en vivo',
+          subtitle: 'Verificación visual de la matrícula',
+          filename: result.storagePath.split('/').pop() || 'plate_photo.jpg',
+          storagePath: result.storagePath,
+          url: result.signedUrl,
+        },
+      }));
       setBrokenImages((prev) => {
         const next = { ...prev };
         Object.keys(next).forEach((k) => {
@@ -682,7 +661,7 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
         text:
           result.updatedTables.length > 0
             ? `Foto de placa subida y guardada en kyc-documentos y ${result.updatedTables.join(' y ')}.`
-            : `Foto de placa subida a kyc-documentos (${result.storagePath}).`,
+            : 'Foto de placa subida y actualizada correctamente.',
       });
     } catch (err) {
       setPhotoFeedback({
@@ -751,21 +730,24 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
       let rawPath = card.rawPath;
       let fieldHint = card.fieldHint;
       let subtitle = card.subtitle;
+      let sourceTable = card.sourceTable;
 
+      const canonicalFromStorage = storageKycFiles[card.slotKey];
       if (
-        card.slotKey === 'placa' &&
-        (!displayUrl || brokenImages[`${user.id}-${card.id}`]) &&
-        plateStorageLookup.url
+        canonicalFromStorage?.url &&
+        (!displayUrl || brokenImages[`${user.id}-${card.id}`])
       ) {
-        displayUrl = plateStorageLookup.url;
-        rawPath = plateStorageLookup.storagePath;
-        fieldHint = `kyc-documentos/${plateStorageLookup.storagePath || ''}`;
-        subtitle = 'Recuperada automáticamente desde Storage';
+        displayUrl = canonicalFromStorage.url;
+        rawPath = canonicalFromStorage.storagePath;
+        sourceTable = 'kyc-documentos';
+        fieldHint = `kyc-documentos/${canonicalFromStorage.storagePath}`;
+        subtitle = canonicalFromStorage.subtitle;
       }
 
       const localStatus = photoStatuses[card.id];
       return {
         ...card,
+        sourceTable,
         displayUrl,
         rawPath,
         fieldHint,
@@ -787,7 +769,7 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
       seenResolved.add(key);
       return true;
     });
-  }, [rawCards, resolvedUrls, photoStatuses]);
+  }, [rawCards, resolvedUrls, photoStatuses, storageKycFiles, brokenImages, user.id]);
 
   const availablePhotos = useMemo(
     () =>
@@ -1178,54 +1160,33 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
                     </div>
                   </div>
 
-                  {plateStorageLookup.searching && isMissingOrBroken && (
-                    <div className="flex items-center gap-1.5 text-[11px] text-[#FACC15]">
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      <span>Buscando archivo en kyc-documentos/{user.id}...</span>
-                    </div>
-                  )}
-
-                  {!plateStorageLookup.searching &&
-                    isMissingOrBroken &&
-                    plateStorageLookup.allFiles.length > 0 && (
-                      <p className="text-[10px] font-mono text-[#64748B] break-all">
-                        Archivos en Storage ({plateStorageLookup.allFiles.length}):{' '}
-                        {plateStorageLookup.allFiles
-                          .map((f) => f.split('/').pop())
-                          .slice(0, 6)
-                          .join(', ')}
-                      </p>
+                  <input
+                    ref={plateFileInputRef}
+                    type="file"
+                    accept="image/*"
+                    onChange={(e) => void handlePlateFileSelected(e)}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    disabled={uploadingPlatePhoto}
+                    onClick={() => plateFileInputRef.current?.click()}
+                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#FACC15]/45 bg-[#FACC15]/12 px-3 py-1.5 text-xs font-semibold text-[#FACC15] transition hover:bg-[#FACC15]/22 disabled:opacity-50 cursor-pointer"
+                  >
+                    {uploadingPlatePhoto ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        Subiendo foto de placa...
+                      </>
+                    ) : (
+                      <>
+                        <Upload className="h-3.5 w-3.5" />
+                        {isMissingOrBroken
+                          ? 'Subir foto de placa desde el computador'
+                          : 'Reemplazar foto de placa'}
+                      </>
                     )}
-
-                  <div className="flex items-center justify-between gap-2 pt-0.5">
-                    <input
-                      ref={plateFileInputRef}
-                      type="file"
-                      accept="image/*"
-                      onChange={(e) => void handlePlateFileSelected(e)}
-                      className="hidden"
-                    />
-                    <button
-                      type="button"
-                      disabled={uploadingPlatePhoto}
-                      onClick={() => plateFileInputRef.current?.click()}
-                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#FACC15]/45 bg-[#FACC15]/12 px-3 py-1.5 text-xs font-semibold text-[#FACC15] transition hover:bg-[#FACC15]/22 disabled:opacity-50 cursor-pointer"
-                    >
-                      {uploadingPlatePhoto ? (
-                        <>
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          Subiendo foto de placa...
-                        </>
-                      ) : (
-                        <>
-                          <Upload className="h-3.5 w-3.5" />
-                          {isMissingOrBroken
-                            ? 'Subir foto de placa desde el computador'
-                            : 'Reemplazar foto de placa'}
-                        </>
-                      )}
-                    </button>
-                  </div>
+                  </button>
                 </div>
               )}
 
@@ -1369,33 +1330,33 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
                 </div>
               )}
 
-              {card.fieldHint ? (
-                <div className="border-t border-white/[0.06] bg-[#0D1424] px-3.5 py-2 text-[10px] font-mono text-[#94A3B8] break-all space-y-0.5">
-                  <p className="text-[#CBD5E1]">Columna: {card.fieldHint}</p>
-                  {isMissingOrBroken && (
+              {card.slotKey !== 'placa' && isMissingOrBroken && (
+                card.fieldHint ? (
+                  <div className="border-t border-white/[0.06] bg-[#0D1424] px-3.5 py-2 text-[10px] font-mono text-[#94A3B8] break-all space-y-0.5">
+                    <p className="text-[#CBD5E1]">Columna: {card.fieldHint}</p>
                     <p className="text-[#64748B]">
                       Valor: {card.rawPath ? `"${card.rawPath}"` : 'null'}
                     </p>
-                  )}
-                </div>
-              ) : (
-                <div className="border-t border-white/[0.06] bg-[#0D1424] px-3.5 py-2 text-[10px] font-mono text-[#94A3B8] space-y-1">
-                  {(() => {
-                    const diagnostics = getSlotColumnDiagnostics(user, card.slotKey);
-                    if (diagnostics.length === 0) {
-                      return (
-                        <p className="text-[#64748B]">
-                          Columna: sin columna coincidente en usuarios / vehiculos_documentos (null)
+                  </div>
+                ) : (
+                  <div className="border-t border-white/[0.06] bg-[#0D1424] px-3.5 py-2 text-[10px] font-mono text-[#94A3B8] space-y-1">
+                    {(() => {
+                      const diagnostics = getSlotColumnDiagnostics(user, card.slotKey);
+                      if (diagnostics.length === 0) {
+                        return (
+                          <p className="text-[#64748B]">
+                            Columna: sin columna coincidente en usuarios / vehiculos_documentos (null)
+                          </p>
+                        );
+                      }
+                      return diagnostics.map((line) => (
+                        <p key={line} className="break-all leading-relaxed text-[#64748B]">
+                          {line}
                         </p>
-                      );
-                    }
-                    return diagnostics.map((line) => (
-                      <p key={line} className="break-all leading-relaxed text-[#64748B]">
-                        {line}
-                      </p>
-                    ));
-                  })()}
-                </div>
+                      ));
+                    })()}
+                  </div>
+                )
               )}
             </div>
           );
