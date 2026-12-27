@@ -5,6 +5,8 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  FileText,
+  FolderOpen,
   ImageOff,
   Loader2,
   Maximize2,
@@ -19,11 +21,13 @@ import {
 import {
   canonicalizePhotoIdentity,
   extractKycStoragePath,
+  listAllUserStorageFiles,
   resolveKycPhotoUrl,
   resolveUserStorageKycFiles,
   updateDriverLicenseExpiry,
   updateIndividualDocumentStatus,
   uploadDriverPlatePhoto,
+  type ExtraStorageFile,
   type ResolvedCanonicalKycFile,
 } from '../lib/moxiService';
 import type {
@@ -127,11 +131,17 @@ const PERSONAL_CORE_SLOTS: Array<{
     title: 'Cédula (Reverso)',
     subtitle: 'Reverso / código de barras (cedula_back.jpg)',
   },
+  {
+    slotKey: 'selfie',
+    category: 'perfil',
+    title: 'Selfie sosteniendo cédula',
+    subtitle: 'Rostro sosteniendo documento de identidad',
+  },
 ];
 
 export function evaluateDateValidity(
   expiryDate: string | null | undefined,
-  kind: 'licencia' | 'soat' = 'licencia'
+  kind: 'licencia' | 'soat' | 'tecnomecanica' = 'licencia'
 ): {
   state: 'vigente' | 'vencida' | 'sin_fecha';
   label: string;
@@ -164,9 +174,15 @@ export function evaluateDateValidity(
 
   if (diffDays < 0) {
     const overdue = Math.abs(diffDays);
+    const label =
+      kind === 'soat'
+        ? 'Vencido / Requiere renovación'
+        : kind === 'tecnomecanica'
+        ? 'Vencida / Requiere revisión técnica'
+        : 'Vencida / Requiere renovación';
     return {
       state: 'vencida',
-      label: kind === 'soat' ? 'Vencido / Requiere renovación' : 'Vencida / Requiere renovación',
+      label,
       detail:
         overdue === 1
           ? 'Venció hace 1 día'
@@ -175,9 +191,15 @@ export function evaluateDateValidity(
     };
   }
 
+  const label =
+    kind === 'soat'
+      ? 'Vigente / Activo'
+      : kind === 'tecnomecanica'
+      ? 'Vigente / Aprobada'
+      : 'Vigente / Activa';
   return {
     state: 'vigente',
-    label: kind === 'soat' ? 'Vigente / Activo' : 'Vigente / Activa',
+    label,
     detail:
       diffDays === 0
         ? 'Vence hoy'
@@ -257,6 +279,13 @@ export function getDocumentChecklistSummary(
     if (mode === 'conductor') {
       if (vehicleDocs.some((d) => d.slotKey === slot)) return true;
       if (
+        slot === 'vehiculo' &&
+        (Boolean(user.vehiculo_url) ||
+          (user.vehiculos_registrados || []).some((v) => Boolean(v.vehiculo_url)))
+      ) {
+        return true;
+      }
+      if (
         slot === 'licencia_frente' &&
         (Boolean(user.licencia_url) ||
           (user.vehiculos_registrados || []).some((v) => Boolean(v.licencia_url)))
@@ -289,18 +318,21 @@ export function getDocumentChecklistSummary(
   const checklist =
     mode === 'pasajero'
       ? [
-          { slot: 'avatar' as const, label: 'Selfie de perfil', accepts: ['avatar', 'selfie'] as KycDocumentSlotKey[] },
+          { slot: 'avatar' as const, label: 'Selfie de perfil', accepts: ['avatar'] as KycDocumentSlotKey[] },
           { slot: 'cedula_frente' as const, label: 'Cédula (Frente)', accepts: ['cedula_frente'] as KycDocumentSlotKey[] },
           { slot: 'cedula_reverso' as const, label: 'Cédula (Reverso)', accepts: ['cedula_reverso'] as KycDocumentSlotKey[] },
+          { slot: 'selfie' as const, label: 'Selfie sosteniendo cédula', accepts: ['selfie'] as KycDocumentSlotKey[] },
         ]
       : [
-          { slot: 'avatar' as const, label: 'Selfie de perfil', accepts: ['avatar', 'selfie'] as KycDocumentSlotKey[] },
+          { slot: 'avatar' as const, label: 'Selfie de perfil', accepts: ['avatar'] as KycDocumentSlotKey[] },
           { slot: 'cedula_frente' as const, label: 'Cédula (Frente)', accepts: ['cedula_frente'] as KycDocumentSlotKey[] },
           { slot: 'cedula_reverso' as const, label: 'Cédula (Reverso)', accepts: ['cedula_reverso'] as KycDocumentSlotKey[] },
-          { slot: 'licencia_frente' as const, label: 'Licencia de conducción', accepts: ['licencia_frente', 'licencia_reverso'] as KycDocumentSlotKey[] },
+          { slot: 'selfie' as const, label: 'Selfie sosteniendo cédula', accepts: ['selfie'] as KycDocumentSlotKey[] },
+          { slot: 'vehiculo' as const, label: 'Foto del vehículo / moto', accepts: ['vehiculo'] as KycDocumentSlotKey[] },
+          { slot: 'placa' as const, label: 'Foto de placa en vivo', accepts: ['placa'] as KycDocumentSlotKey[] },
           { slot: 'tarjeta_propiedad' as const, label: 'Tarjeta / Licencia de tránsito', accepts: ['tarjeta_propiedad'] as KycDocumentSlotKey[] },
           { slot: 'soat' as const, label: 'SOAT / Seguro vigente', accepts: ['soat'] as KycDocumentSlotKey[] },
-          { slot: 'placa' as const, label: 'Foto de placa en vivo', accepts: ['placa'] as KycDocumentSlotKey[] },
+          { slot: 'licencia_frente' as const, label: 'Licencia de conducción', accepts: ['licencia_frente', 'licencia_reverso'] as KycDocumentSlotKey[] },
         ];
 
   const missingLabels: string[] = [];
@@ -497,45 +529,50 @@ export function buildUserGalleryCards(
 
   let cards = Array.from(byIdentity.values());
 
-  // Top Personal Identity Block: strictly ONLY the 3 personal identity photos
-  // (Selfie de perfil, Cédula Frente, Cédula Reverso) — never mix license or property card
+  // Top Personal Identity Block: strictly ONLY the 4 personal identity photos:
+  // 1. Selfie de perfil (avatar / profile_live.jpg)
+  // 2. Cédula Frente (cedula_front.jpg)
+  // 3. Cédula Reverso (cedula_back.jpg)
+  // 4. Selfie sosteniendo cédula (selfie_with_id.jpg / selfie.jpg)
   cards = cards.filter((c) => PERSONAL_IDENTITY_ALLOWED_SLOTS.has(c.slotKey));
 
-  // Keep only 1 profile selfie card (preferring 'avatar' / profile_live.jpg, falling back to 'selfie')
-  const avatarCard = cards.find((c) => c.slotKey === 'avatar');
-  const selfieCard = cards.find((c) => c.slotKey === 'selfie');
-  const chosenProfileCard = avatarCard
-    ? { ...avatarCard, title: 'Selfie de perfil' }
-    : selfieCard
-    ? { ...selfieCard, slotKey: 'avatar' as KycDocumentSlotKey, title: 'Selfie de perfil' }
-    : null;
+  // Ensure title and subtitle are properly set
+  cards = cards.map((c) => {
+    if (c.slotKey === 'avatar') {
+      return { ...c, title: 'Selfie de perfil', subtitle: c.subtitle || 'Foto de perfil en vivo (profile_live.jpg)' };
+    }
+    if (c.slotKey === 'selfie') {
+      return { ...c, title: 'Selfie sosteniendo cédula', subtitle: c.subtitle || 'Rostro sosteniendo documento de identidad' };
+    }
+    if (c.slotKey === 'cedula_frente') {
+      return { ...c, title: 'Cédula (Frente)', subtitle: c.subtitle || 'Anverso del documento (cedula_front.jpg)' };
+    }
+    if (c.slotKey === 'cedula_reverso') {
+      return { ...c, title: 'Cédula (Reverso)', subtitle: c.subtitle || 'Reverso / código de barras (cedula_back.jpg)' };
+    }
+    return c;
+  });
 
-  cards = [
-    ...(chosenProfileCard ? [chosenProfileCard] : []),
-    ...cards.filter((c) => c.slotKey === 'cedula_frente' || c.slotKey === 'cedula_reverso'),
-  ];
+  // Always make sure all 4 personal core slots exist so the admin sees exactly 4 cards
+  const hasSlot = (slotKey: KycDocumentSlotKey) =>
+    cards.some((c) => c.slotKey === slotKey);
 
-  if (showMissingSlots) {
-    const hasSlot = (slotKey: KycDocumentSlotKey) =>
-      cards.some((c) => c.slotKey === slotKey);
-
-    for (const slot of PERSONAL_CORE_SLOTS) {
-      if (!hasSlot(slot.slotKey)) {
-        cards.push({
-          id: `missing-${slot.slotKey}`,
-          fieldKey: slot.slotKey,
-          sourceTable: 'kyc-documentos',
-          category: slot.category,
-          slotKey: slot.slotKey,
-          categoryLabel: CATEGORY_LABELS[slot.category],
-          title: slot.title,
-          subtitle: slot.subtitle,
-          url: null,
-          rawPath: null,
-          estado: 'pendiente',
-          motivo_rechazo: null,
-        });
-      }
+  for (const slot of PERSONAL_CORE_SLOTS) {
+    if (!hasSlot(slot.slotKey)) {
+      cards.push({
+        id: `missing-${slot.slotKey}`,
+        fieldKey: slot.slotKey,
+        sourceTable: 'kyc-documentos',
+        category: slot.category,
+        slotKey: slot.slotKey,
+        categoryLabel: CATEGORY_LABELS[slot.category],
+        title: slot.title,
+        subtitle: slot.subtitle,
+        url: null,
+        rawPath: null,
+        estado: 'pendiente',
+        motivo_rechazo: null,
+      });
     }
   }
 
@@ -598,6 +635,13 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
   const [uploadingPlatePhoto, setUploadingPlatePhoto] = useState(false);
   const plateFileInputRef = useRef<HTMLInputElement | null>(null);
 
+  // All storage files inside kyc-documentos/{userId}/ (including /moto, /carro, /taxi)
+  const [allStorageFiles, setAllStorageFiles] = useState<ExtraStorageFile[]>([]);
+  const [loadingExtraFiles, setLoadingExtraFiles] = useState(false);
+  const [extraLightboxFile, setExtraLightboxFile] = useState<ExtraStorageFile | null>(null);
+  const [extraZoom, setExtraZoom] = useState(1);
+  const [extraRotation, setExtraRotation] = useState(0);
+
   // Reset transient state when switching user
   useEffect(() => {
     setLightboxIndex(null);
@@ -613,10 +657,14 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
     setBrokenImages({});
     setLicenseExpiryInput(user.licencia_vencimiento || '');
     setStorageKycFiles({});
+    setAllStorageFiles([]);
+    setExtraLightboxFile(null);
+    setExtraZoom(1);
+    setExtraRotation(0);
   }, [user.id, user.licencia_vencimiento]);
 
   // Always resolve canonical Storage files (profile_live.jpg, cedula_front.jpg,
-  // cedula_back.jpg, driver_license.jpg, property_card.jpg, plate_photo.jpg)
+  // cedula_back.jpg, driver_license.jpg, property_card.jpg, plate_photo.jpg, vehicle_photo.jpg, selfie_with_id.jpg)
   // directly via createSignedUrl("{userId}/{nombre_archivo}", 3600)
   useEffect(() => {
     let active = true;
@@ -627,6 +675,28 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
       })
       .catch(() => {
         // Ignore transient Storage errors silently
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [user.id]);
+
+  // Recursively list all files in kyc-documentos/{userId}/ so unassigned files can be shown
+  useEffect(() => {
+    let active = true;
+    setLoadingExtraFiles(true);
+    void listAllUserStorageFiles(user.id)
+      .then((files) => {
+        if (!active) return;
+        setAllStorageFiles(files);
+      })
+      .catch(() => {
+        if (!active) return;
+        setAllStorageFiles([]);
+      })
+      .finally(() => {
+        if (active) setLoadingExtraFiles(false);
       });
 
     return () => {
@@ -792,6 +862,62 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
       }),
     [cards, user.id, brokenImages]
   );
+
+  const assignedStoragePaths = useMemo(() => {
+    const set = new Set<string>();
+
+    const registerCandidate = (val?: string | null) => {
+      if (!val) return;
+      const clean = val.trim().toLowerCase();
+      set.add(clean);
+      const kycPath = extractKycStoragePath(val);
+      if (kycPath) {
+        set.add(kycPath.toLowerCase());
+        const filename = kycPath.split('/').pop()?.toLowerCase();
+        if (filename) set.add(filename);
+      }
+      const filename = val.split('/').pop()?.toLowerCase();
+      if (filename) set.add(filename);
+    };
+
+    cards.forEach((c) => {
+      registerCandidate(c.rawPath);
+      registerCandidate(c.displayUrl);
+      registerCandidate(c.fieldHint);
+    });
+
+    (user.vehiculos_registrados || []).forEach((v) => {
+      registerCandidate(v.vehiculo_url);
+      registerCandidate(v.placa_url);
+      registerCandidate(v.tarjeta_propiedad_url);
+      registerCandidate(v.soat_url);
+      registerCandidate(v.licencia_url);
+      v.documentos.forEach((d) => {
+        registerCandidate(d.rawPath);
+        registerCandidate(d.url);
+      });
+    });
+
+    Object.values(storageKycFiles).forEach((f) => {
+      if (f) {
+        registerCandidate(f.storagePath);
+        registerCandidate(f.filename);
+      }
+    });
+
+    return set;
+  }, [cards, user.vehiculos_registrados, storageKycFiles]);
+
+  const unassignedStorageFiles = useMemo(() => {
+    return allStorageFiles.filter((f) => {
+      const p = f.storagePath.toLowerCase();
+      const n = f.name.toLowerCase();
+      if (assignedStoragePaths.has(p) || assignedStoragePaths.has(n)) {
+        return false;
+      }
+      return true;
+    });
+  }, [allStorageFiles, assignedStoragePaths]);
 
   const activeLightboxPhoto =
     lightboxIndex !== null && availablePhotos[lightboxIndex]
@@ -1031,18 +1157,18 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
         </div>
       )}
 
-      {/* Upper Section: User's 3 Personal Identity Documents ONLY (Selfie, Cédula Frente, Cédula Reverso) */}
+      {/* Upper Section: User's 4 Personal Identity Documents ONLY (Selfie de perfil, Cédula Frente, Cédula Reverso, Selfie sosteniendo cédula) */}
       <section className="space-y-3">
         <div>
           <h4 className="text-sm font-bold text-white">
             Documentos Personales del Usuario
           </h4>
           <p className="text-xs text-[#94A3B8]">
-            Únicamente las 3 fotos personales de identidad: Selfie de perfil, Cédula (Frente) y Cédula (Reverso).
+            Las 4 fotos de identidad del usuario: Selfie de perfil, Cédula (Frente), Cédula (Reverso) y Selfie sosteniendo cédula.
           </p>
         </div>
 
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           {cards.map((card) => {
           const cacheKey = `${user.id}-${card.id}`;
           const isSigning = Boolean(signingIds[card.id]);
@@ -1373,7 +1499,7 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
         </div>
       </section>
 
-      {/* 4-Modality Navigation Bar (Pasajero, Moto, Carro, Taxi) + Per-Vehicle 4-Document Tabs */}
+      {/* 4-Modality Navigation Bar (Pasajero, Moto, Carro, Taxi) + Per-Vehicle 5-Document Tabs */}
       <div className="border-t border-white/10 pt-5">
         <DriverVehicleCategories
           user={user}
@@ -1381,6 +1507,207 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
           onUserPatched={onUserPatched}
         />
       </div>
+
+      {/* 4. Archivos adicionales en carpeta: Si el usuario tiene alguna otra foto subida en kyc-documentos que no haya entrado en las tarjetas anteriores */}
+      <section className="rounded-xl border border-white/10 bg-[#0B1120] p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <FolderOpen className="h-4 w-4 text-[#FACC15]" />
+            <h4 className="text-sm font-bold text-white">
+              Archivos adicionales en carpeta (kyc-documentos/{user.id}/)
+            </h4>
+          </div>
+          <span
+            className={`rounded-md border px-2 py-0.5 text-xs font-semibold ${
+              unassignedStorageFiles.length > 0
+                ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300'
+                : 'border-white/15 bg-white/5 text-[#94A3B8]'
+            }`}
+          >
+            {loadingExtraFiles
+              ? 'Escaneando archivos...'
+              : `${unassignedStorageFiles.length} archivo(s) no asignado(s)`}
+          </span>
+        </div>
+
+        <p className="text-xs text-[#94A3B8]">
+          Cualquier otra fotografía o documento subido a la carpeta de Storage del usuario que no haya entrado en las tarjetas anteriores se muestra aquí para que ningún archivo quede oculto.
+        </p>
+
+        {loadingExtraFiles ? (
+          <div className="flex items-center justify-center gap-2 py-6 text-xs text-[#94A3B8]">
+            <Loader2 className="h-4 w-4 animate-spin text-[#FACC15]" />
+            <span>Escaneando kyc-documentos/{user.id}/...</span>
+          </div>
+        ) : unassignedStorageFiles.length === 0 ? (
+          <div className="rounded-lg border border-dashed border-white/10 bg-[#101829] p-4 text-center text-xs text-[#64748B]">
+            No hay archivos sueltos adicionales en la carpeta de Storage de este usuario. Todos los documentos están mapeados a sus tarjetas correspondientes.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
+            {unassignedStorageFiles.map((file) => {
+              const isPdf = /\.pdf$/i.test(file.name);
+              return (
+                <div
+                  key={file.storagePath}
+                  className="flex flex-col overflow-hidden rounded-xl border border-white/10 bg-[#11192B] transition hover:border-[#FACC15]/40"
+                >
+                  <div className="flex items-center justify-between gap-2 border-b border-white/[0.08] px-3 py-2 bg-[#0E1629]">
+                    <span
+                      className="font-mono text-xs font-semibold text-white truncate"
+                      title={file.name}
+                    >
+                      {file.name}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setExtraZoom(1);
+                        setExtraRotation(0);
+                        setExtraLightboxFile(file);
+                      }}
+                      className="inline-flex shrink-0 items-center gap-1 rounded border border-white/10 bg-[#151E32] px-2 py-0.5 text-[10px] text-[#CBD5E1] hover:border-[#FACC15]/50 hover:text-[#FACC15] cursor-pointer"
+                    >
+                      <Maximize2 className="h-3 w-3" />
+                      Ver
+                    </button>
+                  </div>
+
+                  <div className="relative h-40 w-full bg-[#090E1A] flex items-center justify-center">
+                    {isPdf ? (
+                      <div className="flex flex-col items-center justify-center gap-1 text-[#94A3B8]">
+                        <FileText className="h-8 w-8 text-red-400" />
+                        <span className="text-[11px] font-mono">Documento PDF</span>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setExtraZoom(1);
+                          setExtraRotation(0);
+                          setExtraLightboxFile(file);
+                        }}
+                        className="h-full w-full cursor-zoom-in overflow-hidden"
+                      >
+                        <img
+                          src={file.url}
+                          alt={file.name}
+                          referrerPolicy="no-referrer"
+                          className="h-full w-full object-contain"
+                        />
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="border-t border-white/[0.06] bg-[#0E1629] p-2 space-y-1">
+                    <p className="font-mono text-[10px] text-[#94A3B8] break-all">
+                      kyc-documentos/{file.storagePath}
+                    </p>
+                    {file.updated_at && (
+                      <p className="text-[10px] text-[#64748B]">
+                        Subido: {new Date(file.updated_at).toLocaleDateString()}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Lightbox for Extra Storage Files */}
+      {extraLightboxFile && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Visualización de ${extraLightboxFile.name}`}
+          className="fixed inset-0 z-50 flex flex-col bg-[#0B1120]/96 backdrop-blur-sm"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/10 bg-[#151E32] px-6 py-4">
+            <div className="min-w-0">
+              <p className="text-[11px] font-semibold uppercase tracking-wide text-[#FACC15]">
+                Archivo adicional de Storage · kyc-documentos/{extraLightboxFile.storagePath}
+              </p>
+              <h4 className="text-base font-bold text-white truncate">
+                {extraLightboxFile.name}
+              </h4>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setExtraZoom((z) => Math.max(0.5, z - 0.25))}
+                className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#0B1120] px-2.5 py-1.5 text-xs text-white hover:border-[#FACC15]/50 cursor-pointer"
+              >
+                <ZoomOut className="h-3.5 w-3.5" />
+                Alejar
+              </button>
+              <span className="font-mono text-xs text-[#CBD5E1] px-1.5 tabular-nums">
+                {Math.round(extraZoom * 100)}%
+              </span>
+              <button
+                type="button"
+                onClick={() => setExtraZoom((z) => Math.min(3.5, z + 0.25))}
+                className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#0B1120] px-2.5 py-1.5 text-xs text-white hover:border-[#FACC15]/50 cursor-pointer"
+              >
+                <ZoomIn className="h-3.5 w-3.5" />
+                Acercar
+              </button>
+              <button
+                type="button"
+                onClick={() => setExtraRotation((r) => (r + 90) % 360)}
+                className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#0B1120] px-2.5 py-1.5 text-xs text-white hover:border-[#FACC15]/50 cursor-pointer"
+              >
+                <RotateCw className="h-3.5 w-3.5" />
+                Rotar 90°
+              </button>
+              <a
+                href={extraLightboxFile.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-[#0B1120] px-3 py-1.5 text-xs font-semibold text-white hover:border-white/30 cursor-pointer"
+              >
+                Abrir en nueva pestaña
+              </a>
+              <button
+                type="button"
+                onClick={() => setExtraLightboxFile(null)}
+                className="ml-1 inline-flex items-center gap-1 rounded-lg bg-[#FACC15] px-3.5 py-1.5 text-xs font-semibold text-[#0B1120] hover:bg-[#FDE047] cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+                Cerrar
+              </button>
+            </div>
+          </div>
+          <div className="flex flex-1 items-center justify-center overflow-auto p-8">
+            {/\.pdf$/i.test(extraLightboxFile.name) ? (
+              <div className="flex flex-col items-center gap-3 text-white">
+                <FileText className="h-16 w-16 text-red-400" />
+                <p className="text-sm font-semibold">{extraLightboxFile.name}</p>
+                <a
+                  href={extraLightboxFile.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="rounded-lg bg-[#FACC15] px-4 py-2 text-xs font-bold text-[#0B1120] hover:bg-[#FDE047]"
+                >
+                  Ver PDF completo en nueva pestaña
+                </a>
+              </div>
+            ) : (
+              <img
+                src={extraLightboxFile.url}
+                alt={extraLightboxFile.name}
+                referrerPolicy="no-referrer"
+                style={{
+                  transform: `scale(${extraZoom}) rotate(${extraRotation}deg)`,
+                  transition: 'transform 150ms cubic-bezier(0.16, 1, 0.3, 1)',
+                }}
+                className="max-h-[75vh] max-w-full rounded-lg object-contain"
+              />
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Full-Screen Zoomable Lightbox with Per-Photo Approve / Deny Actions */}
       {activeLightboxPhoto && lightboxIndex !== null && (

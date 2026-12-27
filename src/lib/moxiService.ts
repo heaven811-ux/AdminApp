@@ -1354,6 +1354,35 @@ function extractSoatExpiryDate(row: RawRow): string | null {
   return null;
 }
 
+export const TECNOMECANICA_EXPIRY_COLUMN_CANDIDATES = [
+  'tecnomecanica_vencimiento',
+  'fecha_vencimiento_tecnomecanica',
+  'vencimiento_tecnomecanica',
+  'tecnomecanica_fecha_vencimiento',
+  'tecnomecanica_vigencia',
+  'vigencia_tecnomecanica',
+  'fecha_tecnomecanica',
+  'tecnomecanica_expiracion',
+  'tecnomecanica_expiry',
+  'tecnomecanica_vence',
+  'rtm_vencimiento',
+  'fecha_vencimiento_rtm',
+  'vencimiento_rtm',
+  'rtm_fecha_vencimiento',
+  'tecno_vencimiento',
+  'vencimiento_tecno',
+];
+
+export function extractTecnomecanicaExpiryDate(row: RawRow): string | null {
+  for (const col of TECNOMECANICA_EXPIRY_COLUMN_CANDIDATES) {
+    if (row[col] !== undefined && row[col] !== null) {
+      const normalized = normalizeDateInputValue(row[col]);
+      if (normalized) return normalized;
+    }
+  }
+  return null;
+}
+
 const CEDULA_NUMBER_COLUMN_CANDIDATES = [
   'numero_cedula',
   'cedula',
@@ -1896,6 +1925,7 @@ export function normalizeMoxiUser(
     licencia_vencimiento: extractLicenseExpiryDate(row),
     soat_url: soatUrl,
     soat_vencimiento: extractSoatExpiryDate(row),
+    tecnomecanica_vencimiento: extractTecnomecanicaExpiryDate(row),
     pasajero_habilitado:
       typeof row.pasajero_habilitado === 'boolean'
         ? row.pasajero_habilitado
@@ -2091,6 +2121,7 @@ function buildPrimaryAdminFallback(userId: string, email: string): MoxiUser {
     licencia_vencimiento: null,
     soat_url: null,
     soat_vencimiento: null,
+    tecnomecanica_vencimiento: null,
     pasajero_habilitado: true,
     tarjeta_propiedad_url: null,
     placa_url: null,
@@ -2616,6 +2647,7 @@ export async function fetchAllUsers(): Promise<{
           tarjeta_propiedad_url: docNormalized.tarjeta_propiedad_url,
           soat_url: docNormalized.soat_url,
           soat_vencimiento: docNormalized.soat_vencimiento ?? null,
+          tecnomecanica_vencimiento: docNormalized.tecnomecanica_vencimiento ?? null,
           licencia_url: docNormalized.licencia_url ?? user.licencia_url ?? null,
           vehiculo_url: docNormalized.vehiculo_url,
           documentos: vehicleOnlyDocs,
@@ -2654,6 +2686,8 @@ export async function fetchAllUsers(): Promise<{
         user.soat_url = docNormalized.soat_url || user.soat_url;
         user.soat_vencimiento =
           docNormalized.soat_vencimiento || user.soat_vencimiento || null;
+        user.tecnomecanica_vencimiento =
+          docNormalized.tecnomecanica_vencimiento || user.tecnomecanica_vencimiento || null;
         user.tarjeta_propiedad_url =
           docNormalized.tarjeta_propiedad_url || user.tarjeta_propiedad_url;
         user.placa_url = user.placa_url || rowPlatePhoto;
@@ -2689,6 +2723,8 @@ export async function fetchAllUsers(): Promise<{
       user.placa_url = null;
       user.tarjeta_propiedad_url = null;
       user.soat_url = null;
+      user.soat_vencimiento = null;
+      user.tecnomecanica_vencimiento = null;
       user.vehiculo_url = null;
       user.licencia_url = null;
       user.licencia_reverso_url = null;
@@ -2734,6 +2770,9 @@ export async function fetchAllUsers(): Promise<{
         placa_url: user.placa_url,
         tarjeta_propiedad_url: user.tarjeta_propiedad_url,
         soat_url: user.soat_url,
+        soat_vencimiento: user.soat_vencimiento ?? null,
+        tecnomecanica_vencimiento: user.tecnomecanica_vencimiento ?? null,
+        licencia_url: user.licencia_url,
         vehiculo_url: user.vehiculo_url,
         documentos: fallbackVehicleDocs,
         rawRow: row,
@@ -4130,6 +4169,163 @@ export async function updateVehicleSoatExpiry(
 }
 
 /**
+ * Updates vehicle plate, color, SOAT expiration, and Tecnomecanica expiration
+ * in the vehicle header, persisting to vehiculos_documentos and usuarios.
+ */
+export async function updateVehicleHeaderDetails(
+  user: MoxiUser,
+  vehicleRowId: string | undefined,
+  details: {
+    placa?: string;
+    color?: string;
+    soat_vencimiento?: string | null;
+    tecnomecanica_vencimiento?: string | null;
+  }
+): Promise<{
+  updatedTables: string[];
+  persisted: boolean;
+  updatedUserPatch: Partial<MoxiUser>;
+}> {
+  const cleanPlaca =
+    details.placa !== undefined ? details.placa.trim().toUpperCase() : undefined;
+  const cleanColor =
+    details.color !== undefined ? details.color.trim() : undefined;
+  const cleanSoat =
+    details.soat_vencimiento !== undefined
+      ? normalizeDateInputValue(details.soat_vencimiento)
+      : undefined;
+  const cleanTecno =
+    details.tecnomecanica_vencimiento !== undefined
+      ? normalizeDateInputValue(details.tecnomecanica_vencimiento)
+      : undefined;
+
+  const ref = userRefMap.get(user.id);
+  const idCol = ref?.idColumn || user.id_column || 'id';
+  const idVal = ref?.idValue || user.id;
+  const rawUsuario = ref?.rawRow || user.raw_usuario || {};
+  const allDocRefs = vehicleDocRefMap.get(user.id) || [];
+  const scopedDocRefs = vehicleRowId
+    ? allDocRefs.filter((r) => r.rowId === vehicleRowId)
+    : allDocRefs;
+  const updatedTables: string[] = [];
+  let persisted = false;
+
+  const fieldGroups: Array<{ candidates: string[]; value: unknown }> = [];
+  if (cleanPlaca !== undefined) {
+    fieldGroups.push({
+      candidates: [
+        'vehiculo_placa',
+        'placa',
+        'plate',
+        'placa_vehiculo',
+        'numero_placa',
+        'license_plate',
+      ],
+      value: cleanPlaca,
+    });
+  }
+  if (cleanColor !== undefined) {
+    fieldGroups.push({
+      candidates: ['vehiculo_color', 'color_vehiculo', 'vehicle_color', 'color'],
+      value: cleanColor,
+    });
+  }
+  if (cleanSoat !== undefined) {
+    fieldGroups.push({
+      candidates: SOAT_EXPIRY_COLUMN_CANDIDATES,
+      value: cleanSoat,
+    });
+  }
+  if (cleanTecno !== undefined) {
+    fieldGroups.push({
+      candidates: TECNOMECANICA_EXPIRY_COLUMN_CANDIDATES,
+      value: cleanTecno,
+    });
+  }
+
+  for (const docRef of scopedDocRefs) {
+    const patch = pickExistingColumnPatch(docRef.rawRow, fieldGroups);
+    if (Object.keys(patch).length > 0) {
+      const rowIdCol =
+        docRef.rawRow.id !== undefined && docRef.rawRow.id !== null
+          ? 'id'
+          : docRef.filterColumn;
+      const rowIdVal =
+        rowIdCol === 'id' ? String(docRef.rawRow.id) : docRef.filterValue;
+      const ok = await applySafeRowUpdate(
+        VEHICLE_DOCS_TABLE,
+        rowIdCol,
+        rowIdVal,
+        docRef.rawRow,
+        fieldGroups,
+        patch,
+        `Actualización de datos de vehículo en ${VEHICLE_DOCS_TABLE}`
+      );
+      if (ok) {
+        Object.assign(docRef.rawRow, patch);
+        if (!updatedTables.includes(VEHICLE_DOCS_TABLE)) {
+          updatedTables.push(VEHICLE_DOCS_TABLE);
+        }
+        persisted = true;
+      }
+    }
+  }
+
+  const userPatch = pickExistingColumnPatch(rawUsuario, fieldGroups);
+  if (Object.keys(userPatch).length > 0) {
+    const ok = await applySafeRowUpdate(
+      USERS_TABLE,
+      idCol,
+      idVal,
+      rawUsuario,
+      fieldGroups,
+      userPatch,
+      `Actualización de datos de vehículo en ${USERS_TABLE}`
+    );
+    if (ok) {
+      if (ref?.rawRow) Object.assign(ref.rawRow, userPatch);
+      if (!updatedTables.includes(USERS_TABLE)) updatedTables.push(USERS_TABLE);
+      persisted = true;
+    }
+  }
+
+  const nextVehicles = (user.vehiculos_registrados || []).map((v) => {
+    if (vehicleRowId && v.id !== vehicleRowId) return v;
+    return {
+      ...v,
+      ...(cleanPlaca !== undefined ? { placa: cleanPlaca || 'Sin placa' } : {}),
+      ...(cleanColor !== undefined ? { color: cleanColor } : {}),
+      ...(cleanSoat !== undefined ? { soat_vencimiento: cleanSoat } : {}),
+      ...(cleanTecno !== undefined
+        ? { tecnomecanica_vencimiento: cleanTecno }
+        : {}),
+    };
+  });
+
+  const nextPlacasSet = new Set(user.placas_registradas || []);
+  if (cleanPlaca && cleanPlaca !== 'Sin placa') {
+    nextPlacasSet.add(cleanPlaca);
+  }
+
+  return {
+    updatedTables,
+    persisted,
+    updatedUserPatch: {
+      ...(cleanPlaca !== undefined
+        ? { vehiculo_placa: cleanPlaca || 'Sin placa' }
+        : {}),
+      ...(cleanColor !== undefined ? { vehiculo_color: cleanColor } : {}),
+      ...(cleanSoat !== undefined ? { soat_vencimiento: cleanSoat } : {}),
+      ...(cleanTecno !== undefined
+        ? { tecnomecanica_vencimiento: cleanTecno }
+        : {}),
+      vehiculos_registrados: nextVehicles,
+      placas_registradas: Array.from(nextPlacasSet),
+    },
+  };
+}
+
+/**
  * Enables/approves or disables a single modality independently:
  * 'pasajero' | 'moto' | 'carro' | 'taxi'
  */
@@ -4690,6 +4886,46 @@ export const CANONICAL_KYC_STORAGE_FILES: CanonicalKycFileSpec[] = [
     subtitle: 'Reverso y código de barras legible',
   },
   {
+    filename: 'selfie_with_id.jpg',
+    stem: 'selfie_with_id',
+    slotKey: 'selfie',
+    category: 'perfil',
+    label: 'Selfie sosteniendo cédula',
+    subtitle: 'Rostro sosteniendo documento de identidad',
+  },
+  {
+    filename: 'selfie_cedula.jpg',
+    stem: 'selfie_cedula',
+    slotKey: 'selfie',
+    category: 'perfil',
+    label: 'Selfie sosteniendo cédula',
+    subtitle: 'Rostro sosteniendo documento de identidad',
+  },
+  {
+    filename: 'selfie.jpg',
+    stem: 'selfie',
+    slotKey: 'selfie',
+    category: 'perfil',
+    label: 'Selfie sosteniendo cédula',
+    subtitle: 'Rostro sosteniendo documento de identidad',
+  },
+  {
+    filename: 'vehicle_photo.jpg',
+    stem: 'vehicle_photo',
+    slotKey: 'vehiculo',
+    category: 'vehiculo',
+    label: 'Foto del vehículo / moto',
+    subtitle: 'Fotografía completa del vehículo',
+  },
+  {
+    filename: 'vehiculo.jpg',
+    stem: 'vehiculo',
+    slotKey: 'vehiculo',
+    category: 'vehiculo',
+    label: 'Foto del vehículo / moto',
+    subtitle: 'Fotografía completa del vehículo',
+  },
+  {
     filename: 'driver_license.jpg',
     stem: 'driver_license',
     slotKey: 'licencia_frente',
@@ -4896,6 +5132,14 @@ const VEHICLE_CATEGORY_STORAGE_SPECS: Array<{
   subtitle: string;
 }> = [
   {
+    filename: 'vehicle_photo.jpg',
+    stem: 'vehicle_photo',
+    slotKey: 'vehiculo',
+    category: 'vehiculo',
+    label: 'Foto del vehículo / moto',
+    subtitle: 'Fotografía completa del vehículo',
+  },
+  {
     filename: 'plate_photo.jpg',
     stem: 'plate_photo',
     slotKey: 'placa',
@@ -5005,6 +5249,12 @@ export async function resolveVehicleCategoryStorageFiles(
           ) {
             return true;
           }
+          if (
+            spec.slotKey === 'vehiculo' &&
+            /(vehiculo|vehicle|foto_vehiculo|foto_moto|foto_carro)/i.test(base)
+          ) {
+            return true;
+          }
           if (spec.slotKey === 'soat' && /(soat|seguro|poliza)/i.test(base)) {
             return true;
           }
@@ -5066,11 +5316,13 @@ export async function listUnassignedRootVehicleStorageFiles(
 
       if (!matchedSpec) {
         if (/(placa|plate)/i.test(lower)) {
-          matchedSpec = VEHICLE_CATEGORY_STORAGE_SPECS[0];
+          matchedSpec = VEHICLE_CATEGORY_STORAGE_SPECS.find((s) => s.slotKey === 'placa');
+        } else if (/(vehiculo|vehicle|foto_vehiculo|foto_moto|foto_carro)/i.test(lower)) {
+          matchedSpec = VEHICLE_CATEGORY_STORAGE_SPECS.find((s) => s.slotKey === 'vehiculo');
         } else if (/(property|tarjeta|propiedad|transito)/i.test(lower)) {
-          matchedSpec = VEHICLE_CATEGORY_STORAGE_SPECS[1];
+          matchedSpec = VEHICLE_CATEGORY_STORAGE_SPECS.find((s) => s.slotKey === 'tarjeta_propiedad');
         } else if (/(soat|seguro|poliza)/i.test(lower)) {
-          matchedSpec = VEHICLE_CATEGORY_STORAGE_SPECS[2];
+          matchedSpec = VEHICLE_CATEGORY_STORAGE_SPECS.find((s) => s.slotKey === 'soat');
         }
       }
 
@@ -5556,6 +5808,234 @@ export async function uploadDriverPlatePhoto(
   };
 }
 
+/**
+ * Uploads or replaces the driver's full vehicle photo in Supabase Storage
+ * (`kyc-documentos`) and updates the matching existing column in usuarios / vehiculos_documentos.
+ */
+export async function uploadDriverVehiclePhoto(
+  user: MoxiUser,
+  file: File,
+  options?: {
+    vehicleCategory?: VehicleCategory;
+    vehicleRowId?: string;
+  }
+): Promise<{
+  storagePath: string;
+  signedUrl: string;
+  updatedTables: string[];
+  updatedUserPatch: Partial<MoxiUser>;
+}> {
+  if (!file.type.startsWith('image/')) {
+    throw new Error('Selecciona un archivo de imagen válido (JPG, PNG o WebP).');
+  }
+  if (file.size > 12 * 1024 * 1024) {
+    throw new Error('La imagen supera el tamaño máximo permitido de 12 MB.');
+  }
+
+  const supabase = getSupabaseClient();
+  const targetFolder = (user.id || '').trim().replace(/^\/+|\/+$/g, '');
+  if (!targetFolder) {
+    throw new Error('No se encontró el ID exacto del usuario para subir la foto.');
+  }
+  const rawExt = (file.name.split('.').pop() || 'jpg').toLowerCase();
+  const ext = /^(jpg|jpeg|png|webp|gif|avif|heic)$/.test(rawExt) ? rawExt : 'jpg';
+  const normalizedExt = ext === 'jpeg' ? 'jpg' : ext;
+  const subPrefix = options?.vehicleCategory ? `${options.vehicleCategory}/` : '';
+  const storagePath = `${targetFolder}/${subPrefix}vehicle_photo.${normalizedExt}`;
+
+  const { error: uploadError } = await withTimeout(
+    supabase.storage.from(KYC_STORAGE_BUCKET).upload(storagePath, file, {
+      upsert: true,
+      contentType: file.type || 'image/jpeg',
+    }),
+    15000,
+    `Subida de foto del vehículo en ${KYC_STORAGE_BUCKET}`
+  );
+
+  if (uploadError) {
+    throw new Error(
+      `Error al subir imagen a ${KYC_STORAGE_BUCKET}: ${uploadError.message}`
+    );
+  }
+
+  const cacheKey = `${KYC_STORAGE_BUCKET}:${storagePath}`;
+  signedUrlCache.delete(cacheKey);
+  missingStoragePathCache.delete(cacheKey);
+
+  const signed = await resolveKycPhotoUrl(storagePath, { forceSign: true });
+  const finalUrl = signed.url || storagePath;
+
+  const ref = userRefMap.get(user.id);
+  const idCol = ref?.idColumn || user.id_column || 'id';
+  const idVal = ref?.idValue || user.id;
+  const rawUsuario = ref?.rawRow || user.raw_usuario || {};
+  const allDocRefs = vehicleDocRefMap.get(user.id) || [];
+  const scopedDocRefs = options?.vehicleRowId
+    ? allDocRefs.filter((r) => r.rowId === options.vehicleRowId)
+    : allDocRefs;
+  const updatedTables: string[] = [];
+
+  const updateRowWithBestCol = async (
+    table: string,
+    filterCol: string,
+    filterVal: string,
+    rawRow: RawRow
+  ) => {
+    const keys = Object.keys(rawRow);
+    const col = VEHICLE_COLUMN_WRITE_CANDIDATES.find((c) => keys.includes(c));
+    if (!col) return false;
+    const patch: RawRow = { [col]: storagePath };
+    const { error } = await withTimeout(
+      supabase.from(table).update(patch).eq(filterCol, filterVal),
+      10000,
+      `Actualización de ${col} en ${table}`
+    );
+    if (error) {
+      if (isTableNotFoundError(error)) return false;
+      throw new Error(formatPostgrestError(table, error));
+    }
+    Object.assign(rawRow, patch);
+    if (!updatedTables.includes(table)) updatedTables.push(table);
+    return true;
+  };
+
+  for (const docRef of scopedDocRefs) {
+    const rowIdCol =
+      docRef.rawRow.id !== undefined && docRef.rawRow.id !== null
+        ? 'id'
+        : docRef.filterColumn;
+    const rowIdVal =
+      rowIdCol === 'id' ? String(docRef.rawRow.id) : docRef.filterValue;
+    await updateRowWithBestCol(
+      VEHICLE_DOCS_TABLE,
+      rowIdCol,
+      rowIdVal,
+      docRef.rawRow
+    );
+  }
+  if (!options?.vehicleRowId) {
+    await updateRowWithBestCol(USERS_TABLE, idCol, idVal, rawUsuario);
+  }
+
+  const nextPhoto: UserDocumentPhoto = {
+    id: `${options?.vehicleRowId || 'user'}:vehiculo_upload`,
+    fieldKey: 'vehiculo_path',
+    sourceTable: scopedDocRefs.length > 0 ? VEHICLE_DOCS_TABLE : USERS_TABLE,
+    category: 'vehiculo',
+    slotKey: 'vehiculo',
+    label: 'Foto del vehículo / moto',
+    subtitle: 'Fotografía completa del vehículo',
+    url: finalUrl,
+    rawPath: storagePath,
+    estado: 'pendiente',
+    motivo_rechazo: null,
+    vehicleCategory: options?.vehicleCategory,
+    vehicleRowId: options?.vehicleRowId,
+  };
+
+  const nextVehicles = (user.vehiculos_registrados || []).map((vehicle) => {
+    if (!options?.vehicleRowId || vehicle.id !== options.vehicleRowId) {
+      return vehicle;
+    }
+    return {
+      ...vehicle,
+      vehiculo_url: finalUrl,
+      documentos: [
+        ...vehicle.documentos.filter((d) => d.slotKey !== 'vehiculo'),
+        nextPhoto,
+      ],
+    };
+  });
+
+  const nextGallery = deduplicateGalleryPhotos([
+    ...user.documentos_galeria.filter((d) =>
+      options?.vehicleRowId
+        ? !(d.vehicleRowId === options.vehicleRowId && d.slotKey === 'vehiculo')
+        : d.slotKey !== 'vehiculo'
+    ),
+    nextPhoto,
+  ]);
+
+  return {
+    storagePath,
+    signedUrl: finalUrl,
+    updatedTables,
+    updatedUserPatch: {
+      vehiculo_url: options?.vehicleRowId ? user.vehiculo_url || finalUrl : finalUrl,
+      vehiculos_registrados: nextVehicles,
+      documentos_galeria: nextGallery,
+      raw_usuario: { ...rawUsuario },
+      raw_vehiculo_doc: allDocRefs[0]?.rawRow ? { ...allDocRefs[0].rawRow } : user.raw_vehiculo_doc,
+    },
+  };
+}
+
+export interface ExtraStorageFile {
+  name: string;
+  storagePath: string;
+  url: string;
+  folder: string;
+  updated_at?: string | null;
+}
+
+/**
+ * Lists all files inside kyc-documentos/{userId}/ (including subfolders like /moto, /carro, /taxi)
+ * and generates signed URLs for each, so that any file not assigned to primary cards
+ * can be displayed in the additional documents gallery at the bottom.
+ */
+export async function listAllUserStorageFiles(
+  userId: string
+): Promise<ExtraStorageFile[]> {
+  const primaryFolder = (userId || '').trim().replace(/^\/+|\/+$/g, '');
+  if (!primaryFolder) return [];
+
+  const supabase = getSupabaseClient();
+  const foldersToScan = [
+    primaryFolder,
+    `${primaryFolder}/moto`,
+    `${primaryFolder}/carro`,
+    `${primaryFolder}/taxi`,
+  ];
+  const foundFiles: ExtraStorageFile[] = [];
+  const seenPaths = new Set<string>();
+
+  for (const folder of foldersToScan) {
+    try {
+      const { data, error } = await withTimeout(
+        supabase.storage
+          .from(KYC_STORAGE_BUCKET)
+          .list(folder, { limit: 100 }),
+        8000,
+        `Listado completo de ${KYC_STORAGE_BUCKET}/${folder}`
+      );
+      if (error || !Array.isArray(data)) continue;
+      for (const item of data) {
+        if (!item?.name || item.name.startsWith('.')) continue;
+        if (item.id === null && !IMAGE_EXTENSION_RE.test(item.name)) continue;
+        const storagePath = `${folder}/${item.name}`;
+        const canon = storagePath.toLowerCase();
+        if (seenPaths.has(canon)) continue;
+        seenPaths.add(canon);
+
+        const signed = await createSignedUrlIfExists(storagePath);
+        if (signed) {
+          foundFiles.push({
+            name: item.name,
+            storagePath,
+            url: signed,
+            folder,
+            updated_at: item.updated_at || item.created_at || null,
+          });
+        }
+      }
+    } catch {
+      // Ignore errors silently
+    }
+  }
+
+  return foundFiles;
+}
+
 export const supabaseService = {
   fetchUserProfileByAuth,
   fetchAllUsers,
@@ -5571,6 +6051,7 @@ export const supabaseService = {
   updateIndividualDocumentStatus,
   updateDriverLicenseExpiry,
   updateVehicleSoatExpiry,
+  updateVehicleHeaderDetails,
   toggleUserModalityStatus,
   listUnassignedRootVehicleStorageFiles,
   moveVehicleOrStorageToCategory,
@@ -5578,6 +6059,8 @@ export const supabaseService = {
   resolveUserStorageKycFiles,
   resolveVehicleCategoryStorageFiles,
   uploadDriverPlatePhoto,
+  uploadDriverVehiclePhoto,
+  listAllUserStorageFiles,
   canonicalizePhotoIdentity,
   resolveKycPhotoUrl,
   extractKycStoragePath,

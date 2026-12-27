@@ -83,6 +83,7 @@ export interface DriverVehicleRecord {
   tarjeta_propiedad_url: string | null;
   soat_url: string | null;
   soat_vencimiento?: string | null;
+  tecnomecanica_vencimiento?: string | null;
   licencia_url?: string | null;
   vehiculo_url: string | null;
   documentos: UserDocumentPhoto[];
@@ -128,6 +129,7 @@ export interface MoxiUser {
   licencia_vencimiento: string | null;
   soat_url: string | null;
   soat_vencimiento?: string | null;
+  tecnomecanica_vencimiento?: string | null;
   pasajero_habilitado?: boolean | null;
   tarjeta_propiedad_url: string | null;
   placa_url: string | null;
