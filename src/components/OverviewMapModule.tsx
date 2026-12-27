@@ -21,7 +21,7 @@ import {
 interface OverviewMapModuleProps {
   users: MoxiUser[];
   trips: MoxiTrip[];
-  missingTripsTable: boolean;
+  openTicketsCount: number;
   loading: boolean;
   lastUpdated: Date | null;
   onRefresh: () => void;
@@ -50,7 +50,7 @@ const DEFAULT_CENTER: [number, number] = [4.711, -74.0721];
 export const OverviewMapModule: React.FC<OverviewMapModuleProps> = ({
   users,
   trips,
-  missingTripsTable,
+  openTicketsCount,
   loading,
   lastUpdated,
   onRefresh,
@@ -93,8 +93,8 @@ export const OverviewMapModule: React.FC<OverviewMapModuleProps> = ({
     const cautionUsers = users.filter(
       (u) => !u.bloqueado && getTrustTier(u.calificacion, u.bloqueado).tier === 'precaucion'
     ).length;
-    return pendingDrivers + cautionUsers;
-  }, [users]);
+    return pendingDrivers + cautionUsers + openTicketsCount;
+  }, [users, openTicketsCount]);
 
   const driversWithCoords = useMemo(
     () =>
@@ -374,7 +374,7 @@ export const OverviewMapModule: React.FC<OverviewMapModuleProps> = ({
             {pendingAlertsCount}
           </p>
           <p className="mt-1.5 text-xs text-[#94A3B8]">
-            Documentos por revisar y usuarios en precaución
+            Docs, precaución y {openTicketsCount} tickets abiertos
           </p>
         </button>
 
@@ -397,17 +397,6 @@ export const OverviewMapModule: React.FC<OverviewMapModuleProps> = ({
           </p>
         </button>
       </div>
-
-      {missingTripsTable && (
-        <div className="flex items-center gap-3 rounded-xl border border-[#FACC15]/25 bg-[#FACC15]/10 px-4 py-3 text-xs text-[#FEF08A]">
-          <AlertTriangle className="h-4 w-4 shrink-0 text-[#FACC15]" />
-          <span>
-            No se detectó ninguna tabla de viajes accesible en Supabase (o no
-            tiene permisos de lectura). El mapa sigue mostrando los conductores
-            conectados con coordenadas en tiempo real.
-          </span>
-        </div>
-      )}
 
       {/* Wide Map + Active Fleet Dispatch Column */}
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-[1fr_360px]">

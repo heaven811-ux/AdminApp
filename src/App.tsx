@@ -4,9 +4,8 @@ import { getSupabaseClient, isSupabaseConfigured, withTimeout } from './lib/supa
 import {
   fetchAllTrips,
   fetchAllUsers,
+  fetchOpenSupportTicketsCount,
   fetchUserProfileByAuth,
-  getActiveTripsTableName,
-  getActiveUserTableName,
   normalizeMoxiTrip,
   normalizeMoxiUser,
 } from './lib/moxiService';
@@ -40,7 +39,7 @@ export default function App() {
 
   const [users, setUsers] = useState<MoxiUser[]>([]);
   const [trips, setTrips] = useState<MoxiTrip[]>([]);
-  const [missingTripsTable, setMissingTripsTable] = useState(false);
+  const [openTicketsCount, setOpenTicketsCount] = useState(0);
   const [dataLoading, setDataLoading] = useState(false);
   const [dataError, setDataError] = useState<string | null>(null);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
@@ -180,15 +179,20 @@ export default function App() {
     setDataError(null);
 
     try {
-      const [usersResult, tripsResult] = await Promise.allSettled([
+      const [usersResult, ticketsResult] = await Promise.allSettled([
         fetchAllUsers(),
-        fetchAllTrips(),
+        fetchOpenSupportTicketsCount(),
       ]);
 
       const errors: string[] = [];
+      let loadedUsers: MoxiUser[] = [];
 
       if (usersResult.status === 'fulfilled') {
-        setUsers(usersResult.value);
+        loadedUsers = usersResult.value.users;
+        setUsers(loadedUsers);
+        if (usersResult.value.warnings.length > 0) {
+          errors.push(...usersResult.value.warnings);
+        }
       } else {
         errors.push(
           usersResult.reason instanceof Error
@@ -197,14 +201,25 @@ export default function App() {
         );
       }
 
-      if (tripsResult.status === 'fulfilled') {
-        setTrips(tripsResult.value.trips);
-        setMissingTripsTable(tripsResult.value.missingTable);
+      if (ticketsResult.status === 'fulfilled') {
+        setOpenTicketsCount(ticketsResult.value.openCount);
+        if (ticketsResult.value.warning) {
+          errors.push(ticketsResult.value.warning);
+        }
       } else {
         errors.push(
-          tripsResult.reason instanceof Error
-            ? tripsResult.reason.message
-            : 'Error cargando viajes'
+          ticketsResult.reason instanceof Error
+            ? ticketsResult.reason.message
+            : 'Error cargando soporte_tickets'
+        );
+      }
+
+      try {
+        const tripsData = await fetchAllTrips(loadedUsers);
+        setTrips(tripsData);
+      } catch (tripErr) {
+        errors.push(
+          tripErr instanceof Error ? tripErr.message : 'Error cargando viajes'
         );
       }
 
@@ -230,91 +245,72 @@ export default function App() {
 
     void loadWorkspaceData();
 
-    let isSubscribed = true;
     const supabase = getSupabaseClient();
-    let userChannel: ReturnType<typeof supabase.channel> | null = null;
-    let tripChannel: ReturnType<typeof supabase.channel> | null = null;
+    const userChannel = supabase
+      .channel('moxi-usuarios-realtime')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'usuarios' },
+        (payload) => {
+          if (payload.eventType === 'INSERT' && payload.new) {
+            const inserted = normalizeMoxiUser(
+              payload.new as Record<string, unknown>
+            );
+            setUsers((prev) => [
+              inserted,
+              ...prev.filter((u) => u.id !== inserted.id),
+            ]);
+          } else if (payload.eventType === 'UPDATE' && payload.new) {
+            const updated = normalizeMoxiUser(
+              payload.new as Record<string, unknown>
+            );
+            setUsers((prev) =>
+              prev.map((u) => (u.id === updated.id ? { ...u, ...updated } : u))
+            );
+          } else if (payload.eventType === 'DELETE' && payload.old) {
+            const deletedId = String(
+              (payload.old as Record<string, unknown>).id ?? ''
+            );
+            setUsers((prev) => prev.filter((u) => u.id !== deletedId));
+          }
+        }
+      )
+      .subscribe();
 
-    const setupRealtime = async () => {
-      try {
-        const [userTable, tripsTable] = await Promise.all([
-          getActiveUserTableName(),
-          getActiveTripsTableName(),
-        ]);
-        if (!isSubscribed) return;
-
-        userChannel = supabase
-          .channel(`moxi-${userTable}-realtime`)
-          .on(
-            'postgres_changes',
-            { event: '*', schema: 'public', table: userTable },
-            (payload) => {
-              if (payload.eventType === 'INSERT' && payload.new) {
-                const inserted = normalizeMoxiUser(
-                  payload.new as Record<string, unknown>
-                );
-                setUsers((prev) => [
-                  inserted,
-                  ...prev.filter((u) => u.id !== inserted.id),
-                ]);
-              } else if (payload.eventType === 'UPDATE' && payload.new) {
-                const updated = normalizeMoxiUser(
-                  payload.new as Record<string, unknown>
-                );
-                setUsers((prev) =>
-                  prev.map((u) => (u.id === updated.id ? updated : u))
-                );
-              } else if (payload.eventType === 'DELETE' && payload.old) {
-                const deletedId = String(
-                  (payload.old as Record<string, unknown>).id ?? ''
-                );
-                setUsers((prev) => prev.filter((u) => u.id !== deletedId));
-              }
-            }
-          )
-          .subscribe();
-
-        tripChannel = supabase
-          .channel(`moxi-${tripsTable}-realtime`)
-          .on(
-            'postgres_changes',
-            { event: '*', schema: 'public', table: tripsTable },
-            (payload) => {
-              if (payload.eventType === 'INSERT' && payload.new) {
-                const inserted = normalizeMoxiTrip(
-                  payload.new as Record<string, unknown>
-                );
-                setTrips((prev) => [
-                  inserted,
-                  ...prev.filter((t) => t.id !== inserted.id),
-                ]);
-              } else if (payload.eventType === 'UPDATE' && payload.new) {
-                const updated = normalizeMoxiTrip(
-                  payload.new as Record<string, unknown>
-                );
-                setTrips((prev) =>
-                  prev.map((t) => (t.id === updated.id ? updated : t))
-                );
-              } else if (payload.eventType === 'DELETE' && payload.old) {
-                const deletedId = String(
-                  (payload.old as Record<string, unknown>).id ?? ''
-                );
-                setTrips((prev) => prev.filter((t) => t.id !== deletedId));
-              }
-            }
-          )
-          .subscribe();
-      } catch {
-        // Realtime is progressive enhancement; manual refresh and initial load remain active
-      }
-    };
-
-    void setupRealtime();
+    const tripChannel = supabase
+      .channel('moxi-viajes-realtime')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'viajes' },
+        (payload) => {
+          if (payload.eventType === 'INSERT' && payload.new) {
+            const inserted = normalizeMoxiTrip(
+              payload.new as Record<string, unknown>
+            );
+            setTrips((prev) => [
+              inserted,
+              ...prev.filter((t) => t.id !== inserted.id),
+            ]);
+          } else if (payload.eventType === 'UPDATE' && payload.new) {
+            const updated = normalizeMoxiTrip(
+              payload.new as Record<string, unknown>
+            );
+            setTrips((prev) =>
+              prev.map((t) => (t.id === updated.id ? updated : t))
+            );
+          } else if (payload.eventType === 'DELETE' && payload.old) {
+            const deletedId = String(
+              (payload.old as Record<string, unknown>).id ?? ''
+            );
+            setTrips((prev) => prev.filter((t) => t.id !== deletedId));
+          }
+        }
+      )
+      .subscribe();
 
     return () => {
-      isSubscribed = false;
-      if (userChannel) void supabase.removeChannel(userChannel);
-      if (tripChannel) void supabase.removeChannel(tripChannel);
+      void supabase.removeChannel(userChannel);
+      void supabase.removeChannel(tripChannel);
     };
   }, [currentUser, loadWorkspaceData]);
 
@@ -569,7 +565,7 @@ export default function App() {
             <OverviewMapModule
               users={users}
               trips={trips}
-              missingTripsTable={missingTripsTable}
+              openTicketsCount={openTicketsCount}
               loading={dataLoading}
               lastUpdated={lastUpdated}
               onRefresh={() => void loadWorkspaceData()}
