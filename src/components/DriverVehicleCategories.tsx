@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowRightLeft,
   Bike,
+  CalendarClock,
   Car,
   CarTaxiFront,
   CheckCircle2,
@@ -9,7 +11,10 @@ import {
   Loader2,
   Maximize2,
   RotateCw,
+  Save,
+  ShieldCheck,
   Upload,
+  User,
   X,
   XCircle,
   ZoomIn,
@@ -19,9 +24,15 @@ import {
   detectVehicleCategoryFromRow,
   extractKycStoragePath,
   formatVehicleCategoryLabel,
+  listUnassignedRootVehicleStorageFiles,
+  moveVehicleOrStorageToCategory,
   resolveKycPhotoUrl,
+  resolveUserStorageKycFiles,
   resolveVehicleCategoryStorageFiles,
+  toggleUserModalityStatus,
+  updateDriverLicenseExpiry,
   updateIndividualDocumentStatus,
+  updateVehicleSoatExpiry,
   uploadDriverPlatePhoto,
   type ResolvedCanonicalKycFile,
 } from '../lib/moxiService';
@@ -29,15 +40,18 @@ import type {
   DocumentPhotoStatus,
   DriverVehicleRecord,
   KycDocumentSlotKey,
+  ModalityKey,
+  ModalityStatus,
   MoxiUser,
   UserDocumentPhoto,
   VehicleCategory,
   VerificationStatus,
 } from '../types/moxi';
-import { PRESET_REJECTION_REASONS } from './UserDocumentsGallery';
+import { PRESET_REJECTION_REASONS, evaluateDateValidity } from './UserDocumentsGallery';
 
 interface DriverVehicleCategoriesProps {
   user: MoxiUser;
+  mode?: 'conductor' | 'pasajero';
   onUserPatched?: (userId: string, patch: Partial<MoxiUser>) => void;
 }
 
@@ -52,9 +66,20 @@ interface VehicleCardItem {
   rawPath: string | null;
   estado: DocumentPhotoStatus;
   motivo_rechazo?: string | null;
-  vehicleRowId: string;
+  vehicleRowId?: string;
   vehicleCategory: VehicleCategory;
 }
+
+const MODALITY_TABS: Array<{
+  id: ModalityKey;
+  emoji: string;
+  label: string;
+}> = [
+  { id: 'pasajero', emoji: '🧍', label: 'Pasajero' },
+  { id: 'moto', emoji: '🏍️', label: 'Moto' },
+  { id: 'carro', emoji: '🚗', label: 'Carro' },
+  { id: 'taxi', emoji: '🚕', label: 'Taxi' },
+];
 
 const VEHICLE_TABS: Array<{
   id: VehicleCategory;
@@ -69,7 +94,7 @@ const VEHICLE_TABS: Array<{
     label: 'Moto',
     emptyTitle: 'Sin moto registrada para este conductor',
     emptySubtitle:
-      'Cuando el conductor registre una motocicleta o suba documentos en /{userId}/moto/, aparecerán aquí su placa, tarjeta de propiedad y SOAT.',
+      'No hay filas de motocicleta en vehiculos_documentos ni archivos en /{userId}/moto/.',
   },
   {
     id: 'carro',
@@ -77,7 +102,7 @@ const VEHICLE_TABS: Array<{
     label: 'Carro',
     emptyTitle: 'Sin carro registrado para este conductor',
     emptySubtitle:
-      'Cuando el conductor registre un automóvil particular o suba documentos en /{userId}/carro/, aparecerán en esta pestaña.',
+      'No hay filas de automóvil en vehiculos_documentos ni archivos en /{userId}/carro/.',
   },
   {
     id: 'taxi',
@@ -85,7 +110,7 @@ const VEHICLE_TABS: Array<{
     label: 'Taxi',
     emptyTitle: 'Sin taxi registrado para este conductor',
     emptySubtitle:
-      'Cuando el conductor registre un taxi o suba documentos en /{userId}/taxi/, su placa y documentos aparecerán aquí.',
+      'No hay filas de taxi en vehiculos_documentos ni archivos en /{userId}/taxi/.',
   },
 ];
 
@@ -110,7 +135,11 @@ function extractRawRowSummary(row: Record<string, unknown>, index: number): {
     'owner_id',
     'driver_id',
   ].find((c) => row[c] !== undefined && row[c] !== null && String(row[c]).trim() !== '');
-  const ownerBinding = ownerCol ? `${ownerCol}: ${String(row[ownerCol])}` : 'Sin FK explícita';
+  const ownerBinding = ownerCol ? `${ownerCol}: ${String(row[cSafe(ownerCol)])}` : 'Sin FK explícita';
+
+  function cSafe(c: string): string {
+    return c;
+  }
 
   const placaRaw =
     row.placa ??
@@ -186,7 +215,7 @@ function getVehicleStatusMeta(status: VerificationStatus): {
   }
   if (status === 'rechazado') {
     return {
-      label: 'Rechazado',
+      label: 'Deshabilitado',
       className: 'border-red-500/35 bg-red-500/15 text-red-300',
     };
   }
@@ -206,6 +235,34 @@ function getVehicleStatusMeta(status: VerificationStatus): {
     label: 'Pendiente',
     className: 'border-[#FACC15]/30 bg-[#FACC15]/10 text-[#FACC15]',
   };
+}
+
+function getModalityBadge(status: ModalityStatus): {
+  text: string;
+  className: string;
+} {
+  switch (status) {
+    case 'habilitado':
+      return {
+        text: '✅ Habilitado / Aprobado',
+        className: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300',
+      };
+    case 'deshabilitado':
+      return {
+        text: '⛔ Deshabilitado',
+        className: 'border-red-500/40 bg-red-500/15 text-red-300',
+      };
+    case 'pendiente':
+      return {
+        text: '⏳ Pendiente',
+        className: 'border-[#FACC15]/35 bg-[#FACC15]/12 text-[#FACC15]',
+      };
+    default:
+      return {
+        text: '⚪ No registrado',
+        className: 'border-white/15 bg-white/[0.04] text-[#94A3B8]',
+      };
+  }
 }
 
 function getPhotoStatusMeta(estado: DocumentPhotoStatus): {
@@ -230,9 +287,11 @@ function getPhotoStatusMeta(estado: DocumentPhotoStatus): {
   };
 }
 
-function buildCardsForVehicle(
+function buildFourCardsForVehicle(
   vehicle: DriverVehicleRecord,
-  categoryStorageFiles: Partial<Record<KycDocumentSlotKey, ResolvedCanonicalKycFile>>
+  user: MoxiUser,
+  categoryStorageFiles: Partial<Record<KycDocumentSlotKey, ResolvedCanonicalKycFile>>,
+  canonicalLicenseFile?: ResolvedCanonicalKycFile
 ): VehicleCardItem[] {
   const findDoc = (slot: KycDocumentSlotKey): UserDocumentPhoto | undefined =>
     vehicle.documentos.find((d) => d.slotKey === slot);
@@ -249,10 +308,12 @@ function buildCardsForVehicle(
     title: string,
     subtitle: string,
     fallbackUrl: string | null,
-    defaultFieldKey: string
+    defaultFieldKey: string,
+    storageOverride?: ResolvedCanonicalKycFile,
+    scopeToVehicleRow = true
   ): VehicleCardItem => {
     const doc = findDoc(slotKey);
-    const storageFile = categoryStorageFiles[slotKey];
+    const storageFile = storageOverride || categoryStorageFiles[slotKey];
     const url = doc?.url || fallbackUrl || storageFile?.url || null;
     const rawPath = doc?.rawPath || fallbackUrl || storageFile?.storagePath || null;
     return {
@@ -261,69 +322,61 @@ function buildCardsForVehicle(
       fieldKey: doc?.fieldKey || defaultFieldKey,
       sourceTable: doc?.sourceTable || (storageFile ? 'kyc-documentos' : 'vehiculos_documentos'),
       title,
-      subtitle: storageFile && !doc?.url && !fallbackUrl ? `Storage: ${storageFile.storagePath}` : subtitle,
+      subtitle:
+        storageFile && !doc?.url && !fallbackUrl
+          ? `Storage: ${storageFile.storagePath}`
+          : subtitle,
       url,
       rawPath,
       estado: doc?.estado ?? defaultStatus,
       motivo_rechazo: doc?.motivo_rechazo ?? null,
-      vehicleRowId: vehicle.id,
+      vehicleRowId: scopeToVehicleRow ? vehicle.id : undefined,
       vehicleCategory: vehicle.categoria,
     };
   };
 
-  const cards: VehicleCardItem[] = [
+  // Exactly the 4 documents required per vehicle tab:
+  // 1. Foto de placa en vivo
+  // 2. Tarjeta de propiedad / Licencia de tránsito
+  // 3. SOAT / Seguro vigente
+  // 4. Licencia de conducción (Pase)
+  return [
     makeSlotCard(
       'placa',
-      'Foto de placa en vivo',
+      '1. Foto de placa en vivo',
       `Verificación visual · ${vehicle.tipoLabel} ${vehicle.placa !== 'Sin placa' ? vehicle.placa : ''}`.trim(),
       vehicle.placa_url,
       'plate_photo_path'
     ),
     makeSlotCard(
       'tarjeta_propiedad',
-      'Tarjeta / Licencia de tránsito',
+      '2. Tarjeta de propiedad / Licencia de tránsito',
       `Propiedad de ${vehicle.tipoLabel.toLowerCase()}`,
       vehicle.tarjeta_propiedad_url,
       'tarjeta_propiedad_url'
     ),
     makeSlotCard(
       'soat',
-      'SOAT / Seguro',
+      '3. SOAT / Seguro vigente',
       `Vigencia y póliza de ${vehicle.tipoLabel.toLowerCase()}`,
       vehicle.soat_url,
       'soat_url'
     ),
+    makeSlotCard(
+      'licencia_frente',
+      '4. Licencia de conducción (Pase)',
+      'Vigencia, categoría y número del pase del conductor',
+      vehicle.licencia_url || user.licencia_url,
+      'licencia_url',
+      categoryStorageFiles.licencia_frente || canonicalLicenseFile,
+      false
+    ),
   ];
-
-  // Include exterior vehicle photo or any extra document strictly attached to THIS vehicle row
-  const extraDocs = vehicle.documentos.filter(
-    (d) =>
-      d.slotKey !== 'placa' &&
-      d.slotKey !== 'tarjeta_propiedad' &&
-      d.slotKey !== 'soat'
-  );
-  extraDocs.forEach((doc) => {
-    cards.push({
-      id: `${vehicle.id}:${doc.id}`,
-      slotKey: doc.slotKey,
-      fieldKey: doc.fieldKey,
-      sourceTable: doc.sourceTable,
-      title: doc.label,
-      subtitle: doc.subtitle,
-      url: doc.url || null,
-      rawPath: doc.rawPath || doc.url || null,
-      estado: doc.estado ?? defaultStatus,
-      motivo_rechazo: doc.motivo_rechazo ?? null,
-      vehicleRowId: vehicle.id,
-      vehicleCategory: vehicle.categoria,
-    });
-  });
-
-  return cards;
 }
 
 export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = ({
   user,
+  mode = 'conductor',
   onUserPatched,
 }) => {
   const vehicles = useMemo(
@@ -352,39 +405,34 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
     return map;
   }, [vehicles]);
 
-  const primaryCategory: VehicleCategory = useMemo(() => {
-    if (groupedByCategory.moto.length > 0) return 'moto';
-    if (groupedByCategory.carro.length > 0) return 'carro';
-    if (groupedByCategory.taxi.length > 0) return 'taxi';
-    return 'moto';
-  }, [groupedByCategory]);
-
-  const [activeCategory, setActiveCategory] = useState<VehicleCategory>(primaryCategory);
-
-  // Reset active category to first populated tab when switching driver
-  useEffect(() => {
-    if (groupedByCategory.moto.length > 0) setActiveCategory('moto');
-    else if (groupedByCategory.carro.length > 0) setActiveCategory('carro');
-    else if (groupedByCategory.taxi.length > 0) setActiveCategory('taxi');
-    else setActiveCategory('moto');
-    setResolvedUrls({});
-    setBrokenImages({});
-    setCategoryStorageFiles({});
-    setCardRejectOpenId(null);
-    setCardRejectReason('');
-    setFeedback(null);
-    setLightboxCard(null);
-  }, [user.id]);
-
   const [categoryStorageFiles, setCategoryStorageFiles] = useState<
     Partial<Record<VehicleCategory, Partial<Record<KycDocumentSlotKey, ResolvedCanonicalKycFile>>>>
   >({});
+  const [canonicalLicenseFile, setCanonicalLicenseFile] = useState<
+    ResolvedCanonicalKycFile | undefined
+  >(undefined);
+  const [rootUnassignedFiles, setRootUnassignedFiles] = useState<
+    ResolvedCanonicalKycFile[]
+  >([]);
+
+  const getDefaultModality = (): ModalityKey => {
+    if (mode === 'pasajero' && vehicles.length === 0) return 'pasajero';
+    if (groupedByCategory.moto.length > 0) return 'moto';
+    if (groupedByCategory.carro.length > 0) return 'carro';
+    if (groupedByCategory.taxi.length > 0) return 'taxi';
+    return mode === 'pasajero' ? 'pasajero' : 'carro';
+  };
+
+  const [activeModality, setActiveModality] = useState<ModalityKey>(getDefaultModality);
+
   const [resolvedUrls, setResolvedUrls] = useState<Record<string, string>>({});
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
   const [signingIds, setSigningIds] = useState<Record<string, boolean>>({});
   const [retriedIds, setRetriedIds] = useState<Record<string, boolean>>({});
 
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
+  const [togglingModality, setTogglingModality] = useState<ModalityKey | null>(null);
+  const [movingTargetKey, setMovingTargetKey] = useState<string | null>(null);
   const [uploadingVehicleId, setUploadingVehicleId] = useState<string | null>(null);
   const [cardRejectOpenId, setCardRejectOpenId] = useState<string | null>(null);
   const [cardRejectReason, setCardRejectReason] = useState('');
@@ -393,47 +441,144 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
     text: string;
   } | null>(null);
 
+  // Per-card editable expiry inputs (SOAT and Driver License)
+  const [soatExpiryByVehicle, setSoatExpiryByVehicle] = useState<Record<string, string>>({});
+  const [savingSoatId, setSavingSoatId] = useState<string | null>(null);
+  const [licenseExpiryInput, setLicenseExpiryInput] = useState(
+    user.licencia_vencimiento || ''
+  );
+  const [savingLicenseExpiry, setSavingLicenseExpiry] = useState(false);
+
   const [lightboxCard, setLightboxCard] = useState<VehicleCardItem | null>(null);
   const [zoom, setZoom] = useState(1);
   const [rotation, setRotation] = useState(0);
 
   const fileInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
-  // Probe Storage (`{userId}/{category}/` and root fallback only on primaryCategory)
+  // Reset state when switching user
+  useEffect(() => {
+    setActiveModality(getDefaultModality());
+    setResolvedUrls({});
+    setBrokenImages({});
+    setCategoryStorageFiles({});
+    setCanonicalLicenseFile(undefined);
+    setRootUnassignedFiles([]);
+    setCardRejectOpenId(null);
+    setCardRejectReason('');
+    setFeedback(null);
+    setLightboxCard(null);
+    setLicenseExpiryInput(user.licencia_vencimiento || '');
+    const initialSoat: Record<string, string> = {};
+    (user.vehiculos_registrados || []).forEach((v) => {
+      initialSoat[v.id] = v.soat_vencimiento || user.soat_vencimiento || '';
+    });
+    setSoatExpiryByVehicle(initialSoat);
+  }, [user.id]);
+
+  // Probe Storage subfolders (`{userId}/moto/`, `{userId}/carro/`, `{userId}/taxi/`) strictly without cross-leaking into Moto!
+  // Only allow root fallback on a category if there is a REAL vehiculos_documentos row for that exact category.
   useEffect(() => {
     let active = true;
-    const includeRoot = activeCategory === primaryCategory;
-    void resolveVehicleCategoryStorageFiles(user.id, activeCategory, includeRoot)
-      .then((found) => {
-        if (!active) return;
-        setCategoryStorageFiles((prev) => ({
-          ...prev,
-          [activeCategory]: found,
-        }));
+    const categories: VehicleCategory[] = ['moto', 'carro', 'taxi'];
+
+    void Promise.allSettled(
+      categories.map(async (cat) => {
+        const hasRealRowInThisCategory = groupedByCategory[cat].length > 0;
+        const found = await resolveVehicleCategoryStorageFiles(
+          user.id,
+          cat,
+          hasRealRowInThisCategory
+        );
+        return { cat, found };
       })
-      .catch(() => {
-        // Ignore transient Storage errors
+    ).then((results) => {
+      if (!active) return;
+      const nextMap: Partial<
+        Record<VehicleCategory, Partial<Record<KycDocumentSlotKey, ResolvedCanonicalKycFile>>>
+      > = {};
+      results.forEach((r) => {
+        if (r.status === 'fulfilled') {
+          nextMap[r.value.cat] = r.value.found;
+        }
       });
+      setCategoryStorageFiles(nextMap);
+    });
+
+    // Also resolve driver's canonical license (`driver_license.jpg`) & loose unassigned root files
+    void resolveUserStorageKycFiles(user).then((found) => {
+      if (!active) return;
+      if (found.licencia_frente) {
+        setCanonicalLicenseFile(found.licencia_frente);
+      }
+    });
+
+    void listUnassignedRootVehicleStorageFiles(user.id).then((loose) => {
+      if (!active) return;
+      setRootUnassignedFiles(loose);
+    });
 
     return () => {
       active = false;
     };
-  }, [user.id, activeCategory, primaryCategory]);
+  }, [user.id, groupedByCategory.moto.length, groupedByCategory.carro.length, groupedByCategory.taxi.length]);
 
-  const activeCategoryStorage = categoryStorageFiles[activeCategory] || {};
+  // Show unassigned root files alert ONLY when there are loose files in `{userId}/` AND no real vehicle row in `vehiculos_documentos` claims them
+  const showUnassignedRootBanner =
+    rootUnassignedFiles.length > 0 && vehicles.length === 0;
+
+  const getModalityStatus = (modality: ModalityKey): ModalityStatus => {
+    if (modality === 'pasajero') {
+      if (user.pasajero_habilitado === true) return 'habilitado';
+      if (user.pasajero_habilitado === false) return 'deshabilitado';
+      if (user.estado_verificacion === 'aprobado') return 'habilitado';
+      if (
+        user.estado_verificacion === 'rechazado' ||
+        user.estado_verificacion === 'pendiente_sin_permiso'
+      ) {
+        return 'deshabilitado';
+      }
+      return 'pendiente';
+    }
+
+    const catVehicles = groupedByCategory[modality];
+    const catStorage = categoryStorageFiles[modality] || {};
+    const hasFilesInSubfolder = Object.keys(catStorage).length > 0;
+
+    if (catVehicles.length === 0 && !hasFilesInSubfolder) {
+      return 'no_registrado';
+    }
+    if (catVehicles.some((v) => v.estado_verificacion === 'aprobado')) {
+      return 'habilitado';
+    }
+    if (
+      catVehicles.length > 0 &&
+      catVehicles.every((v) => v.estado_verificacion === 'rechazado')
+    ) {
+      return 'deshabilitado';
+    }
+    return 'pendiente';
+  };
+
+  const activeVehicleCategory: VehicleCategory | null =
+    activeModality === 'pasajero' ? null : activeModality;
+
+  const activeCategoryStorage = activeVehicleCategory
+    ? categoryStorageFiles[activeVehicleCategory] || {}
+    : {};
   const hasCategoryStorageFiles = Object.keys(activeCategoryStorage).length > 0;
 
   const activeVehicles = useMemo(() => {
-    const realList = groupedByCategory[activeCategory];
+    if (!activeVehicleCategory) return [];
+    const realList = groupedByCategory[activeVehicleCategory];
     if (realList.length > 0) return realList;
     if (hasCategoryStorageFiles) {
       return [
         {
-          id: `storage_${user.id}_${activeCategory}`,
+          id: `storage_${user.id}_${activeVehicleCategory}`,
           filterColumn: 'usuario_id',
           filterValue: user.id,
-          categoria: activeCategory,
-          tipoLabel: formatVehicleCategoryLabel(activeCategory),
+          categoria: activeVehicleCategory,
+          tipoLabel: formatVehicleCategoryLabel(activeVehicleCategory),
           placa: 'Sin placa',
           marca: '',
           modelo: '',
@@ -444,6 +589,8 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
           placa_url: activeCategoryStorage.placa?.url || null,
           tarjeta_propiedad_url: activeCategoryStorage.tarjeta_propiedad?.url || null,
           soat_url: activeCategoryStorage.soat?.url || null,
+          soat_vencimiento: user.soat_vencimiento || null,
+          licencia_url: user.licencia_url,
           vehiculo_url: null,
           documentos: [],
           rawRow: {},
@@ -451,15 +598,29 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
       ];
     }
     return [];
-  }, [groupedByCategory, activeCategory, hasCategoryStorageFiles, activeCategoryStorage, user]);
+  }, [
+    activeVehicleCategory,
+    groupedByCategory,
+    hasCategoryStorageFiles,
+    activeCategoryStorage,
+    user,
+  ]);
 
-  const activeTabMeta =
-    VEHICLE_TABS.find((t) => t.id === activeCategory) || VEHICLE_TABS[0];
+  const activeTabMeta = activeVehicleCategory
+    ? VEHICLE_TABS.find((t) => t.id === activeVehicleCategory) || VEHICLE_TABS[0]
+    : null;
 
-  // Auto-sign internal kyc-documentos paths for all vehicles in the active tab
+  // Auto-sign internal kyc-documentos paths for all cards in active vehicle tab
   useEffect(() => {
     const cardsToSign = activeVehicles
-      .flatMap((v) => buildCardsForVehicle(v, activeCategoryStorage))
+      .flatMap((v) =>
+        buildFourCardsForVehicle(
+          v,
+          user,
+          activeCategoryStorage,
+          canonicalLicenseFile
+        )
+      )
       .filter((c) => {
         const candidate = c.rawPath || c.url || '';
         if (!candidate || /^data:image\//i.test(candidate)) return false;
@@ -503,7 +664,7 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
     return () => {
       active = false;
     };
-  }, [activeVehicles, activeCategoryStorage]);
+  }, [activeVehicles, activeCategoryStorage, canonicalLicenseFile, user]);
 
   const handleImageError = async (card: VehicleCardItem, displayUrl: string | null) => {
     const candidate = card.rawPath || card.url || '';
@@ -525,6 +686,80 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
       }
     }
     setBrokenImages((prev) => ({ ...prev, [card.id]: true }));
+  };
+
+  const handleToggleModality = async (modality: ModalityKey, enable: boolean) => {
+    setFeedback(null);
+    setTogglingModality(modality);
+    try {
+      const res = await toggleUserModalityStatus(user, modality, enable);
+      if (onUserPatched) {
+        onUserPatched(user.id, res.updatedUserPatch);
+      }
+      const modLabel =
+        MODALITY_TABS.find((t) => t.id === modality)?.label || modality;
+      setFeedback({
+        type: 'success',
+        text: enable
+          ? `Modalidad "${modLabel}" habilitada y aprobada correctamente.`
+          : `Modalidad "${modLabel}" deshabilitada correctamente.`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? `No se pudo actualizar la modalidad: ${err.message}`
+            : 'Error al cambiar el estado de la modalidad.',
+      });
+    } finally {
+      setTogglingModality(null);
+    }
+  };
+
+  const handleMoveToCategory = async (
+    targetCategory: VehicleCategory,
+    options?: {
+      vehicleRowId?: string;
+      rootStorageFiles?: ResolvedCanonicalKycFile[];
+    }
+  ) => {
+    const key = `${options?.vehicleRowId || 'root'}:${targetCategory}`;
+    setFeedback(null);
+    setMovingTargetKey(key);
+    try {
+      const res = await moveVehicleOrStorageToCategory(user, targetCategory, options);
+      if (options?.rootStorageFiles) {
+        setRootUnassignedFiles([]);
+        const refreshed = await resolveVehicleCategoryStorageFiles(
+          user.id,
+          targetCategory,
+          true
+        );
+        setCategoryStorageFiles((prev) => ({
+          ...prev,
+          [targetCategory]: refreshed,
+        }));
+      }
+      if (onUserPatched) {
+        onUserPatched(user.id, res.updatedUserPatch);
+      }
+      setActiveModality(targetCategory);
+      setFeedback({
+        type: 'success',
+        text: `Vehículo asignado a ${formatVehicleCategoryLabel(targetCategory)} correctamente.`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? `No se pudo mover el vehículo: ${err.message}`
+            : 'Error al reasignar categoría del vehículo.',
+      });
+    } finally {
+      setMovingTargetKey(null);
+    }
   };
 
   const handlePhotoDecision = async (
@@ -558,8 +793,8 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
         type: 'success',
         text:
           status === 'aprobado'
-            ? `"${card.title}" aprobado en ${activeTabMeta.label}.`
-            : `"${card.title}" negado en ${activeTabMeta.label}.`,
+            ? `"${card.title}" aprobado en ${activeTabMeta?.label || ''}.`
+            : `"${card.title}" negado en ${activeTabMeta?.label || ''}.`,
       });
     } catch (err) {
       setFeedback({
@@ -571,6 +806,68 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
       });
     } finally {
       setActionLoadingId(null);
+    }
+  };
+
+  const handleSaveSoatExpiry = async (vehicleId: string) => {
+    setFeedback(null);
+    setSavingSoatId(vehicleId);
+    try {
+      const isRealRow =
+        !vehicleId.startsWith('storage_') && !vehicleId.startsWith('usuarios_');
+      const cleanDate = (soatExpiryByVehicle[vehicleId] || '').trim() || null;
+      const result = await updateVehicleSoatExpiry(
+        user,
+        isRealRow ? vehicleId : undefined,
+        cleanDate
+      );
+      if (onUserPatched) {
+        onUserPatched(user.id, result.updatedUserPatch);
+      }
+      setFeedback({
+        type: 'success',
+        text: result.persisted
+          ? `Fecha de vencimiento del SOAT guardada en ${result.updatedTables.join(' y ')}.`
+          : 'Fecha de vencimiento del SOAT actualizada en pantalla.',
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? `No se pudo guardar el vencimiento del SOAT: ${err.message}`
+            : 'Error al guardar fecha del SOAT.',
+      });
+    } finally {
+      setSavingSoatId(null);
+    }
+  };
+
+  const handleSaveLicenseExpiry = async () => {
+    setFeedback(null);
+    setSavingLicenseExpiry(true);
+    try {
+      const cleanDate = licenseExpiryInput.trim() || null;
+      const result = await updateDriverLicenseExpiry(user, cleanDate);
+      if (onUserPatched) {
+        onUserPatched(user.id, { licencia_vencimiento: cleanDate });
+      }
+      setFeedback({
+        type: 'success',
+        text: result.persisted
+          ? `Fecha de vencimiento de licencia guardada en ${result.updatedTables.join(' y ')}.`
+          : 'Vigencia de licencia actualizada en pantalla.',
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? `No se pudo guardar la vigencia de la licencia: ${err.message}`
+            : 'Error al guardar fecha de licencia.',
+      });
+    } finally {
+      setSavingLicenseExpiry(false);
     }
   };
 
@@ -588,7 +885,9 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
     setUploadingVehicleId(vehicleId);
     try {
       const isRealRow =
-        !vehicleId.startsWith('storage_') && !vehicleId.startsWith('usuarios_');
+        !vehicleId.startsWith('storage_') &&
+        !vehicleId.startsWith('usuarios_') &&
+        !vehicleId.startsWith('empty_');
       const res = await uploadDriverPlatePhoto(user, file, {
         vehicleCategory: category,
         vehicleRowId: isRealRow ? vehicleId : undefined,
@@ -643,142 +942,97 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
     return <Car className={className} />;
   };
 
+  const licenseValidity = useMemo(
+    () => evaluateDateValidity(licenseExpiryInput || user.licencia_vencimiento, 'licencia'),
+    [licenseExpiryInput, user.licencia_vencimiento]
+  );
+
   return (
     <section className="space-y-4">
-      {/* Real vehiculos_documentos Rows Summary for this exact userId */}
+      {/* 4 Modalities Status & Independent Enable/Disable Navigation Bar */}
       <div className="rounded-xl border border-white/10 bg-[#0B1120] p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Database className="h-4 w-4 text-[#FACC15]" />
-            <h4 className="text-xs font-bold uppercase tracking-wide text-white">
-              Filas reales en vehiculos_documentos
+          <div>
+            <h4 className="text-sm font-bold text-white">
+              Modalidades del usuario y estado independiente
             </h4>
+            <p className="text-xs text-[#94A3B8]">
+              Revisa qué perfiles tiene activos y aprobados, y habilita o deshabilita cada modalidad por separado.
+            </p>
           </div>
-          <span
-            className={`rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold ${
-              rawRowsSummary.length > 0
-                ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300'
-                : 'border-white/15 bg-white/5 text-[#94A3B8]'
-            }`}
-          >
-            {rawRowsSummary.length} fila(s) vinculada(s) al ID {user.id}
-          </span>
-        </div>
-
-        {rawRowsSummary.length === 0 ? (
-          <p className="text-xs text-[#94A3B8]">
-            No se encontraron filas en <span className="font-mono text-[#CBD5E1]">vehiculos_documentos</span> donde{' '}
-            <span className="font-mono text-[#CBD5E1]">usuario_id / user_id</span> coincida con{' '}
-            <span className="font-mono text-[#FACC15]">{user.id}</span>. Se mostrarán fotos si existen en{' '}
-            <span className="font-mono text-[#CBD5E1]">kyc-documentos/{user.id}/</span>.
-          </p>
-        ) : (
-          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-            {rawRowsSummary.map((item) => (
-              <div
-                key={item.key}
-                className="rounded-lg border border-white/10 bg-[#11192B] p-3 space-y-2"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span
-                      className={`rounded border px-2 py-0.5 font-mono text-xs font-bold uppercase ${
-                        item.placa !== 'Sin placa'
-                          ? 'border-[#0B1120] bg-[#FACC15] text-[#0B1120]'
-                          : 'border-white/15 bg-white/5 text-[#94A3B8]'
-                      }`}
-                    >
-                      {item.placa}
-                    </span>
-                    <span className="rounded border border-white/10 bg-[#0B1120] px-2 py-0.5 text-[11px] font-semibold text-white">
-                      tipo_vehiculo: {item.tipoRaw} ({formatVehicleCategoryLabel(item.detectedCategory)})
-                    </span>
-                  </div>
-                  <span className="font-mono text-[10px] text-[#94A3B8]">
-                    {item.ownerBinding}
-                  </span>
-                </div>
-
-                <div className="space-y-1 border-t border-white/[0.06] pt-2">
-                  <p className="text-[10px] font-semibold uppercase tracking-wide text-[#94A3B8]">
-                    Rutas de fotos guardadas en esta fila:
-                  </p>
-                  {item.photoRoutes.length === 0 ? (
-                    <p className="font-mono text-[10px] text-[#64748B]">
-                      Sin columnas de foto registradas en esta fila
-                    </p>
-                  ) : (
-                    <div className="max-h-24 overflow-y-auto space-y-0.5 pr-1">
-                      {item.photoRoutes.map((pr) => (
-                        <p
-                          key={`${item.key}-${pr.column}`}
-                          className="font-mono text-[10px] break-all leading-relaxed"
-                        >
-                          <span className="text-[#CBD5E1]">{pr.column}:</span>{' '}
-                          <span className={pr.value ? 'text-emerald-300' : 'text-[#64748B]'}>
-                            {pr.value ? pr.value : 'null'}
-                          </span>
-                        </p>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-      {/* 3 Always-Visible Category Tabs (Moto, Carro, Taxi) */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/10 bg-[#101829] p-3.5">
-        <div>
-          <h4 className="text-sm font-bold text-white">
-            Vehículos por categoría
-          </h4>
-          <p className="text-xs text-[#94A3B8]">
-            Selecciona una categoría para revisar su placa, tarjeta de propiedad y SOAT por separado.
-          </p>
         </div>
 
         <div
           role="tablist"
-          aria-label="Categorías de vehículo del conductor"
-          className="flex flex-wrap gap-1.5 rounded-xl border border-white/10 bg-[#0B1120] p-1.5"
+          aria-label="Modalidades del usuario"
+          className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-4"
         >
-          {VEHICLE_TABS.map((tab) => {
-            const count = groupedByCategory[tab.id].length;
-            const isActive = activeCategory === tab.id;
+          {MODALITY_TABS.map((tab) => {
+            const status = getModalityStatus(tab.id);
+            const badge = getModalityBadge(status);
+            const isActive = activeModality === tab.id;
+            const isEnabled = status === 'habilitado';
+            const isBusy = togglingModality === tab.id;
+
             return (
-              <button
+              <div
                 key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={isActive}
-                onClick={() => {
-                  setActiveCategory(tab.id);
-                  setCardRejectOpenId(null);
-                  setFeedback(null);
-                }}
-                className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-bold transition cursor-pointer whitespace-nowrap ${
+                className={`flex flex-col justify-between rounded-xl border p-3 transition ${
                   isActive
-                    ? 'bg-[#FACC15] text-[#0B1120] shadow-sm'
-                    : 'text-[#CBD5E1] hover:bg-white/[0.06] hover:text-white'
+                    ? 'border-[#FACC15] bg-[#151E32]'
+                    : 'border-white/10 bg-[#101829] hover:border-white/20'
                 }`}
               >
-                <span aria-hidden="true">{tab.emoji}</span>
-                <span>{tab.label}</span>
-                <span
-                  className={`rounded-md px-1.5 py-0.5 font-mono text-[11px] tabular-nums ${
-                    isActive
-                      ? 'bg-[#0B1120]/15 text-[#0B1120]'
-                      : count > 0
-                      ? 'bg-emerald-500/15 text-emerald-300'
-                      : 'bg-white/10 text-[#94A3B8]'
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  onClick={() => {
+                    setActiveModality(tab.id);
+                    setCardRejectOpenId(null);
+                    setFeedback(null);
+                  }}
+                  className="text-left space-y-2 cursor-pointer"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-sm font-bold text-white">
+                      <span aria-hidden="true">{tab.emoji}</span>
+                      <span>{tab.label}</span>
+                    </span>
+                    {tab.id !== 'pasajero' && (
+                      <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] text-[#CBD5E1] tabular-nums">
+                        {groupedByCategory[tab.id].length}
+                      </span>
+                    )}
+                  </div>
+
+                  <span
+                    className={`inline-flex w-full items-center justify-center rounded-md border px-2 py-1 text-[11px] font-semibold ${badge.className}`}
+                  >
+                    {badge.text}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={togglingModality !== null}
+                  onClick={() => void handleToggleModality(tab.id, !isEnabled)}
+                  className={`mt-2.5 inline-flex w-full items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition cursor-pointer disabled:opacity-50 ${
+                    isEnabled
+                      ? 'border border-red-500/40 bg-red-500/10 text-red-300 hover:bg-red-500/20'
+                      : 'border border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
                   }`}
                 >
-                  {count}
-                </span>
-              </button>
+                  {isBusy ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : isEnabled ? (
+                    <XCircle className="h-3 w-3" />
+                  ) : (
+                    <CheckCircle2 className="h-3 w-3" />
+                  )}
+                  {isEnabled ? 'Deshabilitar' : 'Habilitar / Aprobar'}
+                </button>
+              </div>
             );
           })}
         </div>
@@ -811,343 +1065,688 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
         </div>
       )}
 
-      {activeVehicles.length === 0 ? (
-        <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-white/15 bg-[#0B1120] px-6 py-8 text-center">
-          <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-white/10 bg-[#151E32] text-[#FACC15]">
-            {renderCategoryIcon(activeCategory, 'h-5 w-5')}
+      {/* Loose Unassigned Root Storage Files Selector ("Mover este vehículo a Carro / Moto / Taxi") */}
+      {showUnassignedRootBanner && (
+        <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h5 className="text-xs font-bold uppercase tracking-wide text-[#FACC15]">
+                Archivos de vehículo sueltos en Storage sin categoría asignada (/{user.id}/)
+              </h5>
+              <p className="mt-0.5 text-xs text-amber-100/90">
+                Se detectaron archivos generales en la raíz sin fila en <span className="font-mono">vehiculos_documentos</span>. No se asignaron a Moto automáticamente; elige a qué vehículo pertenecen:
+              </p>
+            </div>
           </div>
-          <p className="mt-3 text-sm font-semibold text-white">
-            {activeTabMeta.emoji} {activeTabMeta.emptyTitle}
-          </p>
-          <p className="mt-1 max-w-md text-xs text-[#94A3B8]">
-            {activeTabMeta.emptySubtitle}
-          </p>
 
-          <div className="mt-4">
-            <input
-              ref={(el) => {
-                fileInputRefs.current[`empty_${activeCategory}`] = el;
-              }}
-              type="file"
-              accept="image/*"
-              onChange={(e) =>
-                void handlePlateFileChange(
-                  `empty_${activeCategory}`,
-                  activeCategory,
-                  '',
-                  e
-                )
-              }
-              className="hidden"
-            />
-            <button
-              type="button"
-              disabled={uploadingVehicleId === `empty_${activeCategory}`}
-              onClick={() => fileInputRefs.current[`empty_${activeCategory}`]?.click()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#FACC15]/45 bg-[#FACC15]/12 px-3.5 py-2 text-xs font-semibold text-[#FACC15] transition hover:bg-[#FACC15]/22 disabled:opacity-50 cursor-pointer"
+          <div className="flex flex-wrap gap-3">
+            {rootUnassignedFiles.map((f) => (
+              <div
+                key={f.storagePath}
+                className="flex items-center gap-2.5 rounded-lg border border-white/10 bg-[#0B1120] p-2 pr-3"
+              >
+                <img
+                  src={f.url}
+                  alt={f.filename}
+                  className="h-12 w-12 rounded object-cover bg-[#151E32]"
+                />
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-white">{f.label}</p>
+                  <p className="font-mono text-[10px] text-[#94A3B8] truncate">
+                    {f.filename}
+                  </p>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <span className="inline-flex items-center gap-1 text-xs font-semibold text-white">
+              <ArrowRightLeft className="h-3.5 w-3.5 text-[#FACC15]" />
+              Mover este vehículo a:
+            </span>
+            {VEHICLE_TABS.map((target) => {
+              const isMoving = movingTargetKey === `root:${target.id}`;
+              return (
+                <button
+                  key={target.id}
+                  type="button"
+                  disabled={movingTargetKey !== null}
+                  onClick={() =>
+                    void handleMoveToCategory(target.id, {
+                      rootStorageFiles: rootUnassignedFiles,
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#FACC15]/45 bg-[#0B1120] px-3 py-1.5 text-xs font-semibold text-[#FACC15] transition hover:bg-[#FACC15] hover:text-[#0B1120] disabled:opacity-50 cursor-pointer"
+                >
+                  {isMoving ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <span>{target.emoji}</span>
+                  )}
+                  Mover a {target.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Selected Modality Content */}
+      {activeModality === 'pasajero' ? (
+        <div className="rounded-xl border border-white/10 bg-[#0B1120] p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#FACC15]/15 text-[#FACC15]">
+                <User className="h-5 w-5" />
+              </div>
+              <div>
+                <h5 className="text-sm font-bold text-white">
+                  🧍 Perfil de Pasajero
+                </h5>
+                <p className="text-xs text-[#94A3B8]">
+                  Esta modalidad utiliza únicamente los 3 documentos personales de identidad mostrados en la sección superior (Selfie de perfil y Cédula frente/reverso).
+                </p>
+              </div>
+            </div>
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1 text-xs font-semibold ${
+                getModalityBadge(getModalityStatus('pasajero')).className
+              }`}
             >
-              {uploadingVehicleId === `empty_${activeCategory}` ? (
-                <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  Subiendo foto de placa...
-                </>
-              ) : (
-                <>
-                  <Upload className="h-3.5 w-3.5" />
-                  Subir foto de placa para {activeTabMeta.label}
-                </>
-              )}
-            </button>
+              <ShieldCheck className="h-3.5 w-3.5" />
+              {getModalityBadge(getModalityStatus('pasajero')).text}
+            </span>
           </div>
         </div>
       ) : (
-        <div className="space-y-5">
-          {activeVehicles.map((vehicle) => {
-            const statusMeta = getVehicleStatusMeta(vehicle.estado_verificacion);
-            const cards = buildCardsForVehicle(vehicle, activeCategoryStorage);
-
-            return (
-              <div
-                key={vehicle.id}
-                className="overflow-hidden rounded-xl border border-white/10 bg-[#0B1120]"
+        <div className="space-y-4">
+          {/* Real vehiculos_documentos Rows Summary */}
+          <div className="rounded-xl border border-white/10 bg-[#0B1120] p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Database className="h-4 w-4 text-[#FACC15]" />
+                <h4 className="text-xs font-bold uppercase tracking-wide text-white">
+                  Filas reales en vehiculos_documentos
+                </h4>
+              </div>
+              <span
+                className={`rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold ${
+                  rawRowsSummary.length > 0
+                    ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300'
+                    : 'border-white/15 bg-white/5 text-[#94A3B8]'
+                }`}
               >
-                {/* Independent Vehicle Header */}
-                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-[#11192B] px-5 py-3.5">
-                  <div className="flex flex-wrap items-center gap-3 min-w-0">
-                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#FACC15]/15 text-[#FACC15]">
-                      {renderCategoryIcon(vehicle.categoria, 'h-4 w-4')}
-                    </div>
-                    <div className="min-w-0">
+                {rawRowsSummary.length} fila(s) vinculada(s) al ID {user.id}
+              </span>
+            </div>
+
+            {rawRowsSummary.length === 0 ? (
+              <p className="text-xs text-[#94A3B8]">
+                No se encontraron filas en{' '}
+                <span className="font-mono text-[#CBD5E1]">vehiculos_documentos</span>{' '}
+                vinculadas a <span className="font-mono text-[#FACC15]">{user.id}</span>.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                {rawRowsSummary.map((item) => (
+                  <div
+                    key={item.key}
+                    className="rounded-lg border border-white/10 bg-[#11192B] p-3 space-y-2"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-sm font-bold text-white">
-                          {activeTabMeta.emoji} {vehicle.tipoLabel}
-                        </span>
                         <span
-                          className={`inline-flex items-center rounded border px-2.5 py-0.5 font-mono text-xs font-bold tracking-wider uppercase ${
-                            vehicle.placa !== 'Sin placa'
+                          className={`rounded border px-2 py-0.5 font-mono text-xs font-bold uppercase ${
+                            item.placa !== 'Sin placa'
                               ? 'border-[#0B1120] bg-[#FACC15] text-[#0B1120]'
                               : 'border-white/15 bg-white/5 text-[#94A3B8]'
                           }`}
                         >
-                          {vehicle.placa}
+                          {item.placa}
                         </span>
-                        <span
-                          className={`inline-flex items-center rounded border px-2 py-0.5 text-[10px] font-semibold ${statusMeta.className}`}
-                        >
-                          {statusMeta.label}
+                        <span className="rounded border border-white/10 bg-[#0B1120] px-2 py-0.5 text-[11px] font-semibold text-white">
+                          tipo_vehiculo: {item.tipoRaw} ({formatVehicleCategoryLabel(item.detectedCategory)})
                         </span>
                       </div>
-                      <p className="mt-0.5 text-xs text-[#94A3B8]">
-                        {[vehicle.marca, vehicle.modelo, vehicle.anio, vehicle.color]
-                          .filter(Boolean)
-                          .join(' · ') || 'Sin detalles adicionales del vehículo'}
+                      <span className="font-mono text-[10px] text-[#94A3B8]">
+                        {item.ownerBinding}
+                      </span>
+                    </div>
+
+                    <div className="space-y-1 border-t border-white/[0.06] pt-2">
+                      <p className="text-[10px] font-semibold uppercase tracking-wide text-[#94A3B8]">
+                        Rutas de fotos guardadas en esta fila:
                       </p>
+                      {item.photoRoutes.length === 0 ? (
+                        <p className="font-mono text-[10px] text-[#64748B]">
+                          Sin columnas de foto registradas en esta fila
+                        </p>
+                      ) : (
+                        <div className="max-h-24 overflow-y-auto space-y-0.5 pr-1">
+                          {item.photoRoutes.map((pr) => (
+                            <p
+                              key={`${item.key}-${pr.column}`}
+                              className="font-mono text-[10px] break-all leading-relaxed"
+                            >
+                              <span className="text-[#CBD5E1]">{pr.column}:</span>{' '}
+                              <span
+                                className={
+                                  pr.value ? 'text-emerald-300' : 'text-[#64748B]'
+                                }
+                              >
+                                {pr.value ? pr.value : 'null'}
+                              </span>
+                            </p>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   </div>
-                </div>
+                ))}
+              </div>
+            )}
+          </div>
 
-                {/* Vehicle-Specific Document Cards */}
-                <div className="grid grid-cols-1 gap-4 p-4 md:grid-cols-2 xl:grid-cols-3">
-                  {cards.map((card) => {
-                    const displayUrl = resolvedUrls[card.id] || card.url;
-                    const isSigning = Boolean(signingIds[card.id]);
-                    const isMissingOrBroken =
-                      !displayUrl || Boolean(brokenImages[card.id]);
-                    const pStatus = getPhotoStatusMeta(card.estado);
-                    const isApproving = actionLoadingId === `${card.id}:aprobado`;
-                    const isRejecting = actionLoadingId === `${card.id}:rechazado`;
-                    const isRejectOpen = cardRejectOpenId === card.id;
-                    const isUploadingPlate = uploadingVehicleId === vehicle.id;
+          {activeVehicles.length === 0 && activeTabMeta ? (
+            <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-white/15 bg-[#0B1120] px-6 py-8 text-center">
+              <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-white/10 bg-[#151E32] text-[#FACC15]">
+                {renderCategoryIcon(activeTabMeta.id, 'h-5 w-5')}
+              </div>
+              <p className="mt-3 text-sm font-semibold text-white">
+                {activeTabMeta.emoji} {activeTabMeta.emptyTitle}
+              </p>
+              <p className="mt-1 max-w-md text-xs text-[#94A3B8]">
+                {activeTabMeta.emptySubtitle}
+              </p>
 
-                    return (
-                      <div
-                        key={card.id}
-                        className={`flex flex-col overflow-hidden rounded-xl border bg-[#0E1629] ${
-                          card.estado === 'aprobado'
-                            ? 'border-emerald-500/30'
-                            : card.estado === 'rechazado'
-                            ? 'border-red-500/35'
-                            : 'border-white/10'
-                        }`}
-                      >
-                        <div className="flex items-start justify-between gap-2 border-b border-white/10 px-3.5 py-2.5">
-                          <div className="min-w-0">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span
-                                className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-semibold ${pStatus.className}`}
-                              >
-                                {pStatus.label}
-                              </span>
-                            </div>
-                            <p className="mt-1 text-xs font-semibold text-white truncate">
-                              {card.title}
-                            </p>
-                            <p className="text-[11px] text-[#94A3B8] truncate">
-                              {card.subtitle}
-                            </p>
-                          </div>
-                          {!isMissingOrBroken && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setZoom(1);
-                                setRotation(0);
-                                setLightboxCard({ ...card, url: displayUrl });
-                              }}
-                              className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-white/10 bg-[#151E32] px-2 py-1 text-[11px] font-medium text-[#CBD5E1] transition hover:border-[#FACC15]/50 hover:text-[#FACC15] cursor-pointer"
-                            >
-                              <Maximize2 className="h-3 w-3" />
-                              Ampliar
-                            </button>
-                          )}
+              <div className="mt-4">
+                <input
+                  ref={(el) => {
+                    fileInputRefs.current[`empty_${activeTabMeta.id}`] = el;
+                  }}
+                  type="file"
+                  accept="image/*"
+                  onChange={(e) =>
+                    void handlePlateFileChange(
+                      `empty_${activeTabMeta.id}`,
+                      activeTabMeta.id,
+                      '',
+                      e
+                    )
+                  }
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  disabled={uploadingVehicleId === `empty_${activeTabMeta.id}`}
+                  onClick={() =>
+                    fileInputRefs.current[`empty_${activeTabMeta.id}`]?.click()
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#FACC15]/45 bg-[#FACC15]/12 px-3.5 py-2 text-xs font-semibold text-[#FACC15] transition hover:bg-[#FACC15]/22 disabled:opacity-50 cursor-pointer"
+                >
+                  {uploadingVehicleId === `empty_${activeTabMeta.id}` ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      Subiendo foto de placa...
+                    </>
+                  ) : (
+                    <>
+                      <Upload className="h-3.5 w-3.5" />
+                      Subir foto de placa para {activeTabMeta.label}
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-5">
+              {activeVehicles.map((vehicle) => {
+                const statusMeta = getVehicleStatusMeta(vehicle.estado_verificacion);
+                const cards = buildFourCardsForVehicle(
+                  vehicle,
+                  user,
+                  activeCategoryStorage,
+                  canonicalLicenseFile
+                );
+                const soatInputVal =
+                  soatExpiryByVehicle[vehicle.id] ??
+                  vehicle.soat_vencimiento ??
+                  user.soat_vencimiento ??
+                  '';
+                const soatValidity = evaluateDateValidity(soatInputVal, 'soat');
+
+                return (
+                  <div
+                    key={vehicle.id}
+                    className="overflow-hidden rounded-xl border border-white/10 bg-[#0B1120]"
+                  >
+                    {/* Independent Vehicle Header + Move Category Selector */}
+                    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-[#11192B] px-5 py-3.5">
+                      <div className="flex flex-wrap items-center gap-3 min-w-0">
+                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#FACC15]/15 text-[#FACC15]">
+                          {renderCategoryIcon(vehicle.categoria, 'h-4 w-4')}
                         </div>
-
-                        <div className="relative h-52 w-full bg-[#090E1A]">
-                          {isSigning && !displayUrl ? (
-                            <div className="flex h-full w-full flex-col items-center justify-center gap-2 text-xs text-[#94A3B8]">
-                              <Loader2 className="h-5 w-5 animate-spin text-[#FACC15]" />
-                              <span>Cargando...</span>
-                            </div>
-                          ) : !isMissingOrBroken && displayUrl ? (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setZoom(1);
-                                setRotation(0);
-                                setLightboxCard({ ...card, url: displayUrl });
-                              }}
-                              className="group relative h-full w-full cursor-zoom-in overflow-hidden"
-                            >
-                              <img
-                                src={displayUrl}
-                                alt={`${card.title} — ${vehicle.tipoLabel} ${vehicle.placa}`}
-                                referrerPolicy="no-referrer"
-                                onError={() => void handleImageError(card, displayUrl)}
-                                className="h-full w-full object-contain transition-transform duration-200 group-hover:scale-[1.03]"
-                              />
-                            </button>
-                          ) : (
-                            <div className="flex h-full w-full flex-col items-center justify-center px-4 text-center">
-                              <ImageOff className="h-6 w-6 text-[#475569]" />
-                              <p className="mt-2 text-xs font-medium text-[#94A3B8]">
-                                Archivo no adjuntado aún
-                              </p>
-                            </div>
-                          )}
-                        </div>
-
-                        {card.slotKey === 'placa' && (
-                          <div className="border-t border-white/10 bg-[#0B1120] px-3 py-2">
-                            <input
-                              ref={(el) => {
-                                fileInputRefs.current[vehicle.id] = el;
-                              }}
-                              type="file"
-                              accept="image/*"
-                              onChange={(e) =>
-                                void handlePlateFileChange(
-                                  vehicle.id,
-                                  vehicle.categoria,
-                                  vehicle.placa,
-                                  e
-                                )
-                              }
-                              className="hidden"
-                            />
-                            <button
-                              type="button"
-                              disabled={isUploadingPlate}
-                              onClick={() => fileInputRefs.current[vehicle.id]?.click()}
-                              className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#FACC15]/45 bg-[#FACC15]/12 px-3 py-1.5 text-[11px] font-semibold text-[#FACC15] transition hover:bg-[#FACC15]/22 disabled:opacity-50 cursor-pointer"
-                            >
-                              {isUploadingPlate ? (
-                                <>
-                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                  Subiendo foto...
-                                </>
-                              ) : (
-                                <>
-                                  <Upload className="h-3.5 w-3.5" />
-                                  {isMissingOrBroken
-                                    ? 'Subir foto de placa'
-                                    : 'Reemplazar foto de placa'}
-                                </>
-                              )}
-                            </button>
-                          </div>
-                        )}
-
-                        {card.estado === 'rechazado' && card.motivo_rechazo && (
-                          <div className="border-t border-red-500/25 bg-red-500/10 px-3 py-1.5 text-[11px] text-red-200">
-                            Motivo: <span className="font-medium">{card.motivo_rechazo}</span>
-                          </div>
-                        )}
-
-                        <div className="mt-auto border-t border-white/[0.08] bg-[#101829] px-3 py-2 space-y-2">
-                          <div className="grid grid-cols-2 gap-2">
-                            <button
-                              type="button"
-                              disabled={actionLoadingId !== null}
-                              onClick={() => void handlePhotoDecision(card, 'aprobado')}
-                              className={`inline-flex items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-semibold transition cursor-pointer disabled:opacity-50 ${
-                                card.estado === 'aprobado'
-                                  ? 'bg-emerald-500 text-[#0B1120]'
-                                  : 'border border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-bold text-white">
+                              {activeTabMeta?.emoji} {vehicle.tipoLabel}
+                            </span>
+                            <span
+                              className={`inline-flex items-center rounded border px-2.5 py-0.5 font-mono text-xs font-bold tracking-wider uppercase ${
+                                vehicle.placa !== 'Sin placa'
+                                  ? 'border-[#0B1120] bg-[#FACC15] text-[#0B1120]'
+                                  : 'border-white/15 bg-white/5 text-[#94A3B8]'
                               }`}
                             >
-                              {isApproving ? (
-                                <Loader2 className="h-3 w-3 animate-spin" />
-                              ) : (
-                                <CheckCircle2 className="h-3 w-3" />
-                              )}
-                              Aprobar
-                            </button>
-
-                            <button
-                              type="button"
-                              disabled={actionLoadingId !== null}
-                              onClick={() => {
-                                setCardRejectOpenId((prev) =>
-                                  prev === card.id ? null : card.id
-                                );
-                                setCardRejectReason(card.motivo_rechazo || '');
-                              }}
-                              className={`inline-flex items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-semibold transition cursor-pointer disabled:opacity-50 ${
-                                card.estado === 'rechazado'
-                                  ? 'bg-red-500 text-white'
-                                  : 'border border-red-500/40 bg-red-500/10 text-red-300 hover:bg-red-500/20'
-                              }`}
+                              {vehicle.placa}
+                            </span>
+                            <span
+                              className={`inline-flex items-center rounded border px-2 py-0.5 text-[10px] font-semibold ${statusMeta.className}`}
                             >
-                              {isRejecting ? (
-                                <Loader2 className="h-3 w-3 animate-spin" />
-                              ) : (
-                                <XCircle className="h-3 w-3" />
-                              )}
-                              Negar
-                            </button>
+                              {statusMeta.label}
+                            </span>
                           </div>
-
-                          {isRejectOpen && (
-                            <form
-                              onSubmit={(e) => {
-                                e.preventDefault();
-                                void handlePhotoDecision(
-                                  card,
-                                  'rechazado',
-                                  cardRejectReason.trim() || 'Documento ilegible o incorrecto'
-                                );
-                              }}
-                              className="space-y-2 rounded-lg border border-red-500/30 bg-[#0B1120] p-2"
-                            >
-                              <div className="flex flex-wrap gap-1">
-                                {PRESET_REJECTION_REASONS.slice(0, 3).map((preset) => (
-                                  <button
-                                    key={preset}
-                                    type="button"
-                                    onClick={() => setCardRejectReason(preset)}
-                                    className="rounded border border-white/10 bg-[#151E32] px-1.5 py-0.5 text-[10px] text-[#CBD5E1] hover:text-white cursor-pointer"
-                                  >
-                                    {preset}
-                                  </button>
-                                ))}
-                              </div>
-                              <input
-                                type="text"
-                                value={cardRejectReason}
-                                onChange={(e) => setCardRejectReason(e.target.value)}
-                                placeholder="Motivo del rechazo..."
-                                className="w-full rounded border border-white/10 bg-[#151E32] px-2 py-1 text-[11px] text-white placeholder-[#64748B] outline-none focus:border-red-400"
-                              />
-                              <div className="flex items-center justify-end gap-2">
-                                <button
-                                  type="button"
-                                  onClick={() => setCardRejectOpenId(null)}
-                                  className="text-[10px] text-[#94A3B8] hover:text-white cursor-pointer"
-                                >
-                                  Cancelar
-                                </button>
-                                <button
-                                  type="submit"
-                                  disabled={actionLoadingId !== null}
-                                  className="rounded bg-red-500 px-2.5 py-1 text-[10px] font-semibold text-white hover:bg-red-600 cursor-pointer disabled:opacity-50"
-                                >
-                                  Confirmar
-                                </button>
-                              </div>
-                            </form>
-                          )}
+                          <p className="mt-0.5 text-xs text-[#94A3B8]">
+                            {[vehicle.marca, vehicle.modelo, vehicle.anio, vehicle.color]
+                              .filter(Boolean)
+                              .join(' · ') || 'Sin detalles adicionales del vehículo'}
+                          </p>
                         </div>
                       </div>
-                    );
-                  })}
-                </div>
-              </div>
-            );
-          })}
+
+                      {/* Quick Move Vehicle Category Control */}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="inline-flex items-center gap-1 text-[11px] text-[#94A3B8]">
+                          <ArrowRightLeft className="h-3 w-3 text-[#FACC15]" />
+                          Mover a:
+                        </span>
+                        {VEHICLE_TABS.filter((t) => t.id !== vehicle.categoria).map(
+                          (target) => {
+                            const isMoving =
+                              movingTargetKey === `${vehicle.id}:${target.id}`;
+                            return (
+                              <button
+                                key={target.id}
+                                type="button"
+                                disabled={movingTargetKey !== null}
+                                onClick={() =>
+                                  void handleMoveToCategory(target.id, {
+                                    vehicleRowId: vehicle.id,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-[#0B1120] px-2 py-1 text-[11px] font-medium text-[#CBD5E1] transition hover:border-[#FACC15]/50 hover:text-[#FACC15] disabled:opacity-50 cursor-pointer"
+                              >
+                                {isMoving ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <span>{target.emoji}</span>
+                                )}
+                                {target.label}
+                              </button>
+                            );
+                          }
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Exact 4 Vehicle + Driver License Documents Grid */}
+                    <div className="grid grid-cols-1 gap-4 p-4 md:grid-cols-2">
+                      {cards.map((card) => {
+                        const displayUrl = resolvedUrls[card.id] || card.url;
+                        const isSigning = Boolean(signingIds[card.id]);
+                        const isMissingOrBroken =
+                          !displayUrl || Boolean(brokenImages[card.id]);
+                        const pStatus = getPhotoStatusMeta(card.estado);
+                        const isApproving = actionLoadingId === `${card.id}:aprobado`;
+                        const isRejecting = actionLoadingId === `${card.id}:rechazado`;
+                        const isRejectOpen = cardRejectOpenId === card.id;
+                        const isUploadingPlate = uploadingVehicleId === vehicle.id;
+
+                        return (
+                          <div
+                            key={card.id}
+                            className={`flex flex-col overflow-hidden rounded-xl border bg-[#0E1629] ${
+                              card.slotKey === 'licencia_frente' &&
+                              licenseValidity.state === 'vencida'
+                                ? 'border-red-500/45'
+                                : card.slotKey === 'soat' &&
+                                  soatValidity.state === 'vencida'
+                                ? 'border-red-500/45'
+                                : card.estado === 'aprobado'
+                                ? 'border-emerald-500/30'
+                                : card.estado === 'rechazado'
+                                ? 'border-red-500/35'
+                                : 'border-white/10'
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-2 border-b border-white/10 px-3.5 py-2.5">
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span
+                                    className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-semibold ${pStatus.className}`}
+                                  >
+                                    {pStatus.label}
+                                  </span>
+                                </div>
+                                <p className="mt-1 text-xs font-semibold text-white truncate">
+                                  {card.title}
+                                </p>
+                                <p className="text-[11px] text-[#94A3B8] truncate">
+                                  {card.subtitle}
+                                </p>
+                              </div>
+                              {!isMissingOrBroken && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setZoom(1);
+                                    setRotation(0);
+                                    setLightboxCard({ ...card, url: displayUrl });
+                                  }}
+                                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-white/10 bg-[#151E32] px-2 py-1 text-[11px] font-medium text-[#CBD5E1] transition hover:border-[#FACC15]/50 hover:text-[#FACC15] cursor-pointer"
+                                >
+                                  <Maximize2 className="h-3 w-3" />
+                                  Ampliar
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="relative h-52 w-full bg-[#090E1A]">
+                              {isSigning && !displayUrl ? (
+                                <div className="flex h-full w-full flex-col items-center justify-center gap-2 text-xs text-[#94A3B8]">
+                                  <Loader2 className="h-5 w-5 animate-spin text-[#FACC15]" />
+                                  <span>Cargando...</span>
+                                </div>
+                              ) : !isMissingOrBroken && displayUrl ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setZoom(1);
+                                    setRotation(0);
+                                    setLightboxCard({ ...card, url: displayUrl });
+                                  }}
+                                  className="group relative h-full w-full cursor-zoom-in overflow-hidden"
+                                >
+                                  <img
+                                    src={displayUrl}
+                                    alt={`${card.title} — ${vehicle.tipoLabel} ${vehicle.placa}`}
+                                    referrerPolicy="no-referrer"
+                                    onError={() =>
+                                      void handleImageError(card, displayUrl)
+                                    }
+                                    className="h-full w-full object-contain transition-transform duration-200 group-hover:scale-[1.03]"
+                                  />
+                                </button>
+                              ) : (
+                                <div className="flex h-full w-full flex-col items-center justify-center px-4 text-center">
+                                  <ImageOff className="h-6 w-6 text-[#475569]" />
+                                  <p className="mt-2 text-xs font-medium text-[#94A3B8]">
+                                    Archivo no adjuntado aún
+                                  </p>
+                                </div>
+                              )}
+                            </div>
+
+                            {card.slotKey === 'placa' && (
+                              <div className="border-t border-white/10 bg-[#0B1120] px-3 py-2">
+                                <input
+                                  ref={(el) => {
+                                    fileInputRefs.current[vehicle.id] = el;
+                                  }}
+                                  type="file"
+                                  accept="image/*"
+                                  onChange={(e) =>
+                                    void handlePlateFileChange(
+                                      vehicle.id,
+                                      vehicle.categoria,
+                                      vehicle.placa,
+                                      e
+                                    )
+                                  }
+                                  className="hidden"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={isUploadingPlate}
+                                  onClick={() =>
+                                    fileInputRefs.current[vehicle.id]?.click()
+                                  }
+                                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#FACC15]/45 bg-[#FACC15]/12 px-3 py-1.5 text-[11px] font-semibold text-[#FACC15] transition hover:bg-[#FACC15]/22 disabled:opacity-50 cursor-pointer"
+                                >
+                                  {isUploadingPlate ? (
+                                    <>
+                                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                      Subiendo foto...
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Upload className="h-3.5 w-3.5" />
+                                      {isMissingOrBroken
+                                        ? 'Subir foto de placa'
+                                        : 'Reemplazar foto de placa'}
+                                    </>
+                                  )}
+                                </button>
+                              </div>
+                            )}
+
+                            {/* Editable Expiration Date inside SOAT card */}
+                            {card.slotKey === 'soat' && (
+                              <div className="border-t border-white/10 bg-[#0B1120] px-3 py-2.5 space-y-2">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#CBD5E1]">
+                                    <CalendarClock className="h-3.5 w-3.5 text-[#FACC15]" />
+                                    Vigencia SOAT
+                                  </span>
+                                  <span
+                                    className={`inline-flex items-center rounded border px-2 py-0.5 text-[10px] font-semibold ${soatValidity.badgeClass}`}
+                                  >
+                                    {soatValidity.label}
+                                  </span>
+                                </div>
+
+                                <div className="flex items-center gap-2">
+                                  <input
+                                    type="date"
+                                    aria-label="Fecha de vencimiento del SOAT"
+                                    value={soatInputVal}
+                                    onChange={(e) =>
+                                      setSoatExpiryByVehicle((prev) => ({
+                                        ...prev,
+                                        [vehicle.id]: e.target.value,
+                                      }))
+                                    }
+                                    className="flex-1 min-w-0 rounded-lg border border-white/10 bg-[#151E32] px-2.5 py-1 font-mono text-xs text-white outline-none focus:border-[#FACC15]"
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={savingSoatId === vehicle.id}
+                                    onClick={() => void handleSaveSoatExpiry(vehicle.id)}
+                                    className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[#FACC15] px-2.5 py-1 text-xs font-semibold text-[#0B1120] transition hover:bg-[#FDE047] disabled:opacity-50 cursor-pointer"
+                                  >
+                                    {savingSoatId === vehicle.id ? (
+                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                    ) : (
+                                      <Save className="h-3 w-3" />
+                                    )}
+                                    Guardar
+                                  </button>
+                                </div>
+                                <p className="text-[10px] text-[#94A3B8]">
+                                  {soatValidity.detail}
+                                </p>
+                              </div>
+                            )}
+
+                            {/* Editable Expiration Date inside Driver License card */}
+                            {card.slotKey === 'licencia_frente' && (
+                              <div className="border-t border-white/10 bg-[#0B1120] px-3 py-2.5 space-y-2">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#CBD5E1]">
+                                    <CalendarClock className="h-3.5 w-3.5 text-[#FACC15]" />
+                                    Vigencia de licencia
+                                  </span>
+                                  <span
+                                    className={`inline-flex items-center rounded border px-2 py-0.5 text-[10px] font-semibold ${licenseValidity.badgeClass}`}
+                                  >
+                                    {licenseValidity.label}
+                                  </span>
+                                </div>
+
+                                <div className="flex items-center gap-2">
+                                  <input
+                                    type="date"
+                                    aria-label="Fecha de vencimiento de la licencia de conducción"
+                                    value={licenseExpiryInput}
+                                    onChange={(e) =>
+                                      setLicenseExpiryInput(e.target.value)
+                                    }
+                                    className="flex-1 min-w-0 rounded-lg border border-white/10 bg-[#151E32] px-2.5 py-1 font-mono text-xs text-white outline-none focus:border-[#FACC15]"
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={savingLicenseExpiry}
+                                    onClick={() => void handleSaveLicenseExpiry()}
+                                    className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[#FACC15] px-2.5 py-1 text-xs font-semibold text-[#0B1120] transition hover:bg-[#FDE047] disabled:opacity-50 cursor-pointer"
+                                  >
+                                    {savingLicenseExpiry ? (
+                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                    ) : (
+                                      <Save className="h-3 w-3" />
+                                    )}
+                                    Guardar
+                                  </button>
+                                </div>
+                                <p className="text-[10px] text-[#94A3B8]">
+                                  {licenseValidity.detail}
+                                </p>
+                              </div>
+                            )}
+
+                            {card.estado === 'rechazado' && card.motivo_rechazo && (
+                              <div className="border-t border-red-500/25 bg-red-500/10 px-3 py-1.5 text-[11px] text-red-200">
+                                Motivo:{' '}
+                                <span className="font-medium">
+                                  {card.motivo_rechazo}
+                                </span>
+                              </div>
+                            )}
+
+                            <div className="mt-auto border-t border-white/[0.08] bg-[#101829] px-3 py-2 space-y-2">
+                              <div className="grid grid-cols-2 gap-2">
+                                <button
+                                  type="button"
+                                  disabled={actionLoadingId !== null}
+                                  onClick={() =>
+                                    void handlePhotoDecision(card, 'aprobado')
+                                  }
+                                  className={`inline-flex items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-semibold transition cursor-pointer disabled:opacity-50 ${
+                                    card.estado === 'aprobado'
+                                      ? 'bg-emerald-500 text-[#0B1120]'
+                                      : 'border border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+                                  }`}
+                                >
+                                  {isApproving ? (
+                                    <Loader2 className="h-3 w-3 animate-spin" />
+                                  ) : (
+                                    <CheckCircle2 className="h-3 w-3" />
+                                  )}
+                                  Aprobar
+                                </button>
+
+                                <button
+                                  type="button"
+                                  disabled={actionLoadingId !== null}
+                                  onClick={() => {
+                                    setCardRejectOpenId((prev) =>
+                                      prev === card.id ? null : card.id
+                                    );
+                                    setCardRejectReason(card.motivo_rechazo || '');
+                                  }}
+                                  className={`inline-flex items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-semibold transition cursor-pointer disabled:opacity-50 ${
+                                    card.estado === 'rechazado'
+                                      ? 'bg-red-500 text-white'
+                                      : 'border border-red-500/40 bg-red-500/10 text-red-300 hover:bg-red-500/20'
+                                  }`}
+                                >
+                                  {isRejecting ? (
+                                    <Loader2 className="h-3 w-3 animate-spin" />
+                                  ) : (
+                                    <XCircle className="h-3 w-3" />
+                                  )}
+                                  Negar
+                                </button>
+                              </div>
+
+                              {isRejectOpen && (
+                                <form
+                                  onSubmit={(e) => {
+                                    e.preventDefault();
+                                    void handlePhotoDecision(
+                                      card,
+                                      'rechazado',
+                                      cardRejectReason.trim() ||
+                                        'Documento ilegible o incorrecto'
+                                    );
+                                  }}
+                                  className="space-y-2 rounded-lg border border-red-500/30 bg-[#0B1120] p-2"
+                                >
+                                  <div className="flex flex-wrap gap-1">
+                                    {PRESET_REJECTION_REASONS.slice(0, 3).map(
+                                      (preset) => (
+                                        <button
+                                          key={preset}
+                                          type="button"
+                                          onClick={() => setCardRejectReason(preset)}
+                                          className="rounded border border-white/10 bg-[#151E32] px-1.5 py-0.5 text-[10px] text-[#CBD5E1] hover:text-white cursor-pointer"
+                                        >
+                                          {preset}
+                                        </button>
+                                      )
+                                    )}
+                                  </div>
+                                  <input
+                                    type="text"
+                                    value={cardRejectReason}
+                                    onChange={(e) =>
+                                      setCardRejectReason(e.target.value)
+                                    }
+                                    placeholder="Motivo del rechazo..."
+                                    className="w-full rounded border border-white/10 bg-[#151E32] px-2 py-1 text-[11px] text-white placeholder-[#64748B] outline-none focus:border-red-400"
+                                  />
+                                  <div className="flex items-center justify-end gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => setCardRejectOpenId(null)}
+                                      className="text-[10px] text-[#94A3B8] hover:text-white cursor-pointer"
+                                    >
+                                      Cancelar
+                                    </button>
+                                    <button
+                                      type="submit"
+                                      disabled={actionLoadingId !== null}
+                                      className="rounded bg-red-500 px-2.5 py-1 text-[10px] font-semibold text-white hover:bg-red-600 cursor-pointer disabled:opacity-50"
+                                    >
+                                      Confirmar
+                                    </button>
+                                  </div>
+                                </form>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 
-      {/* Zoomable Lightbox for Vehicle Documents */}
+      {/* Zoomable Lightbox for Vehicle & Driver License Documents */}
       {lightboxCard && lightboxCard.url && (
         <div
           role="dialog"
@@ -1158,7 +1757,7 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
           <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/10 bg-[#151E32] px-6 py-4">
             <div className="min-w-0">
               <p className="text-[11px] font-semibold uppercase tracking-wide text-[#FACC15]">
-                {activeTabMeta.emoji} {activeTabMeta.label} · {user.nombre}
+                {activeTabMeta?.emoji} {activeTabMeta?.label} · {user.nombre}
               </p>
               <h4 className="text-base font-bold text-white truncate">
                 {lightboxCard.title}

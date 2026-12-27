@@ -96,23 +96,14 @@ const SLOT_ORDER: Record<KycDocumentSlotKey, number> = {
   otro: 10,
 };
 
-const PASSENGER_ALLOWED_SLOTS = new Set<KycDocumentSlotKey>([
+const PERSONAL_IDENTITY_ALLOWED_SLOTS = new Set<KycDocumentSlotKey>([
   'avatar',
   'selfie',
   'cedula_frente',
   'cedula_reverso',
 ]);
 
-const DRIVER_PERSONAL_AND_LICENSE_SLOTS = new Set<KycDocumentSlotKey>([
-  'avatar',
-  'selfie',
-  'cedula_frente',
-  'cedula_reverso',
-  'licencia_frente',
-  'licencia_reverso',
-]);
-
-const PASSENGER_CORE_SLOTS: Array<{
+const PERSONAL_CORE_SLOTS: Array<{
   slotKey: KycDocumentSlotKey;
   category: DocumentPhotoCategory;
   title: string;
@@ -121,57 +112,27 @@ const PASSENGER_CORE_SLOTS: Array<{
   {
     slotKey: 'avatar',
     category: 'perfil',
-    title: 'Foto de perfil en vivo',
-    subtitle: 'Imagen principal de la cuenta',
-  },
-  {
-    slotKey: 'selfie',
-    category: 'perfil',
-    title: 'Selfie con cédula',
-    subtitle: 'Rostro sosteniendo documento de identidad',
+    title: 'Selfie de perfil',
+    subtitle: 'Foto de perfil en vivo (profile_live.jpg)',
   },
   {
     slotKey: 'cedula_frente',
     category: 'identidad',
     title: 'Cédula (Frente)',
-    subtitle: 'Anverso del documento de identidad',
+    subtitle: 'Anverso del documento (cedula_front.jpg)',
   },
   {
     slotKey: 'cedula_reverso',
     category: 'identidad',
     title: 'Cédula (Reverso)',
-    subtitle: 'Reverso y código de barras legible',
+    subtitle: 'Reverso / código de barras (cedula_back.jpg)',
   },
 ];
 
-const DRIVER_CORE_SLOTS: Array<{
-  slotKey: KycDocumentSlotKey;
-  category: DocumentPhotoCategory;
-  title: string;
-  subtitle: string;
-}> = [
-  ...PASSENGER_CORE_SLOTS,
-  {
-    slotKey: 'licencia_frente',
-    category: 'licencia',
-    title: 'Licencia de conducción (Pase)',
-    subtitle: 'Vigencia, categoría y número del pase',
-  },
-  {
-    slotKey: 'tarjeta_propiedad',
-    category: 'tarjeta_propiedad',
-    title: 'Tarjeta / Licencia de tránsito',
-    subtitle: 'Datos del vehículo y propietario',
-  },
-  {
-    slotKey: 'placa',
-    category: 'vehiculo',
-    title: 'Foto de placa en vivo',
-    subtitle: 'Verificación visual de la matrícula',
-  },
-];
-
-function evaluateLicenseValidity(expiryDate: string | null | undefined): {
+export function evaluateDateValidity(
+  expiryDate: string | null | undefined,
+  kind: 'licencia' | 'soat' = 'licencia'
+): {
   state: 'vigente' | 'vencida' | 'sin_fecha';
   label: string;
   detail: string;
@@ -205,7 +166,7 @@ function evaluateLicenseValidity(expiryDate: string | null | undefined): {
     const overdue = Math.abs(diffDays);
     return {
       state: 'vencida',
-      label: 'Vencida / Requiere renovación',
+      label: kind === 'soat' ? 'Vencido / Requiere renovación' : 'Vencida / Requiere renovación',
       detail:
         overdue === 1
           ? 'Venció hace 1 día'
@@ -216,7 +177,7 @@ function evaluateLicenseValidity(expiryDate: string | null | undefined): {
 
   return {
     state: 'vigente',
-    label: 'Vigente / Activa',
+    label: kind === 'soat' ? 'Vigente / Activo' : 'Vigente / Activa',
     detail:
       diffDays === 0
         ? 'Vence hoy'
@@ -292,8 +253,23 @@ export function getDocumentChecklistSummary(
       : [];
   const hasSlot = (slot: KycDocumentSlotKey) => {
     if (uploadedCards.some((c) => c.slotKey === slot)) return true;
+    if (user.documentos_galeria.some((d) => d.slotKey === slot)) return true;
     if (mode === 'conductor') {
       if (vehicleDocs.some((d) => d.slotKey === slot)) return true;
+      if (
+        slot === 'licencia_frente' &&
+        (Boolean(user.licencia_url) ||
+          (user.vehiculos_registrados || []).some((v) => Boolean(v.licencia_url)))
+      ) {
+        return true;
+      }
+      if (
+        slot === 'soat' &&
+        (Boolean(user.soat_url) ||
+          (user.vehiculos_registrados || []).some((v) => Boolean(v.soat_url)))
+      ) {
+        return true;
+      }
       if (
         slot === 'tarjeta_propiedad' &&
         (user.vehiculos_registrados || []).some((v) => Boolean(v.tarjeta_propiedad_url))
@@ -313,18 +289,17 @@ export function getDocumentChecklistSummary(
   const checklist =
     mode === 'pasajero'
       ? [
-          { slot: 'avatar' as const, label: 'Foto de perfil en vivo', accepts: ['avatar', 'selfie'] as KycDocumentSlotKey[] },
-          { slot: 'selfie' as const, label: 'Selfie con cédula', accepts: ['selfie'] as KycDocumentSlotKey[] },
+          { slot: 'avatar' as const, label: 'Selfie de perfil', accepts: ['avatar', 'selfie'] as KycDocumentSlotKey[] },
           { slot: 'cedula_frente' as const, label: 'Cédula (Frente)', accepts: ['cedula_frente'] as KycDocumentSlotKey[] },
           { slot: 'cedula_reverso' as const, label: 'Cédula (Reverso)', accepts: ['cedula_reverso'] as KycDocumentSlotKey[] },
         ]
       : [
-          { slot: 'avatar' as const, label: 'Foto de perfil en vivo', accepts: ['avatar', 'selfie'] as KycDocumentSlotKey[] },
-          { slot: 'selfie' as const, label: 'Selfie con cédula', accepts: ['selfie'] as KycDocumentSlotKey[] },
+          { slot: 'avatar' as const, label: 'Selfie de perfil', accepts: ['avatar', 'selfie'] as KycDocumentSlotKey[] },
           { slot: 'cedula_frente' as const, label: 'Cédula (Frente)', accepts: ['cedula_frente'] as KycDocumentSlotKey[] },
           { slot: 'cedula_reverso' as const, label: 'Cédula (Reverso)', accepts: ['cedula_reverso'] as KycDocumentSlotKey[] },
-          { slot: 'licencia_frente' as const, label: 'Licencia de conducción', accepts: ['licencia_frente'] as KycDocumentSlotKey[] },
+          { slot: 'licencia_frente' as const, label: 'Licencia de conducción', accepts: ['licencia_frente', 'licencia_reverso'] as KycDocumentSlotKey[] },
           { slot: 'tarjeta_propiedad' as const, label: 'Tarjeta / Licencia de tránsito', accepts: ['tarjeta_propiedad'] as KycDocumentSlotKey[] },
+          { slot: 'soat' as const, label: 'SOAT / Seguro vigente', accepts: ['soat'] as KycDocumentSlotKey[] },
           { slot: 'placa' as const, label: 'Foto de placa en vivo', accepts: ['placa'] as KycDocumentSlotKey[] },
         ];
 
@@ -521,32 +496,30 @@ export function buildUserGalleryCards(
   }
 
   let cards = Array.from(byIdentity.values());
-  const usesVehicleCategoryTabs = effectiveMode === 'conductor';
 
-  // In passenger mode, show ONLY passenger documents (profile/selfie, selfie with ID, ID front & back)
-  if (effectiveMode === 'pasajero') {
-    cards = cards.filter((c) => PASSENGER_ALLOWED_SLOTS.has(c.slotKey));
-  } else if (usesVehicleCategoryTabs) {
-    // Always replace loose vehicle cards with the 3 Moto/Carro/Taxi tabs; keep this grid for personal + license docs
-    cards = cards.filter((c) => DRIVER_PERSONAL_AND_LICENSE_SLOTS.has(c.slotKey));
-  }
+  // Top Personal Identity Block: strictly ONLY the 3 personal identity photos
+  // (Selfie de perfil, Cédula Frente, Cédula Reverso) — never mix license or property card
+  cards = cards.filter((c) => PERSONAL_IDENTITY_ALLOWED_SLOTS.has(c.slotKey));
 
-  // Only show missing placeholders for genuinely required docs in the active mode
+  // Keep only 1 profile selfie card (preferring 'avatar' / profile_live.jpg, falling back to 'selfie')
+  const avatarCard = cards.find((c) => c.slotKey === 'avatar');
+  const selfieCard = cards.find((c) => c.slotKey === 'selfie');
+  const chosenProfileCard = avatarCard
+    ? { ...avatarCard, title: 'Selfie de perfil' }
+    : selfieCard
+    ? { ...selfieCard, slotKey: 'avatar' as KycDocumentSlotKey, title: 'Selfie de perfil' }
+    : null;
+
+  cards = [
+    ...(chosenProfileCard ? [chosenProfileCard] : []),
+    ...cards.filter((c) => c.slotKey === 'cedula_frente' || c.slotKey === 'cedula_reverso'),
+  ];
+
   if (showMissingSlots) {
     const hasSlot = (slotKey: KycDocumentSlotKey) =>
       cards.some((c) => c.slotKey === slotKey);
-    const hasAnyFacePhoto = hasSlot('avatar') || hasSlot('selfie');
-    const requiredSlots =
-      effectiveMode === 'pasajero'
-        ? PASSENGER_CORE_SLOTS
-        : usesVehicleCategoryTabs
-        ? DRIVER_CORE_SLOTS.filter((s) =>
-            DRIVER_PERSONAL_AND_LICENSE_SLOTS.has(s.slotKey)
-          )
-        : DRIVER_CORE_SLOTS;
 
-    for (const slot of requiredSlots) {
-      if (slot.slotKey === 'avatar' && hasAnyFacePhoto) continue;
+    for (const slot of PERSONAL_CORE_SLOTS) {
       if (!hasSlot(slot.slotKey)) {
         cards.push({
           id: `missing-${slot.slotKey}`,
@@ -609,7 +582,7 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
   const [lightboxReason, setLightboxReason] = useState('');
 
   const licenseValidity = useMemo(
-    () => evaluateLicenseValidity(licenseExpiryInput || user.licencia_vencimiento),
+    () => evaluateDateValidity(licenseExpiryInput || user.licencia_vencimiento, 'licencia'),
     [licenseExpiryInput, user.licencia_vencimiento]
   );
 
@@ -1028,24 +1001,6 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
   };
 
   const effectiveMode: GalleryMode = mode ?? 'conductor';
-  const showVehicleCategoriesSection = effectiveMode === 'conductor';
-
-  if (cards.length === 0 && !showVehicleCategoriesSection) {
-    return (
-      <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-white/15 bg-[#0B1120] px-6 py-10 text-center">
-        <Camera className="h-8 w-8 text-[#475569]" />
-        <p className="mt-3 text-sm font-medium text-white">
-          Sin fotografías ni documentos cargados
-        </p>
-        <p className="mt-1 max-w-md text-xs text-[#94A3B8]">
-          Este usuario no tiene archivos registrados en{' '}
-          <span className="font-mono text-[#CBD5E1]">usuarios</span>,{' '}
-          <span className="font-mono text-[#CBD5E1]">vehiculos_documentos</span>{' '}
-          ni rutas en <span className="font-mono text-[#CBD5E1]">kyc-documentos</span>.
-        </p>
-      </div>
-    );
-  }
 
   return (
     <div className="space-y-6">
@@ -1076,21 +1031,19 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
         </div>
       )}
 
-      {/* Independent Vehicle Categories Section (Moto, Carro, Taxi) + vehiculos_documentos Summary — strictly hidden for passengers */}
-      {showVehicleCategoriesSection && (
-        <DriverVehicleCategories user={user} onUserPatched={onUserPatched} />
-      )}
-
-      {showVehicleCategoriesSection && cards.length > 0 && (
-        <div className="border-t border-white/10 pt-4">
-          <h4 className="mb-3 text-sm font-bold text-white">
-            Documentos personales y Licencia de conducción
+      {/* Upper Section: User's 3 Personal Identity Documents ONLY (Selfie, Cédula Frente, Cédula Reverso) */}
+      <section className="space-y-3">
+        <div>
+          <h4 className="text-sm font-bold text-white">
+            Documentos Personales del Usuario
           </h4>
+          <p className="text-xs text-[#94A3B8]">
+            Únicamente las 3 fotos personales de identidad: Selfie de perfil, Cédula (Frente) y Cédula (Reverso).
+          </p>
         </div>
-      )}
 
-      <div className={`grid ${columnsClassName}`}>
-        {cards.map((card) => {
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+          {cards.map((card) => {
           const cacheKey = `${user.id}-${card.id}`;
           const isSigning = Boolean(signingIds[card.id]);
           const isMissingOrBroken =
@@ -1417,6 +1370,16 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
             </div>
           );
         })}
+        </div>
+      </section>
+
+      {/* 4-Modality Navigation Bar (Pasajero, Moto, Carro, Taxi) + Per-Vehicle 4-Document Tabs */}
+      <div className="border-t border-white/10 pt-5">
+        <DriverVehicleCategories
+          user={user}
+          mode={effectiveMode}
+          onUserPatched={onUserPatched}
+        />
       </div>
 
       {/* Full-Screen Zoomable Lightbox with Per-Photo Approve / Deny Actions */}

@@ -43,6 +43,12 @@ export type KycDocumentSlotKey =
 export type DocumentPhotoStatus = 'pendiente' | 'aprobado' | 'rechazado';
 
 export type VehicleCategory = 'moto' | 'carro' | 'taxi';
+export type ModalityKey = 'pasajero' | VehicleCategory;
+export type ModalityStatus =
+  | 'habilitado'
+  | 'pendiente'
+  | 'deshabilitado'
+  | 'no_registrado';
 
 export interface UserDocumentPhoto {
   id: string;
@@ -76,6 +82,8 @@ export interface DriverVehicleRecord {
   placa_url: string | null;
   tarjeta_propiedad_url: string | null;
   soat_url: string | null;
+  soat_vencimiento?: string | null;
+  licencia_url?: string | null;
   vehiculo_url: string | null;
   documentos: UserDocumentPhoto[];
   rawRow: Record<string, unknown>;
@@ -119,6 +127,8 @@ export interface MoxiUser {
   licencia_reverso_url: string | null;
   licencia_vencimiento: string | null;
   soat_url: string | null;
+  soat_vencimiento?: string | null;
+  pasajero_habilitado?: boolean | null;
   tarjeta_propiedad_url: string | null;
   placa_url: string | null;
   vehiculo_url: string | null;

@@ -4,6 +4,7 @@ import type {
   DocumentPhotoStatus,
   DriverVehicleRecord,
   KycDocumentSlotKey,
+  ModalityKey,
   MoxiNotification,
   MoxiTrip,
   MoxiUser,
@@ -1330,6 +1331,29 @@ function extractLicenseExpiryDate(row: RawRow): string | null {
   return null;
 }
 
+const SOAT_EXPIRY_COLUMN_CANDIDATES = [
+  'soat_vencimiento',
+  'fecha_vencimiento_soat',
+  'vencimiento_soat',
+  'soat_fecha_vencimiento',
+  'soat_vigencia',
+  'vigencia_soat',
+  'fecha_soat',
+  'soat_expiracion',
+  'soat_expiry',
+  'soat_vence',
+];
+
+function extractSoatExpiryDate(row: RawRow): string | null {
+  for (const col of SOAT_EXPIRY_COLUMN_CANDIDATES) {
+    if (row[col] !== undefined && row[col] !== null) {
+      const normalized = normalizeDateInputValue(row[col]);
+      if (normalized) return normalized;
+    }
+  }
+  return null;
+}
+
 const CEDULA_NUMBER_COLUMN_CANDIDATES = [
   'numero_cedula',
   'cedula',
@@ -1871,6 +1895,15 @@ export function normalizeMoxiUser(
     licencia_reverso_url: licenciaReversoUrl,
     licencia_vencimiento: extractLicenseExpiryDate(row),
     soat_url: soatUrl,
+    soat_vencimiento: extractSoatExpiryDate(row),
+    pasajero_habilitado:
+      typeof row.pasajero_habilitado === 'boolean'
+        ? row.pasajero_habilitado
+        : typeof row.pasajero_aprobado === 'boolean'
+        ? row.pasajero_aprobado
+        : typeof row.passenger_approved === 'boolean'
+        ? row.passenger_approved
+        : null,
     tarjeta_propiedad_url: tarjetaUrl,
     placa_url: placaUrl,
     vehiculo_url: vehiculoUrl,
@@ -2057,6 +2090,8 @@ function buildPrimaryAdminFallback(userId: string, email: string): MoxiUser {
     licencia_reverso_url: null,
     licencia_vencimiento: null,
     soat_url: null,
+    soat_vencimiento: null,
+    pasajero_habilitado: true,
     tarjeta_propiedad_url: null,
     placa_url: null,
     vehiculo_url: null,
@@ -2580,6 +2615,8 @@ export async function fetchAllUsers(): Promise<{
           placa_url: rowPlatePhoto,
           tarjeta_propiedad_url: docNormalized.tarjeta_propiedad_url,
           soat_url: docNormalized.soat_url,
+          soat_vencimiento: docNormalized.soat_vencimiento ?? null,
+          licencia_url: docNormalized.licencia_url ?? user.licencia_url ?? null,
           vehiculo_url: docNormalized.vehiculo_url,
           documentos: vehicleOnlyDocs,
           rawRow: entry.row,
@@ -2615,6 +2652,8 @@ export async function fetchAllUsers(): Promise<{
         user.licencia_vencimiento =
           docNormalized.licencia_vencimiento || user.licencia_vencimiento;
         user.soat_url = docNormalized.soat_url || user.soat_url;
+        user.soat_vencimiento =
+          docNormalized.soat_vencimiento || user.soat_vencimiento || null;
         user.tarjeta_propiedad_url =
           docNormalized.tarjeta_propiedad_url || user.tarjeta_propiedad_url;
         user.placa_url = user.placa_url || rowPlatePhoto;
@@ -4000,6 +4039,303 @@ export async function updateDriverLicenseExpiry(
   return { updatedTables, persisted };
 }
 
+/**
+ * Updates the SOAT expiration date on a specific vehiculos_documentos row
+ * (or user's rows / usuarios fallback) and returns updated user patch.
+ */
+export async function updateVehicleSoatExpiry(
+  user: MoxiUser,
+  vehicleRowId: string | undefined,
+  expiryDate: string | null
+): Promise<{
+  updatedTables: string[];
+  persisted: boolean;
+  updatedUserPatch: Partial<MoxiUser>;
+}> {
+  const cleanDate = normalizeDateInputValue(expiryDate);
+  const ref = userRefMap.get(user.id);
+  const idCol = ref?.idColumn || user.id_column || 'id';
+  const idVal = ref?.idValue || user.id;
+  const rawUsuario = ref?.rawRow || user.raw_usuario || {};
+  const allDocRefs = vehicleDocRefMap.get(user.id) || [];
+  const scopedDocRefs = vehicleRowId
+    ? allDocRefs.filter((r) => r.rowId === vehicleRowId)
+    : allDocRefs;
+  const updatedTables: string[] = [];
+  let persisted = false;
+
+  const groups = [
+    { candidates: SOAT_EXPIRY_COLUMN_CANDIDATES, value: cleanDate },
+  ];
+
+  for (const docRef of scopedDocRefs) {
+    const patch = pickExistingColumnPatch(docRef.rawRow, groups);
+    if (Object.keys(patch).length > 0) {
+      const rowIdCol =
+        docRef.rawRow.id !== undefined && docRef.rawRow.id !== null
+          ? 'id'
+          : docRef.filterColumn;
+      const rowIdVal =
+        rowIdCol === 'id' ? String(docRef.rawRow.id) : docRef.filterValue;
+      const ok = await applySafeRowUpdate(
+        VEHICLE_DOCS_TABLE,
+        rowIdCol,
+        rowIdVal,
+        docRef.rawRow,
+        groups,
+        patch,
+        `Actualización de vigencia SOAT en ${VEHICLE_DOCS_TABLE}`
+      );
+      if (ok) {
+        Object.assign(docRef.rawRow, patch);
+        if (!updatedTables.includes(VEHICLE_DOCS_TABLE)) {
+          updatedTables.push(VEHICLE_DOCS_TABLE);
+        }
+        persisted = true;
+      }
+    }
+  }
+
+  const userPatch = pickExistingColumnPatch(rawUsuario, groups);
+  if (Object.keys(userPatch).length > 0) {
+    const ok = await applySafeRowUpdate(
+      USERS_TABLE,
+      idCol,
+      idVal,
+      rawUsuario,
+      groups,
+      userPatch,
+      `Actualización de vigencia SOAT en ${USERS_TABLE}`
+    );
+    if (ok) {
+      if (ref?.rawRow) Object.assign(ref.rawRow, userPatch);
+      if (!updatedTables.includes(USERS_TABLE)) updatedTables.push(USERS_TABLE);
+      persisted = true;
+    }
+  }
+
+  const nextVehicles = (user.vehiculos_registrados || []).map((v) => {
+    if (vehicleRowId && v.id !== vehicleRowId) return v;
+    return { ...v, soat_vencimiento: cleanDate };
+  });
+
+  return {
+    updatedTables,
+    persisted,
+    updatedUserPatch: {
+      soat_vencimiento: cleanDate,
+      vehiculos_registrados: nextVehicles,
+    },
+  };
+}
+
+/**
+ * Enables/approves or disables a single modality independently:
+ * 'pasajero' | 'moto' | 'carro' | 'taxi'
+ */
+export async function toggleUserModalityStatus(
+  user: MoxiUser,
+  modality: ModalityKey,
+  enabled: boolean
+): Promise<{
+  updatedTables: string[];
+  updatedUserPatch: Partial<MoxiUser>;
+}> {
+  const ref = userRefMap.get(user.id);
+  const idCol = ref?.idColumn || user.id_column || 'id';
+  const idVal = ref?.idValue || user.id;
+  const rawUsuario = ref?.rawRow || user.raw_usuario || {};
+  const allDocRefs = vehicleDocRefMap.get(user.id) || [];
+  const updatedTables: string[] = [];
+
+  if (modality === 'pasajero') {
+    const nextStatus: VerificationStatus = enabled
+      ? 'aprobado'
+      : 'pendiente_sin_permiso';
+    const userGroups: Array<{ candidates: string[]; value: unknown }> = [
+      {
+        candidates: [
+          'pasajero_habilitado',
+          'pasajero_aprobado',
+          'passenger_approved',
+          'aprobado',
+          'verificado',
+          'verified',
+          'habilitado_operar',
+        ],
+        value: enabled,
+      },
+      {
+        candidates: [
+          'estado_verificacion',
+          'verification_status',
+          'estado_aprobacion',
+          'estado',
+          'status',
+        ],
+        value: nextStatus,
+      },
+    ];
+    const patch = pickExistingColumnPatch(rawUsuario, userGroups);
+    if (Object.keys(patch).length > 0) {
+      const ok = await applySafeRowUpdate(
+        USERS_TABLE,
+        idCol,
+        idVal,
+        rawUsuario,
+        userGroups,
+        patch,
+        `Actualización modalidad Pasajero en ${USERS_TABLE}`
+      );
+      if (ok) {
+        Object.assign(rawUsuario, patch);
+        updatedTables.push(USERS_TABLE);
+      }
+    }
+    return {
+      updatedTables,
+      updatedUserPatch: {
+        pasajero_habilitado: enabled,
+        ...( (user.vehiculos_registrados || []).length === 0
+          ? { estado_verificacion: nextStatus }
+          : {} ),
+        raw_usuario: { ...rawUsuario },
+      },
+    };
+  }
+
+  // Vehicle modality: 'moto' | 'carro' | 'taxi'
+  const nextVehicleStatus: VerificationStatus = enabled ? 'aprobado' : 'rechazado';
+  const matchingVehicles = (user.vehiculos_registrados || []).filter(
+    (v) => v.categoria === modality
+  );
+  const matchingRowIds = new Set(matchingVehicles.map((v) => v.id));
+  const matchingDocRefs = allDocRefs.filter((r) => matchingRowIds.has(r.rowId));
+
+  const docGroups: Array<{ candidates: string[]; value: unknown }> = [
+    {
+      candidates: [
+        'estado_verificacion',
+        'verification_status',
+        'estado_aprobacion',
+        'estado_documentos',
+        'estado',
+        'status',
+      ],
+      value: nextVehicleStatus,
+    },
+    {
+      candidates: ['aprobado', 'verificado', 'verified', 'habilitado', 'activo', 'is_approved'],
+      value: enabled,
+    },
+    {
+      candidates: ['motivo_rechazo', 'rejection_reason'],
+      value: enabled ? null : 'Modalidad deshabilitada por administración',
+    },
+  ];
+
+  for (const docRef of matchingDocRefs) {
+    const patch = pickExistingColumnPatch(docRef.rawRow, docGroups);
+    const rowIdCol =
+      docRef.rawRow.id !== undefined && docRef.rawRow.id !== null
+        ? 'id'
+        : docRef.filterColumn;
+    const rowIdVal =
+      rowIdCol === 'id' ? String(docRef.rawRow.id) : docRef.filterValue;
+    const ok = await applySafeRowUpdate(
+      VEHICLE_DOCS_TABLE,
+      rowIdCol,
+      rowIdVal,
+      docRef.rawRow,
+      docGroups,
+      Object.keys(patch).length > 0 ? patch : { estado_verificacion: nextVehicleStatus },
+      `Actualización modalidad ${modality} en ${VEHICLE_DOCS_TABLE}`
+    );
+    if (ok) {
+      Object.assign(docRef.rawRow, patch);
+      if (!updatedTables.includes(VEHICLE_DOCS_TABLE)) {
+        updatedTables.push(VEHICLE_DOCS_TABLE);
+      }
+    }
+  }
+
+  let nextVehicles = (user.vehiculos_registrados || []).map((v) =>
+    v.categoria === modality
+      ? {
+          ...v,
+          estado_verificacion: nextVehicleStatus,
+          motivo_rechazo: enabled ? null : 'Modalidad deshabilitada por administración',
+        }
+      : v
+  );
+
+  // If enabling a category with no row in vehiculos_documentos yet, try inserting or creating local record
+  if (matchingVehicles.length === 0 && enabled) {
+    const supabase = getSupabaseClient();
+    const fkCol = user.vehiculo_doc_filter_column || 'usuario_id';
+    let createdRow: RawRow = {
+      [fkCol]: user.id,
+      tipo_vehiculo: modality,
+      estado_verificacion: 'aprobado',
+    };
+    try {
+      const { data, error } = await withTimeout(
+        supabase
+          .from(VEHICLE_DOCS_TABLE)
+          .insert([createdRow])
+          .select()
+          .single(),
+        8000,
+        `Habilitación de modalidad ${modality} en ${VEHICLE_DOCS_TABLE}`
+      );
+      if (!error && data) {
+        createdRow = data as RawRow;
+        if (!updatedTables.includes(VEHICLE_DOCS_TABLE)) {
+          updatedTables.push(VEHICLE_DOCS_TABLE);
+        }
+      }
+    } catch {
+      // Ignore schema/RLS insert restrictions gracefully and keep local record
+    }
+
+    const rowId = getVehicleRowUniqueId(createdRow, nextVehicles.length);
+    nextVehicles = [
+      ...nextVehicles,
+      {
+        id: rowId,
+        filterColumn: fkCol,
+        filterValue: user.id,
+        categoria: modality,
+        tipoLabel: formatVehicleCategoryLabel(modality),
+        placa: 'Sin placa',
+        marca: '',
+        modelo: '',
+        color: '',
+        anio: '',
+        estado_verificacion: 'aprobado',
+        motivo_rechazo: null,
+        placa_url: null,
+        tarjeta_propiedad_url: null,
+        soat_url: null,
+        soat_vencimiento: null,
+        licencia_url: user.licencia_url,
+        vehiculo_url: null,
+        documentos: [],
+        rawRow: createdRow,
+      },
+    ];
+  }
+
+  return {
+    updatedTables,
+    updatedUserPatch: {
+      has_vehiculo_doc: nextVehicles.length > 0 || user.has_vehiculo_doc,
+      vehiculos_registrados: nextVehicles,
+      raw_vehiculo_docs: nextVehicles.map((v) => v.rawRow),
+    },
+  };
+}
+
 export async function sendTeamPasswordResetEmail(email: string): Promise<void> {
   const normalizedEmail = email.trim();
   if (!normalizedEmail) {
@@ -4695,6 +5031,263 @@ export async function resolveVehicleCategoryStorageFiles(
 }
 
 /**
+ * Lists loose vehicle files sitting at the root `{userId}/` folder in Storage
+ * (such as `plate_photo.jpg` or `property_card.jpg`) without assigning them to Moto by default.
+ */
+export async function listUnassignedRootVehicleStorageFiles(
+  userId: string
+): Promise<ResolvedCanonicalKycFile[]> {
+  const primaryFolder = (userId || '').trim().replace(/^\/+|\/+$/g, '');
+  if (!primaryFolder) return [];
+
+  const supabase = getSupabaseClient();
+  const rootFiles: ResolvedCanonicalKycFile[] = [];
+
+  try {
+    const { data, error } = await withTimeout(
+      supabase.storage
+        .from(KYC_STORAGE_BUCKET)
+        .list(primaryFolder, { limit: 100 }),
+      8000,
+      `Listado raíz de ${KYC_STORAGE_BUCKET}/${primaryFolder}`
+    );
+    if (error || !Array.isArray(data)) return [];
+
+    for (const item of data) {
+      if (!item?.name || item.name.startsWith('.')) continue;
+      if (item.id === null && !IMAGE_EXTENSION_RE.test(item.name)) continue;
+
+      const lower = item.name.toLowerCase();
+      let matchedSpec = VEHICLE_CATEGORY_STORAGE_SPECS.find(
+        (s) =>
+          lower === s.filename ||
+          lower.replace(/\.[^.]+$/, '') === s.stem
+      );
+
+      if (!matchedSpec) {
+        if (/(placa|plate)/i.test(lower)) {
+          matchedSpec = VEHICLE_CATEGORY_STORAGE_SPECS[0];
+        } else if (/(property|tarjeta|propiedad|transito)/i.test(lower)) {
+          matchedSpec = VEHICLE_CATEGORY_STORAGE_SPECS[1];
+        } else if (/(soat|seguro|poliza)/i.test(lower)) {
+          matchedSpec = VEHICLE_CATEGORY_STORAGE_SPECS[2];
+        }
+      }
+
+      if (!matchedSpec) continue;
+
+      const storagePath = `${primaryFolder}/${item.name}`;
+      const signedUrl = await createSignedUrlIfExists(storagePath);
+      if (signedUrl) {
+        rootFiles.push({
+          slotKey: matchedSpec.slotKey,
+          category: matchedSpec.category,
+          label: matchedSpec.label,
+          subtitle: `Archivo suelto en raíz: ${item.name}`,
+          filename: item.name,
+          storagePath,
+          url: signedUrl,
+        });
+      }
+    }
+  } catch {
+    // Ignore Storage list errors silently
+  }
+
+  return rootFiles;
+}
+
+/**
+ * Moves a vehicle record (updating `tipo_vehiculo`/`categoria` in `vehiculos_documentos`)
+ * or loose root Storage files (`{userId}/{file}` -> `{userId}/{targetCategory}/{file}`)
+ * into the selected category (`moto` | `carro` | `taxi`) without mixing categories.
+ */
+export async function moveVehicleOrStorageToCategory(
+  user: MoxiUser,
+  targetCategory: VehicleCategory,
+  options?: {
+    vehicleRowId?: string;
+    rootStorageFiles?: ResolvedCanonicalKycFile[];
+  }
+): Promise<{
+  updatedTables: string[];
+  movedStorageCount: number;
+  updatedUserPatch: Partial<MoxiUser>;
+}> {
+  const supabase = getSupabaseClient();
+  const primaryFolder = (user.id || '').trim().replace(/^\/+|\/+$/g, '');
+  const updatedTables: string[] = [];
+  let movedStorageCount = 0;
+  const allDocRefs = vehicleDocRefMap.get(user.id) || [];
+
+  // 1. Copy loose root Storage files into `{userId}/{targetCategory}/` if provided
+  const movedUrlsBySlot: Partial<Record<KycDocumentSlotKey, { path: string; url: string }>> = {};
+  if (primaryFolder && options?.rootStorageFiles && options.rootStorageFiles.length > 0) {
+    for (const file of options.rootStorageFiles) {
+      const targetPath = `${primaryFolder}/${targetCategory}/${file.filename}`;
+      if (file.storagePath === targetPath) continue;
+      try {
+        const { error: copyErr } = await withTimeout(
+          supabase.storage
+            .from(KYC_STORAGE_BUCKET)
+            .copy(file.storagePath, targetPath),
+          10000,
+          `Copia de ${file.filename} a ${targetCategory}`
+        );
+        if (!copyErr) {
+          movedStorageCount += 1;
+          // Remove loose file from root so it doesn't stay unassigned
+          await supabase.storage
+            .from(KYC_STORAGE_BUCKET)
+            .remove([file.storagePath])
+            .catch(() => undefined);
+          const signed = await createSignedUrlIfExists(targetPath, { forceSign: true });
+          movedUrlsBySlot[file.slotKey] = {
+            path: targetPath,
+            url: signed || file.url,
+          };
+        }
+      } catch {
+        // Fallback: keep reference if copy isn't permitted by Storage policy
+      }
+    }
+  }
+
+  // 2. Update vehiculos_documentos row category if vehicleRowId points to a real row
+  let nextVehicles = [...(user.vehiculos_registrados || [])];
+  if (options?.vehicleRowId) {
+    const docRef = allDocRefs.find((r) => r.rowId === options.vehicleRowId);
+    if (docRef) {
+      const typeCandidates = [
+        'tipo_vehiculo',
+        'vehiculo_tipo',
+        'categoria',
+        'categoria_vehiculo',
+        'vehicle_type',
+        'vehicle_category',
+        'tipo',
+      ];
+      const groups = [{ candidates: typeCandidates, value: targetCategory }];
+      const patch = pickExistingColumnPatch(docRef.rawRow, groups);
+      const rowIdCol =
+        docRef.rawRow.id !== undefined && docRef.rawRow.id !== null
+          ? 'id'
+          : docRef.filterColumn;
+      const rowIdVal =
+        rowIdCol === 'id' ? String(docRef.rawRow.id) : docRef.filterValue;
+      const ok = await applySafeRowUpdate(
+        VEHICLE_DOCS_TABLE,
+        rowIdCol,
+        rowIdVal,
+        docRef.rawRow,
+        groups,
+        Object.keys(patch).length > 0 ? patch : { tipo_vehiculo: targetCategory },
+        `Reasignación de vehículo a ${targetCategory} en ${VEHICLE_DOCS_TABLE}`
+      );
+      if (ok) {
+        Object.assign(
+          docRef.rawRow,
+          Object.keys(patch).length > 0 ? patch : { tipo_vehiculo: targetCategory }
+        );
+        updatedTables.push(VEHICLE_DOCS_TABLE);
+      }
+    }
+
+    nextVehicles = nextVehicles.map((v) =>
+      v.id === options.vehicleRowId
+        ? {
+            ...v,
+            categoria: targetCategory,
+            tipoLabel: formatVehicleCategoryLabel(targetCategory),
+            placa_url: movedUrlsBySlot.placa?.url || v.placa_url,
+            tarjeta_propiedad_url:
+              movedUrlsBySlot.tarjeta_propiedad?.url || v.tarjeta_propiedad_url,
+            soat_url: movedUrlsBySlot.soat?.url || v.soat_url,
+            rawRow: {
+              ...v.rawRow,
+              tipo_vehiculo: targetCategory,
+            },
+          }
+        : v
+    );
+  } else if (options?.rootStorageFiles && options.rootStorageFiles.length > 0) {
+    // No DB row yet — create/attach vehicle record in targetCategory
+    const fkCol = user.vehiculo_doc_filter_column || 'usuario_id';
+    const newRow: RawRow = {
+      [fkCol]: user.id,
+      tipo_vehiculo: targetCategory,
+      estado_verificacion: user.estado_verificacion || 'pendiente',
+      ...(movedUrlsBySlot.placa?.path ? { plate_photo_path: movedUrlsBySlot.placa.path } : {}),
+      ...(movedUrlsBySlot.tarjeta_propiedad?.path
+        ? { property_card_path: movedUrlsBySlot.tarjeta_propiedad.path }
+        : {}),
+      ...(movedUrlsBySlot.soat?.path ? { soat_path: movedUrlsBySlot.soat.path } : {}),
+    };
+    let persistedRow = newRow;
+    try {
+      const { data, error } = await withTimeout(
+        supabase
+          .from(VEHICLE_DOCS_TABLE)
+          .insert([newRow])
+          .select()
+          .single(),
+        8000,
+        `Creación de vehículo ${targetCategory} en ${VEHICLE_DOCS_TABLE}`
+      );
+      if (!error && data) {
+        persistedRow = data as RawRow;
+        updatedTables.push(VEHICLE_DOCS_TABLE);
+      }
+    } catch {
+      // Proceed locally if insert blocked by RLS
+    }
+
+    const rowId = getVehicleRowUniqueId(persistedRow, nextVehicles.length);
+    const fallbackRootFile = (slot: KycDocumentSlotKey) =>
+      movedUrlsBySlot[slot]?.url ||
+      options.rootStorageFiles?.find((f) => f.slotKey === slot)?.url ||
+      null;
+
+    nextVehicles = [
+      ...nextVehicles,
+      {
+        id: rowId,
+        filterColumn: fkCol,
+        filterValue: user.id,
+        categoria: targetCategory,
+        tipoLabel: formatVehicleCategoryLabel(targetCategory),
+        placa: user.vehiculo_placa || 'Sin placa',
+        marca: user.vehiculo_marca,
+        modelo: user.vehiculo_modelo,
+        color: user.vehiculo_color,
+        anio: user.vehiculo_anio,
+        estado_verificacion: user.estado_verificacion || 'pendiente',
+        motivo_rechazo: null,
+        placa_url: fallbackRootFile('placa'),
+        tarjeta_propiedad_url: fallbackRootFile('tarjeta_propiedad'),
+        soat_url: fallbackRootFile('soat'),
+        soat_vencimiento: user.soat_vencimiento || null,
+        licencia_url: user.licencia_url,
+        vehiculo_url: null,
+        documentos: [],
+        rawRow: persistedRow,
+      },
+    ];
+  }
+
+  return {
+    updatedTables,
+    movedStorageCount,
+    updatedUserPatch: {
+      has_vehiculo_doc: nextVehicles.length > 0 || user.has_vehiculo_doc,
+      vehiculo_tipo: formatVehicleCategoryLabel(targetCategory),
+      vehiculos_registrados: nextVehicles,
+      raw_vehiculo_docs: nextVehicles.map((v) => v.rawRow),
+    },
+  };
+}
+
+/**
  * Lists files inside the user's folder(s) in Supabase Storage bucket `kyc-documentos`
  * and locates any image matching placa, plate, vehiculo, or moto.
  */
@@ -4977,6 +5570,10 @@ export const supabaseService = {
   saveUserAndDocsChanges,
   updateIndividualDocumentStatus,
   updateDriverLicenseExpiry,
+  updateVehicleSoatExpiry,
+  toggleUserModalityStatus,
+  listUnassignedRootVehicleStorageFiles,
+  moveVehicleOrStorageToCategory,
   findUserPlatePhotoInStorage,
   resolveUserStorageKycFiles,
   resolveVehicleCategoryStorageFiles,
