@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  CalendarClock,
   Camera,
   CheckCircle2,
   ChevronLeft,
@@ -8,14 +9,17 @@ import {
   Loader2,
   Maximize2,
   RotateCw,
+  Save,
   X,
   XCircle,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import {
+  canonicalizePhotoIdentity,
   extractKycStoragePath,
   resolveKycPhotoUrl,
+  updateDriverLicenseExpiry,
   updateIndividualDocumentStatus,
 } from '../lib/moxiService';
 import type {
@@ -64,23 +68,24 @@ const CATEGORY_LABELS: Record<DocumentPhotoCategory, string> = {
   perfil: 'Perfil / Selfie',
   vehiculo: 'Vehículo y Placa',
   licencia: 'Licencia de Conducción',
-  tarjeta_propiedad: 'Tarjeta / Matrícula',
+  tarjeta_propiedad: 'Tarjeta / Licencia de Tránsito',
   soat: 'SOAT / Seguro',
   identidad: 'Cédula / Identidad',
   otro: 'Documento Adicional',
 };
 
 const SLOT_ORDER: Record<KycDocumentSlotKey, number> = {
-  selfie: 0,
-  cedula_frente: 1,
-  cedula_reverso: 2,
-  licencia_frente: 3,
-  licencia_reverso: 4,
-  tarjeta_propiedad: 5,
-  soat: 6,
-  vehiculo: 7,
-  avatar: 8,
-  otro: 9,
+  avatar: 0,
+  selfie: 1,
+  cedula_frente: 2,
+  cedula_reverso: 3,
+  licencia_frente: 4,
+  licencia_reverso: 5,
+  tarjeta_propiedad: 6,
+  soat: 7,
+  placa: 8,
+  vehiculo: 9,
+  otro: 10,
 };
 
 const REQUIRED_KYC_SLOTS: Array<{
@@ -90,61 +95,122 @@ const REQUIRED_KYC_SLOTS: Array<{
   subtitle: string;
 }> = [
   {
+    slotKey: 'avatar',
+    category: 'perfil',
+    title: 'Selfie de perfil',
+    subtitle: 'Imagen principal de la cuenta',
+  },
+  {
     slotKey: 'selfie',
     category: 'perfil',
-    title: 'Selfie de verificación',
-    subtitle: 'Identidad facial registrada',
+    title: 'Selfie con cédula',
+    subtitle: 'Rostro sosteniendo documento de identidad',
   },
   {
     slotKey: 'cedula_frente',
     category: 'identidad',
-    title: 'Cédula / Documento (Frente)',
-    subtitle: 'Anverso del documento oficial',
+    title: 'Cédula de ciudadanía (Frente)',
+    subtitle: 'Anverso del documento de identidad',
   },
   {
     slotKey: 'cedula_reverso',
     category: 'identidad',
-    title: 'Cédula / Documento (Respaldo)',
-    subtitle: 'Reverso y código de verificación',
+    title: 'Cédula de ciudadanía (Reverso / código de barras)',
+    subtitle: 'Reverso y código de barras legible',
   },
   {
     slotKey: 'licencia_frente',
     category: 'licencia',
-    title: 'Licencia de conducción (Frente)',
-    subtitle: 'Categoría y vigencia',
-  },
-  {
-    slotKey: 'licencia_reverso',
-    category: 'licencia',
-    title: 'Licencia de conducción (Respaldo)',
-    subtitle: 'Restricciones al respaldo',
+    title: 'Licencia de conducción (Pase)',
+    subtitle: 'Vigencia, categoría y número del pase',
   },
   {
     slotKey: 'tarjeta_propiedad',
     category: 'tarjeta_propiedad',
-    title: 'Tarjeta de propiedad / Matrícula',
+    title: 'Tarjeta de propiedad / Licencia de tránsito',
     subtitle: 'Datos del vehículo y propietario',
   },
   {
     slotKey: 'soat',
     category: 'soat',
     title: 'Póliza SOAT / Seguro',
-    subtitle: 'Vigencia y cobertura',
+    subtitle: 'Vigencia y cobertura vigente',
+  },
+  {
+    slotKey: 'placa',
+    category: 'vehiculo',
+    title: 'Foto de placa en vivo',
+    subtitle: 'Verificación visual de la matrícula',
   },
   {
     slotKey: 'vehiculo',
     category: 'vehiculo',
-    title: 'Foto del vehículo / moto y placa',
-    subtitle: 'Vista exterior y placa visible',
+    title: 'Foto del vehículo / moto',
+    subtitle: 'Vista exterior del vehículo registrado',
   },
 ];
+
+function evaluateLicenseValidity(expiryDate: string | null | undefined): {
+  state: 'vigente' | 'vencida' | 'sin_fecha';
+  label: string;
+  detail: string;
+  badgeClass: string;
+} {
+  const clean = (expiryDate || '').trim();
+  const match = clean.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!match) {
+    return {
+      state: 'sin_fecha',
+      label: 'Sin fecha registrada',
+      detail: 'Asigna la fecha de vencimiento para validar vigencia',
+      badgeClass: 'border-white/15 bg-white/5 text-[#CBD5E1]',
+    };
+  }
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const expiryLocal = new Date(year, month - 1, day);
+  expiryLocal.setHours(0, 0, 0, 0);
+
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+
+  const diffDays = Math.round(
+    (expiryLocal.getTime() - today.getTime()) / (1000 * 60 * 60 * 24)
+  );
+
+  if (diffDays < 0) {
+    const overdue = Math.abs(diffDays);
+    return {
+      state: 'vencida',
+      label: 'Vencida / Requiere renovación',
+      detail:
+        overdue === 1
+          ? 'Venció hace 1 día'
+          : `Venció hace ${overdue} días`,
+      badgeClass: 'border-red-500/45 bg-red-500/15 text-red-300',
+    };
+  }
+
+  return {
+    state: 'vigente',
+    label: 'Vigente / Activa',
+    detail:
+      diffDays === 0
+        ? 'Vence hoy'
+        : diffDays === 1
+        ? 'Vence en 1 día'
+        : `Vence en ${diffDays} días`,
+    badgeClass: 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300',
+  };
+}
 
 export function buildUserGalleryCards(
   user: MoxiUser,
   showMissingDriverSlots: boolean
 ): GalleryCard[] {
-  const cards: GalleryCard[] = [];
-  const seenPaths = new Set<string>();
+  const byIdentity = new Map<string, GalleryCard>();
 
   const defaultStatus: DocumentPhotoStatus =
     user.estado_verificacion === 'aprobado'
@@ -153,11 +219,33 @@ export function buildUserGalleryCards(
       ? 'rechazado'
       : 'pendiente';
 
+  const registerCard = (card: GalleryCard) => {
+    const idKey =
+      canonicalizePhotoIdentity(card.rawPath || card.url || '') ||
+      canonicalizePhotoIdentity(card.url || '');
+    if (!idKey) return;
+
+    const existing = byIdentity.get(idKey);
+    if (!existing) {
+      byIdentity.set(idKey, card);
+      return;
+    }
+
+    // Prefer more specific slot label / vehiculos_documentos source when duplicate columns point to identical file
+    const score = (c: GalleryCard) =>
+      (c.slotKey !== 'otro' ? 4 : 0) +
+      (c.sourceTable === 'vehiculos_documentos' ? 2 : 0) +
+      (c.fieldKey.startsWith('explicit-') ? 0 : 1);
+
+    if (score(card) > score(existing)) {
+      byIdentity.set(idKey, card);
+    }
+  };
+
   const pushPhoto = (photo: UserDocumentPhoto) => {
     const rawKey = (photo.rawPath || photo.url).trim();
-    if (!rawKey || seenPaths.has(rawKey)) return;
-    seenPaths.add(rawKey);
-    cards.push({
+    if (!rawKey) return;
+    registerCard({
       id: photo.id,
       fieldKey: photo.fieldKey,
       sourceTable: photo.sourceTable,
@@ -176,7 +264,7 @@ export function buildUserGalleryCards(
 
   user.documentos_galeria.forEach(pushPhoto);
 
-  // Explicit typed field fallbacks (in case populated directly via edit/migration)
+  // Explicit typed field fallbacks (deduplicated strictly by canonical Storage path / URL)
   const explicitFallbacks: Array<{
     url: string | null;
     category: DocumentPhotoCategory;
@@ -186,35 +274,43 @@ export function buildUserGalleryCards(
     fieldKey: string;
   }> = [
     {
+      url: user.avatar_url,
+      category: 'perfil',
+      slotKey: 'avatar',
+      title: 'Selfie de perfil',
+      subtitle: 'Imagen principal de la cuenta',
+      fieldKey: 'avatar_url',
+    },
+    {
       url: user.selfie_url,
       category: 'perfil',
       slotKey: 'selfie',
-      title: 'Selfie de verificación',
-      subtitle: 'Identidad facial registrada',
+      title: 'Selfie con cédula',
+      subtitle: 'Rostro sosteniendo documento de identidad',
       fieldKey: 'selfie_url',
     },
     {
       url: user.cedula_url,
       category: 'identidad',
       slotKey: 'cedula_frente',
-      title: 'Cédula / Documento (Frente)',
-      subtitle: 'Anverso del documento oficial',
+      title: 'Cédula de ciudadanía (Frente)',
+      subtitle: 'Anverso del documento de identidad',
       fieldKey: 'cedula_url',
     },
     {
       url: user.cedula_reverso_url,
       category: 'identidad',
       slotKey: 'cedula_reverso',
-      title: 'Cédula / Documento (Respaldo)',
-      subtitle: 'Reverso y código de verificación',
+      title: 'Cédula de ciudadanía (Reverso / código de barras)',
+      subtitle: 'Reverso y código de barras legible',
       fieldKey: 'cedula_reverso_url',
     },
     {
       url: user.licencia_url,
       category: 'licencia',
       slotKey: 'licencia_frente',
-      title: 'Licencia de conducción (Frente)',
-      subtitle: 'Categoría y vigencia',
+      title: 'Licencia de conducción (Pase)',
+      subtitle: 'Vigencia, categoría y número del pase',
       fieldKey: 'licencia_url',
     },
     {
@@ -229,7 +325,7 @@ export function buildUserGalleryCards(
       url: user.tarjeta_propiedad_url,
       category: 'tarjeta_propiedad',
       slotKey: 'tarjeta_propiedad',
-      title: 'Tarjeta de propiedad / Matrícula',
+      title: 'Tarjeta de propiedad / Licencia de tránsito',
       subtitle: 'Datos del vehículo y propietario',
       fieldKey: 'tarjeta_propiedad_url',
     },
@@ -242,33 +338,28 @@ export function buildUserGalleryCards(
       fieldKey: 'soat_url',
     },
     {
+      url: user.placa_url,
+      category: 'vehiculo',
+      slotKey: 'placa',
+      title: 'Foto de placa en vivo',
+      subtitle: 'Verificación visual de la matrícula',
+      fieldKey: 'placa_url',
+    },
+    {
       url: user.vehiculo_url,
       category: 'vehiculo',
       slotKey: 'vehiculo',
-      title: 'Foto del vehículo / moto y placa',
-      subtitle: 'Vista exterior y matrícula',
+      title: 'Foto del vehículo / moto',
+      subtitle: 'Vista exterior del vehículo registrado',
       fieldKey: 'vehiculo_url',
-    },
-    {
-      url: user.avatar_url,
-      category: 'perfil',
-      slotKey: 'avatar',
-      title: 'Foto de perfil',
-      subtitle: 'Imagen principal de la cuenta',
-      fieldKey: 'avatar_url',
     },
   ];
 
   for (const item of explicitFallbacks) {
     if (!item.url) continue;
     const trimmed = item.url.trim();
-    if (!trimmed || seenPaths.has(trimmed)) continue;
-    // Skip duplicate if another photo already fills this exact slot with identical filename
-    if (cards.some((c) => c.slotKey === item.slotKey && c.url === trimmed)) {
-      continue;
-    }
-    seenPaths.add(trimmed);
-    cards.push({
+    if (!trimmed) continue;
+    registerCard({
       id: `explicit-${item.fieldKey}`,
       fieldKey: item.fieldKey,
       sourceTable: user.has_vehiculo_doc ? 'vehiculos_documentos' : 'usuarios',
@@ -285,7 +376,9 @@ export function buildUserGalleryCards(
     });
   }
 
-  // Ensure every KYC document slot is displayed clearly when reviewing a driver expediente
+  const cards = Array.from(byIdentity.values());
+
+  // Ensure every explicit KYC document slot is shown when reviewing a driver expediente
   if (showMissingDriverSlots) {
     const hasSlot = (slotKey: KycDocumentSlotKey) =>
       cards.some((c) => c.slotKey === slotKey);
@@ -333,6 +426,13 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
   const [photoActionLoading, setPhotoActionLoading] = useState<string | null>(null);
   const [cardRejectOpenId, setCardRejectOpenId] = useState<string | null>(null);
   const [cardRejectReason, setCardRejectReason] = useState('');
+
+  // License expiration state (editable directly inside the Licencia de conducción card)
+  const [licenseExpiryInput, setLicenseExpiryInput] = useState(
+    user.licencia_vencimiento || ''
+  );
+  const [savingLicenseExpiry, setSavingLicenseExpiry] = useState(false);
+
   const [photoFeedback, setPhotoFeedback] = useState<{
     type: 'success' | 'error';
     text: string;
@@ -343,6 +443,11 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
   const [rotation, setRotation] = useState(0);
   const [lightboxRejectOpen, setLightboxRejectOpen] = useState(false);
   const [lightboxReason, setLightboxReason] = useState('');
+
+  const licenseValidity = useMemo(
+    () => evaluateLicenseValidity(licenseExpiryInput || user.licencia_vencimiento),
+    [licenseExpiryInput, user.licencia_vencimiento]
+  );
 
   const rawCards = useMemo(
     () => buildUserGalleryCards(user, showMissingDriverSlots),
@@ -362,7 +467,8 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
     setPhotoStatuses({});
     setRetriedIds({});
     setBrokenImages({});
-  }, [user.id]);
+    setLicenseExpiryInput(user.licencia_vencimiento || '');
+  }, [user.id, user.licencia_vencimiento]);
 
   // Sign any internal kyc-documentos storage paths automatically when opening expediente
   useEffect(() => {
@@ -501,6 +607,34 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
     setLightboxIndex(idx);
   };
 
+  const handleSaveLicenseExpiry = async () => {
+    setPhotoFeedback(null);
+    setSavingLicenseExpiry(true);
+    try {
+      const cleanDate = licenseExpiryInput.trim() || null;
+      const result = await updateDriverLicenseExpiry(user, cleanDate);
+      if (onUserPatched) {
+        onUserPatched(user.id, { licencia_vencimiento: cleanDate });
+      }
+      setPhotoFeedback({
+        type: 'success',
+        text: result.persisted
+          ? `Fecha de vencimiento de licencia guardada en ${result.updatedTables.join(' y ')}.`
+          : 'Vigencia actualizada en pantalla. Si deseas persistirla, verifica que exista la columna licencia_vencimiento en vehiculos_documentos o usuarios.',
+      });
+    } catch (err) {
+      setPhotoFeedback({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? `No se pudo guardar la fecha de vencimiento: ${err.message}`
+            : 'Error al guardar fecha de vencimiento.',
+      });
+    } finally {
+      setSavingLicenseExpiry(false);
+    }
+  };
+
   const handleIndividualPhotoDecision = async (
     card: (typeof cards)[number],
     status: DocumentPhotoStatus,
@@ -525,7 +659,10 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
         ...prev,
         [card.id]: {
           estado: status,
-          motivo: status === 'rechazado' ? (reason || '').trim() || 'Foto rechazada' : null,
+          motivo:
+            status === 'rechazado'
+              ? (reason || '').trim() || 'Foto rechazada'
+              : null,
         },
       }));
 
@@ -597,8 +734,7 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
     if (estado === 'aprobado') {
       return {
         label: 'Aprobada',
-        className:
-          'border-emerald-500/35 bg-emerald-500/15 text-emerald-300',
+        className: 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300',
       };
     }
     if (estado === 'rechazado') {
@@ -669,12 +805,15 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
           const isApprovingThis = photoActionLoading === `${card.id}:aprobado`;
           const isRejectingThis = photoActionLoading === `${card.id}:rechazado`;
           const isRejectFormOpen = cardRejectOpenId === card.id;
+          const isDriverLicenseCard = card.slotKey === 'licencia_frente';
 
           return (
             <div
               key={card.id}
               className={`flex flex-col overflow-hidden rounded-xl border bg-[#0B1120] transition ${
-                card.estado === 'aprobado'
+                isDriverLicenseCard && licenseValidity.state === 'vencida'
+                  ? 'border-red-500/45'
+                  : card.estado === 'aprobado'
                   ? 'border-emerald-500/30'
                   : card.estado === 'rechazado'
                   ? 'border-red-500/35'
@@ -757,10 +896,55 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
                 )}
               </div>
 
+              {/* License Expiration Date Control inside Licencia de Conducción Card */}
+              {isDriverLicenseCard && (
+                <div className="border-t border-white/10 bg-[#0E1629] px-3.5 py-3 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#CBD5E1]">
+                      <CalendarClock className="h-3.5 w-3.5 text-[#FACC15]" />
+                      Vigencia de la licencia
+                    </span>
+                    <span
+                      className={`inline-flex items-center rounded border px-2 py-0.5 text-[10px] font-semibold ${licenseValidity.badgeClass}`}
+                    >
+                      {licenseValidity.label}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="date"
+                      aria-label="Fecha de vencimiento de la licencia de conducción"
+                      value={licenseExpiryInput}
+                      onChange={(e) => setLicenseExpiryInput(e.target.value)}
+                      className="flex-1 min-w-0 rounded-lg border border-white/10 bg-[#0B1120] px-2.5 py-1.5 font-mono text-xs text-white outline-none focus:border-[#FACC15]"
+                    />
+                    <button
+                      type="button"
+                      disabled={savingLicenseExpiry}
+                      onClick={() => void handleSaveLicenseExpiry()}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#FACC15] px-3 py-1.5 text-xs font-semibold text-[#0B1120] transition hover:bg-[#FDE047] disabled:opacity-50 cursor-pointer"
+                    >
+                      {savingLicenseExpiry ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Save className="h-3.5 w-3.5" />
+                      )}
+                      Guardar
+                    </button>
+                  </div>
+
+                  <p className="text-[11px] text-[#94A3B8]">
+                    {licenseValidity.detail}
+                  </p>
+                </div>
+              )}
+
               {/* Per-Photo Rejection Note */}
               {card.estado === 'rechazado' && card.motivo_rechazo && (
                 <div className="border-t border-red-500/25 bg-red-500/10 px-3.5 py-2 text-[11px] text-red-200">
-                  Motivo: <span className="font-medium">{card.motivo_rechazo}</span>
+                  Motivo:{' '}
+                  <span className="font-medium">{card.motivo_rechazo}</span>
                 </div>
               )}
 
@@ -873,7 +1057,7 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
           {/* Top Bar */}
           <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/10 bg-[#151E32] px-6 py-4">
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <p className="text-[11px] font-semibold uppercase tracking-wide text-[#FACC15]">
                   {activeLightboxPhoto.categoryLabel} · Foto {lightboxIndex + 1}{' '}
                   de {availablePhotos.length}
@@ -885,6 +1069,13 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
                 >
                   {getStatusStyle(activeLightboxPhoto.estado).label}
                 </span>
+                {activeLightboxPhoto.slotKey === 'licencia_frente' && (
+                  <span
+                    className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-semibold ${licenseValidity.badgeClass}`}
+                  >
+                    {licenseValidity.label}
+                  </span>
+                )}
               </div>
               <h4 className="text-base font-bold text-white truncate">
                 {activeLightboxPhoto.title} — {user.nombre}

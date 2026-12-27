@@ -52,6 +52,10 @@ export const UserDetailEditor: React.FC<UserDetailEditorProps> = ({
     user.tarjeta_propiedad_url || ''
   );
   const [soatUrl, setSoatUrl] = useState(user.soat_url || '');
+  const [placaUrl, setPlacaUrl] = useState(user.placa_url || '');
+  const [licenciaVencimiento, setLicenciaVencimiento] = useState(
+    user.licencia_vencimiento || ''
+  );
   const [cedulaUrl, setCedulaUrl] = useState(user.cedula_url || '');
   const [cedulaReversoUrl, setCedulaReversoUrl] = useState(
     user.cedula_reverso_url || ''
@@ -81,6 +85,8 @@ export const UserDetailEditor: React.FC<UserDetailEditorProps> = ({
     setLicenciaReversoUrl(user.licencia_reverso_url || '');
     setTarjetaUrl(user.tarjeta_propiedad_url || '');
     setSoatUrl(user.soat_url || '');
+    setPlacaUrl(user.placa_url || '');
+    setLicenciaVencimiento(user.licencia_vencimiento || '');
     setCedulaUrl(user.cedula_url || '');
     setCedulaReversoUrl(user.cedula_reverso_url || '');
   }, [user]);
@@ -119,6 +125,8 @@ export const UserDetailEditor: React.FC<UserDetailEditorProps> = ({
       soat_url: cleanOrNull(soatUrl),
       tarjeta_propiedad_url: cleanOrNull(tarjetaUrl),
       vehiculo_url: cleanOrNull(vehiculoUrl),
+      placa_url: cleanOrNull(placaUrl),
+      licencia_vencimiento: cleanOrNull(licenciaVencimiento),
       cedula_url: cleanOrNull(cedulaUrl),
       cedula_reverso_url: cleanOrNull(cedulaReversoUrl),
     });
@@ -410,8 +418,27 @@ export const UserDetailEditor: React.FC<UserDetailEditorProps> = ({
               className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 font-mono text-xs text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
             />
           </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">Foto de placa en vivo (URL o ruta)</span>
+            <input
+              type="text"
+              value={placaUrl}
+              onChange={(e) => setPlacaUrl(e.target.value)}
+              placeholder="https://... o carpeta/placa.jpg"
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 font-mono text-xs text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">Fecha de vencimiento de licencia</span>
+            <input
+              type="date"
+              value={licenciaVencimiento}
+              onChange={(e) => setLicenciaVencimiento(e.target.value)}
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 font-mono text-xs text-white outline-none focus:border-[#FACC15]"
+            />
+          </label>
           <label className="space-y-1 text-xs md:col-span-2">
-            <span className="text-[#CBD5E1]">Foto del vehículo / placa (URL o ruta)</span>
+            <span className="text-[#CBD5E1]">Foto del vehículo / moto (URL o ruta)</span>
             <input
               type="text"
               value={vehiculoUrl}

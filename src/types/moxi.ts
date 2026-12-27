@@ -29,6 +29,7 @@ export type KycDocumentSlotKey =
   | 'licencia_reverso'
   | 'tarjeta_propiedad'
   | 'soat'
+  | 'placa'
   | 'vehiculo'
   | 'avatar'
   | 'otro';
@@ -76,8 +77,10 @@ export interface MoxiUser {
   selfie_url: string | null;
   licencia_url: string | null;
   licencia_reverso_url: string | null;
+  licencia_vencimiento: string | null;
   soat_url: string | null;
   tarjeta_propiedad_url: string | null;
+  placa_url: string | null;
   vehiculo_url: string | null;
   cedula_url: string | null;
   cedula_reverso_url: string | null;
@@ -107,8 +110,10 @@ export interface UserDetailsUpdatePayload {
   selfie_url: string | null;
   licencia_url: string | null;
   licencia_reverso_url: string | null;
+  licencia_vencimiento?: string | null;
   soat_url: string | null;
   tarjeta_propiedad_url: string | null;
+  placa_url?: string | null;
   vehiculo_url: string | null;
   cedula_url: string | null;
   cedula_reverso_url?: string | null;
@@ -232,6 +237,7 @@ export function isUserDriverCandidate(user: MoxiUser): boolean {
         user.licencia_reverso_url ||
         user.soat_url ||
         user.tarjeta_propiedad_url ||
+        user.placa_url ||
         user.vehiculo_url
     )
   ) {

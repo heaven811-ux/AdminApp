@@ -673,6 +673,33 @@ function formatReadableFieldName(fieldKey: string): string {
     .replace(/\b\w/g, (ch) => ch.toUpperCase());
 }
 
+export function canonicalizePhotoIdentity(rawOrUrl: string): string {
+  const trimmed = (rawOrUrl || '').trim();
+  if (!trimmed) return '';
+  if (/^data:image\//i.test(trimmed)) return trimmed;
+
+  const storagePath = extractKycStoragePath(trimmed);
+  if (storagePath) {
+    return `kyc:${storagePath.toLowerCase().replace(/^\/+/, '').replace(/\/+/g, '/')}`;
+  }
+
+  try {
+    if (/^https?:\/\//i.test(trimmed)) {
+      const parsed = new URL(trimmed);
+      const isSupabaseStorage = /supabase\.co\/storage\//i.test(trimmed);
+      const cleanPath = parsed.pathname.replace(/\/+$/, '').toLowerCase();
+      // Strip ephemeral tokens on Supabase Storage URLs so signed & public URLs match
+      return isSupabaseStorage
+        ? `url:${parsed.hostname.toLowerCase()}${cleanPath}`
+        : `url:${parsed.hostname.toLowerCase()}${cleanPath}${parsed.search}`;
+    }
+  } catch {
+    // Fall through to raw normalization
+  }
+
+  return trimmed.split('?')[0].toLowerCase().replace(/^\/+/, '').replace(/\/+/g, '/');
+}
+
 function classifyDocumentField(fieldKey: string): {
   category: DocumentPhotoCategory;
   slotKey: KycDocumentSlotKey;
@@ -680,7 +707,7 @@ function classifyDocumentField(fieldKey: string): {
   subtitle: string;
 } {
   const k = fieldKey.toLowerCase();
-  const isBack = /(reverso|respaldo|back|trasera|dorso|posterior|vuelta)/i.test(k);
+  const isBack = /(reverso|respaldo|back|trasera|dorso|posterior|vuelta|codigo_barras|barras)/i.test(k);
   const isFront = /(frente|frontal|front|anverso|delantera|cara)/i.test(k);
 
   if (/(selfie|rostro|face|biometr|verificacion_facial)/i.test(k)) {
@@ -697,13 +724,28 @@ function classifyDocumentField(fieldKey: string): {
 
   if (
     /(avatar|perfil|profile|picture|foto_usuario|photo_url)/i.test(k) &&
-    !/(vehiculo|vehicle|moto|carro|placa|licencia|soat|tarjeta|cedula|dni)/i.test(k)
+    !/(vehiculo|vehicle|moto|carro|placa|licencia|soat|tarjeta|cedula|dni|pase)/i.test(k)
   ) {
     return {
       category: 'perfil',
       slotKey: 'avatar',
-      label: 'Foto de perfil',
+      label: 'Selfie de perfil',
       subtitle: 'Imagen principal de la cuenta',
+    };
+  }
+
+  // Must check Tarjeta de propiedad / Licencia de tránsito BEFORE driver's license (Pase)
+  if (
+    /(tarjeta|propiedad|matricula|ownership|property|runt|licencia_transito|licencia_de_transito|transito)/i.test(
+      k
+    )
+  ) {
+    const sideLabel = isBack ? ' (Respaldo)' : isFront ? ' (Frente)' : '';
+    return {
+      category: 'tarjeta_propiedad',
+      slotKey: 'tarjeta_propiedad',
+      label: `Tarjeta de propiedad / Licencia de tránsito${sideLabel}`,
+      subtitle: 'Datos del vehículo y propietario',
     };
   }
 
@@ -716,20 +758,10 @@ function classifyDocumentField(fieldKey: string): {
       slotKey,
       label: isBack
         ? 'Licencia de conducción (Respaldo)'
-        : 'Licencia de conducción (Frente)',
+        : 'Licencia de conducción (Pase)',
       subtitle: isBack
         ? 'Restricciones y categoría al respaldo'
-        : 'Frente, categoría y vigencia',
-    };
-  }
-
-  if (/(tarjeta|propiedad|matricula|ownership|property|runt)/i.test(k)) {
-    const sideLabel = isBack ? ' (Respaldo)' : isFront ? ' (Frente)' : '';
-    return {
-      category: 'tarjeta_propiedad',
-      slotKey: 'tarjeta_propiedad',
-      label: `Tarjeta de propiedad / Matrícula${sideLabel}`,
-      subtitle: 'Datos del vehículo y propietario',
+        : 'Vigencia, categoría y número del pase',
     };
   }
 
@@ -754,20 +786,21 @@ function classifyDocumentField(fieldKey: string): {
       category: 'identidad',
       slotKey,
       label: isBack
-        ? 'Cédula / Documento (Respaldo)'
-        : 'Cédula / Documento (Frente)',
+        ? 'Cédula de ciudadanía (Reverso / código de barras)'
+        : 'Cédula de ciudadanía (Frente)',
       subtitle: isBack
-        ? 'Reverso y código de verificación'
-        : 'Anverso del documento oficial',
+        ? 'Reverso y código de barras legible'
+        : 'Anverso del documento de identidad',
     };
   }
 
+  // Dedicated slot for live license plate photo (placa_url, foto_placa, placa_en_vivo_url, etc.)
   if (/(placa|plate)/i.test(k)) {
     return {
       category: 'vehiculo',
-      slotKey: 'vehiculo',
-      label: 'Foto del vehículo / moto y placa',
-      subtitle: 'Matrícula visible del vehículo',
+      slotKey: 'placa',
+      label: 'Foto de placa en vivo',
+      subtitle: 'Verificación visual de la matrícula',
     };
   }
 
@@ -775,8 +808,8 @@ function classifyDocumentField(fieldKey: string): {
     return {
       category: 'vehiculo',
       slotKey: 'vehiculo',
-      label: 'Foto del vehículo / moto y placa',
-      subtitle: 'Vista exterior y placa visible',
+      label: 'Foto del vehículo / moto',
+      subtitle: 'Vista exterior del vehículo registrado',
     };
   }
 
@@ -855,15 +888,16 @@ function getSlotStatusAliases(
     .replace(/_path$/, '');
 
   const slotBases: Record<KycDocumentSlotKey, string[]> = {
-    selfie: ['selfie', 'foto_selfie', 'rostro'],
-    avatar: ['avatar', 'perfil', 'foto_perfil'],
+    selfie: ['selfie', 'foto_selfie', 'selfie_cedula', 'selfie_con_cedula', 'rostro'],
+    avatar: ['avatar', 'perfil', 'foto_perfil', 'photo'],
     cedula_frente: ['cedula_frente', 'cedula_anverso', 'documento_frente', 'cedula', 'dni'],
     cedula_reverso: ['cedula_reverso', 'cedula_respaldo', 'documento_reverso'],
-    licencia_frente: ['licencia_frente', 'licencia_anverso', 'licencia'],
+    licencia_frente: ['licencia_frente', 'licencia_anverso', 'licencia_conduccion', 'pase', 'licencia'],
     licencia_reverso: ['licencia_reverso', 'licencia_respaldo'],
-    tarjeta_propiedad: ['tarjeta_propiedad', 'tarjeta', 'matricula'],
+    tarjeta_propiedad: ['tarjeta_propiedad', 'licencia_transito', 'tarjeta', 'matricula'],
     soat: ['soat', 'seguro', 'poliza'],
-    vehiculo: ['vehiculo', 'foto_vehiculo', 'moto', 'placa'],
+    placa: ['placa_en_vivo', 'foto_placa', 'placa'],
+    vehiculo: ['vehiculo', 'foto_vehiculo', 'moto'],
     otro: [],
   };
 
@@ -1082,32 +1116,95 @@ export function extractUserDocumentPhotos(
 }
 
 const SLOT_ORDER: Record<KycDocumentSlotKey, number> = {
-  selfie: 0,
-  cedula_frente: 1,
-  cedula_reverso: 2,
-  licencia_frente: 3,
-  licencia_reverso: 4,
-  tarjeta_propiedad: 5,
-  soat: 6,
-  vehiculo: 7,
-  avatar: 8,
-  otro: 9,
+  avatar: 0,
+  selfie: 1,
+  cedula_frente: 2,
+  cedula_reverso: 3,
+  licencia_frente: 4,
+  licencia_reverso: 5,
+  tarjeta_propiedad: 6,
+  soat: 7,
+  placa: 8,
+  vehiculo: 9,
+  otro: 10,
 };
 
 function deduplicateGalleryPhotos(
   photos: UserDocumentPhoto[]
 ): UserDocumentPhoto[] {
-  const seenKeys = new Set<string>();
-  const result: UserDocumentPhoto[] = [];
+  const byIdentity = new Map<string, UserDocumentPhoto>();
 
   for (const photo of photos) {
-    const dedupeKey = (photo.rawPath || photo.url).trim();
-    if (!dedupeKey || seenKeys.has(dedupeKey)) continue;
-    seenKeys.add(dedupeKey);
-    result.push(photo);
+    const key =
+      canonicalizePhotoIdentity(photo.rawPath || photo.url) ||
+      canonicalizePhotoIdentity(photo.url);
+    if (!key) continue;
+
+    const existing = byIdentity.get(key);
+    if (!existing) {
+      byIdentity.set(key, photo);
+      continue;
+    }
+
+    // Prefer the entry with a more specific slot/source when duplicate columns share the same image
+    const existingScore =
+      (existing.slotKey !== 'otro' ? 2 : 0) +
+      (existing.sourceTable === VEHICLE_DOCS_TABLE ? 1 : 0) +
+      (existing.label.toLowerCase().includes('cédula') ? 1 : 0);
+    const candidateScore =
+      (photo.slotKey !== 'otro' ? 2 : 0) +
+      (photo.sourceTable === VEHICLE_DOCS_TABLE ? 1 : 0) +
+      (photo.label.toLowerCase().includes('cédula') ? 1 : 0);
+
+    if (candidateScore > existingScore) {
+      byIdentity.set(key, photo);
+    }
   }
 
-  return result.sort((a, b) => SLOT_ORDER[a.slotKey] - SLOT_ORDER[b.slotKey]);
+  return Array.from(byIdentity.values()).sort(
+    (a, b) => SLOT_ORDER[a.slotKey] - SLOT_ORDER[b.slotKey]
+  );
+}
+
+const LICENSE_EXPIRY_COLUMN_CANDIDATES = [
+  'licencia_vencimiento',
+  'fecha_vencimiento_licencia',
+  'vencimiento_licencia',
+  'licencia_fecha_vencimiento',
+  'licencia_expiracion',
+  'pase_vencimiento',
+  'fecha_vencimiento_pase',
+  'license_expiry',
+  'license_expiration',
+  'license_exp_date',
+  'licencia_vigencia',
+  'vigencia_licencia',
+  'licencia_vence',
+];
+
+function normalizeDateInputValue(raw: unknown): string | null {
+  if (!raw) return null;
+  const s = asString(raw, '').trim();
+  if (!s) return null;
+  const isoMatch = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (isoMatch) return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
+  const dmyMatch = s.match(/^(\d{2})[/-](\d{2})[/-](\d{4})$/);
+  if (dmyMatch) return `${dmyMatch[3]}-${dmyMatch[2]}-${dmyMatch[1]}`;
+  const parsed = Date.parse(s);
+  if (Number.isFinite(parsed)) {
+    return new Date(parsed).toISOString().slice(0, 10);
+  }
+  return null;
+}
+
+function extractLicenseExpiryDate(row: RawRow): string | null {
+  for (const col of LICENSE_EXPIRY_COLUMN_CANDIDATES) {
+    if (row[col] !== undefined && row[col] !== null) {
+      const normalized = normalizeDateInputValue(row[col]);
+      if (normalized) return normalized;
+    }
+  }
+  return null;
 }
 
 function firstPhotoUrlByPredicate(
@@ -1212,6 +1309,10 @@ export function normalizeMoxiUser(
         row.licencia_frente_url ??
         row.foto_licencia ??
         row.foto_licencia_frente ??
+        row.licencia_conduccion_url ??
+        row.pase_url ??
+        row.pase_conduccion_url ??
+        row.foto_pase ??
         row.license_url ??
         row.license_front_url ??
         row.license_photo_url ??
@@ -1219,8 +1320,7 @@ export function normalizeMoxiUser(
     ) ??
     firstPhotoUrlByPredicate(
       extractedGallery,
-      (p) =>
-        p.category === 'licencia' && !/reverso|respaldo|back/i.test(p.fieldKey)
+      (p) => p.slotKey === 'licencia_frente'
     ) ??
     firstPhotoUrlByPredicate(extractedGallery, (p) => p.category === 'licencia');
 
@@ -1234,8 +1334,7 @@ export function normalizeMoxiUser(
     ) ??
     firstPhotoUrlByPredicate(
       extractedGallery,
-      (p) =>
-        p.category === 'licencia' && /reverso|respaldo|back/i.test(p.fieldKey)
+      (p) => p.slotKey === 'licencia_reverso'
     );
 
   const soatUrl =
@@ -1253,6 +1352,8 @@ export function normalizeMoxiUser(
     asNullableString(
       row.tarjeta_propiedad_url ??
         row.foto_tarjeta_propiedad ??
+        row.licencia_transito_url ??
+        row.foto_licencia_transito ??
         row.matricula_url ??
         row.foto_matricula ??
         row.ownership_card_url ??
@@ -1264,19 +1365,30 @@ export function normalizeMoxiUser(
       (p) => p.category === 'tarjeta_propiedad'
     );
 
+  const placaUrl =
+    asNullableString(
+      row.placa_en_vivo_url ??
+        row.foto_placa_en_vivo ??
+        row.placa_url ??
+        row.foto_placa ??
+        row.imagen_placa ??
+        row.plate_photo_url ??
+        row.plate_url
+    ) ??
+    firstPhotoUrlByPredicate(extractedGallery, (p) => p.slotKey === 'placa');
+
   const vehiculoUrl =
     asNullableString(
       row.vehiculo_url ??
         row.foto_vehiculo ??
         row.foto_moto ??
-        row.foto_placa ??
         row.vehicle_photo_url ??
         row.foto_carro ??
         row.vehiculo
     ) ??
     firstPhotoUrlByPredicate(
       extractedGallery,
-      (p) => p.category === 'vehiculo'
+      (p) => p.slotKey === 'vehiculo'
     );
 
   const cedulaUrl =
@@ -1405,8 +1517,10 @@ export function normalizeMoxiUser(
     selfie_url: selfieUrl,
     licencia_url: licenciaUrl,
     licencia_reverso_url: licenciaReversoUrl,
+    licencia_vencimiento: extractLicenseExpiryDate(row),
     soat_url: soatUrl,
     tarjeta_propiedad_url: tarjetaUrl,
+    placa_url: placaUrl,
     vehiculo_url: vehiculoUrl,
     cedula_url: cedulaUrl,
     cedula_reverso_url: cedulaReversoUrl,
@@ -1580,8 +1694,10 @@ function buildPrimaryAdminFallback(userId: string, email: string): MoxiUser {
     selfie_url: null,
     licencia_url: null,
     licencia_reverso_url: null,
+    licencia_vencimiento: null,
     soat_url: null,
     tarjeta_propiedad_url: null,
+    placa_url: null,
     vehiculo_url: null,
     cedula_url: null,
     cedula_reverso_url: null,
@@ -2085,9 +2201,12 @@ export async function fetchAllUsers(): Promise<{
         user.licencia_url = docNormalized.licencia_url || user.licencia_url;
         user.licencia_reverso_url =
           docNormalized.licencia_reverso_url || user.licencia_reverso_url;
+        user.licencia_vencimiento =
+          docNormalized.licencia_vencimiento || user.licencia_vencimiento;
         user.soat_url = docNormalized.soat_url || user.soat_url;
         user.tarjeta_propiedad_url =
           docNormalized.tarjeta_propiedad_url || user.tarjeta_propiedad_url;
+        user.placa_url = docNormalized.placa_url || user.placa_url;
         user.vehiculo_url = docNormalized.vehiculo_url || user.vehiculo_url;
         user.cedula_url = docNormalized.cedula_url || user.cedula_url;
         user.cedula_reverso_url =
@@ -2207,6 +2326,9 @@ export async function fetchAllUsers(): Promise<{
       });
       resolveField(u.tarjeta_propiedad_url, (url) => {
         u.tarjeta_propiedad_url = url;
+      });
+      resolveField(u.placa_url, (url) => {
+        u.placa_url = url;
       });
       resolveField(u.vehiculo_url, (url) => {
         u.vehiculo_url = url;
@@ -2684,11 +2806,19 @@ export async function saveUserAndDocsChanges(
       value: payload.soat_url,
     },
     {
-      candidates: ['tarjeta_propiedad_url', 'foto_tarjeta_propiedad', 'matricula_url', 'foto_matricula', 'ownership_card_url', 'tarjeta_propiedad'],
+      candidates: ['tarjeta_propiedad_url', 'foto_tarjeta_propiedad', 'licencia_transito_url', 'foto_licencia_transito', 'matricula_url', 'foto_matricula', 'ownership_card_url', 'tarjeta_propiedad'],
       value: payload.tarjeta_propiedad_url,
     },
     {
-      candidates: ['vehiculo_url', 'foto_vehiculo', 'foto_moto', 'foto_placa', 'vehicle_photo_url', 'foto_carro', 'vehiculo'],
+      candidates: ['placa_en_vivo_url', 'foto_placa_en_vivo', 'placa_url', 'foto_placa', 'imagen_placa', 'plate_photo_url'],
+      value: payload.placa_url,
+    },
+    {
+      candidates: LICENSE_EXPIRY_COLUMN_CANDIDATES,
+      value: payload.licencia_vencimiento,
+    },
+    {
+      candidates: ['vehiculo_url', 'foto_vehiculo', 'foto_moto', 'vehicle_photo_url', 'foto_carro', 'vehiculo'],
       value: payload.vehiculo_url,
     },
     {
@@ -2841,12 +2971,21 @@ export async function saveUserAndDocsChanges(
     docRefs.length > 0 ? VEHICLE_DOCS_TABLE : USERS_TABLE
   );
   pushManual(
+    payload.placa_url ?? user.placa_url,
+    'vehiculo',
+    'placa',
+    'placa_en_vivo_url',
+    'Foto de placa en vivo',
+    'Verificación visual de la matrícula',
+    docRefs.length > 0 ? VEHICLE_DOCS_TABLE : USERS_TABLE
+  );
+  pushManual(
     payload.vehiculo_url,
     'vehiculo',
     'vehiculo',
     'foto_vehiculo',
-    'Foto del vehículo / moto y placa',
-    'Vista exterior y placa visible',
+    'Foto del vehículo / moto',
+    'Vista exterior del vehículo registrado',
     docRefs.length > 0 ? VEHICLE_DOCS_TABLE : USERS_TABLE
   );
 
@@ -2871,8 +3010,13 @@ export async function saveUserAndDocsChanges(
     selfie_url: payload.selfie_url,
     licencia_url: payload.licencia_url,
     licencia_reverso_url: payload.licencia_reverso_url,
+    licencia_vencimiento:
+      payload.licencia_vencimiento !== undefined
+        ? payload.licencia_vencimiento
+        : user.licencia_vencimiento,
     soat_url: payload.soat_url,
     tarjeta_propiedad_url: payload.tarjeta_propiedad_url,
+    placa_url: payload.placa_url !== undefined ? payload.placa_url : user.placa_url,
     vehiculo_url: payload.vehiculo_url,
     cedula_url: payload.cedula_url,
     cedula_reverso_url: payload.cedula_reverso_url ?? user.cedula_reverso_url,
@@ -3112,6 +3256,68 @@ export async function updateIndividualDocumentStatus(
   };
 }
 
+/**
+ * Updates the driver license expiration date across existing columns of
+ * vehiculos_documentos and/or usuarios.
+ */
+export async function updateDriverLicenseExpiry(
+  user: MoxiUser,
+  expiryDate: string | null
+): Promise<{ updatedTables: string[]; persisted: boolean }> {
+  const cleanDate = normalizeDateInputValue(expiryDate);
+  const ref = userRefMap.get(user.id);
+  const idCol = ref?.idColumn || user.id_column || 'id';
+  const idVal = ref?.idValue || user.id;
+  const rawUsuario = ref?.rawRow || user.raw_usuario || {};
+  const docRefs = vehicleDocRefMap.get(user.id) || [];
+  const updatedTables: string[] = [];
+  let persisted = false;
+
+  const groups = [
+    { candidates: LICENSE_EXPIRY_COLUMN_CANDIDATES, value: cleanDate },
+  ];
+
+  for (const docRef of docRefs) {
+    const patch = pickExistingColumnPatch(docRef.rawRow, groups);
+    if (Object.keys(patch).length > 0) {
+      const ok = await applySafeRowUpdate(
+        VEHICLE_DOCS_TABLE,
+        docRef.filterColumn,
+        docRef.filterValue,
+        docRef.rawRow,
+        groups,
+        patch,
+        `Actualización de vigencia de licencia en ${VEHICLE_DOCS_TABLE}`
+      );
+      if (ok) {
+        Object.assign(docRef.rawRow, patch);
+        updatedTables.push(VEHICLE_DOCS_TABLE);
+        persisted = true;
+      }
+    }
+  }
+
+  const userPatch = pickExistingColumnPatch(rawUsuario, groups);
+  if (Object.keys(userPatch).length > 0) {
+    const ok = await applySafeRowUpdate(
+      USERS_TABLE,
+      idCol,
+      idVal,
+      rawUsuario,
+      groups,
+      userPatch,
+      `Actualización de vigencia de licencia en ${USERS_TABLE}`
+    );
+    if (ok) {
+      if (ref?.rawRow) Object.assign(ref.rawRow, userPatch);
+      updatedTables.push(USERS_TABLE);
+      persisted = true;
+    }
+  }
+
+  return { updatedTables, persisted };
+}
+
 export async function sendTeamPasswordResetEmail(email: string): Promise<void> {
   const normalizedEmail = email.trim();
   if (!normalizedEmail) {
@@ -3209,6 +3415,8 @@ export const supabaseService = {
   updateTeamMemberRole,
   saveUserAndDocsChanges,
   updateIndividualDocumentStatus,
+  updateDriverLicenseExpiry,
+  canonicalizePhotoIdentity,
   resolveKycPhotoUrl,
   extractKycStoragePath,
   sendTeamPasswordResetEmail,
