@@ -25,6 +25,7 @@ import {
 import { UserDetailEditor } from './UserDetailEditor';
 import {
   formatRoleLabel,
+  isUserDriverCandidate,
   type MoxiUser,
   type UserDetailsUpdatePayload,
   type VerificationStatus,
@@ -60,10 +61,11 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
     text: string;
   } | null>(null);
 
-  // Show all users from usuarios, prioritizing drivers and users linked to vehiculos_documentos
+  // Include all users from usuarios, placing anyone with vehiculos_documentos or vehicle/license/plate first (regardless of role)
   const drivers = useMemo(() => {
     const score = (u: MoxiUser) => {
       let s = 0;
+      if (isUserDriverCandidate(u)) s += 10;
       if (u.has_vehiculo_doc) s += 4;
       if (u.rol === 'conductor') s += 3;
       if (u.documentos_galeria.length > 0) s += 2;
@@ -394,10 +396,13 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
                     </div>
                     <p className="mt-1 text-xs text-[#94A3B8] truncate">
                       {formatRoleLabel(driver.rol)}
+                      {isUserDriverCandidate(driver) && driver.rol !== 'conductor'
+                        ? ' · Conductor / Vehículo'
+                        : ''}
                       {driver.vehiculo_marca || driver.vehiculo_placa !== 'Sin placa'
                         ? ` · ${driver.vehiculo_marca} ${driver.vehiculo_modelo} · ${driver.vehiculo_placa}`
                         : driver.has_vehiculo_doc
-                        ? ' · Con expediente de vehículo'
+                        ? ' · Con expediente KYC'
                         : ''}
                     </p>
                     <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-[#64748B]">
@@ -642,12 +647,13 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
                 </form>
               )}
 
-              {/* Dynamic Gallery of All Photos & Documents */}
+              {/* Dynamic Gallery of All KYC Photos & Documents */}
               <UserDocumentsGallery
                 user={selectedDriver}
                 showMissingDriverSlots={true}
                 onApprove={handleApprove}
                 onRejectWithReason={executeReject}
+                onUserPatched={onDriverUpdated}
                 actionLoading={
                   actionLoading === 'approve' || actionLoading === 'reject'
                     ? actionLoading

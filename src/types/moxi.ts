@@ -21,14 +21,32 @@ export type DocumentPhotoCategory =
   | 'identidad'
   | 'otro';
 
+export type KycDocumentSlotKey =
+  | 'selfie'
+  | 'cedula_frente'
+  | 'cedula_reverso'
+  | 'licencia_frente'
+  | 'licencia_reverso'
+  | 'tarjeta_propiedad'
+  | 'soat'
+  | 'vehiculo'
+  | 'avatar'
+  | 'otro';
+
+export type DocumentPhotoStatus = 'pendiente' | 'aprobado' | 'rechazado';
+
 export interface UserDocumentPhoto {
   id: string;
   fieldKey: string;
   sourceTable: string;
   category: DocumentPhotoCategory;
+  slotKey: KycDocumentSlotKey;
   label: string;
   subtitle: string;
   url: string;
+  rawPath: string;
+  estado: DocumentPhotoStatus;
+  motivo_rechazo?: string | null;
 }
 
 export interface MoxiUser {
@@ -62,6 +80,7 @@ export interface MoxiUser {
   tarjeta_propiedad_url: string | null;
   vehiculo_url: string | null;
   cedula_url: string | null;
+  cedula_reverso_url: string | null;
   documentos_galeria: UserDocumentPhoto[];
   total_viajes: number;
   created_at: string;
@@ -92,6 +111,7 @@ export interface UserDetailsUpdatePayload {
   tarjeta_propiedad_url: string | null;
   vehiculo_url: string | null;
   cedula_url: string | null;
+  cedula_reverso_url?: string | null;
 }
 
 export interface MoxiTrip {
@@ -192,6 +212,39 @@ export function getTrustTier(calificacion: number, bloqueado: boolean): TrustTie
 export function isTeamRole(role: string | undefined | null): role is TeamRole {
   const normalized = (role || '').toLowerCase().trim();
   return normalized === 'admin' || normalized === 'coordinador' || normalized === 'moderador';
+}
+
+export function isUserDriverCandidate(user: MoxiUser): boolean {
+  if (user.rol === 'conductor') return true;
+  if (user.has_vehiculo_doc) return true;
+  if (user.raw_vehiculo_doc && Object.keys(user.raw_vehiculo_doc).length > 0) {
+    return true;
+  }
+  if (user.vehiculo_placa && user.vehiculo_placa.trim() !== '' && user.vehiculo_placa !== 'Sin placa') {
+    return true;
+  }
+  if (user.vehiculo_marca.trim().length > 0) return true;
+  if (user.vehiculo_modelo.trim().length > 0) return true;
+  if (user.vehiculo_tipo.trim().length > 0) return true;
+  if (
+    Boolean(
+      user.licencia_url ||
+        user.licencia_reverso_url ||
+        user.soat_url ||
+        user.tarjeta_propiedad_url ||
+        user.vehiculo_url
+    )
+  ) {
+    return true;
+  }
+  return user.documentos_galeria.some(
+    (doc) =>
+      doc.sourceTable === 'vehiculos_documentos' ||
+      doc.category === 'licencia' ||
+      doc.category === 'soat' ||
+      doc.category === 'tarjeta_propiedad' ||
+      doc.category === 'vehiculo'
+  );
 }
 
 export function formatRoleLabel(role: UserRole): string {

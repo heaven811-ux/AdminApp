@@ -53,6 +53,9 @@ export const UserDetailEditor: React.FC<UserDetailEditorProps> = ({
   );
   const [soatUrl, setSoatUrl] = useState(user.soat_url || '');
   const [cedulaUrl, setCedulaUrl] = useState(user.cedula_url || '');
+  const [cedulaReversoUrl, setCedulaReversoUrl] = useState(
+    user.cedula_reverso_url || ''
+  );
 
   useEffect(() => {
     setNombre(user.nombre);
@@ -79,6 +82,7 @@ export const UserDetailEditor: React.FC<UserDetailEditorProps> = ({
     setTarjetaUrl(user.tarjeta_propiedad_url || '');
     setSoatUrl(user.soat_url || '');
     setCedulaUrl(user.cedula_url || '');
+    setCedulaReversoUrl(user.cedula_reverso_url || '');
   }, [user]);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -116,6 +120,7 @@ export const UserDetailEditor: React.FC<UserDetailEditorProps> = ({
       tarjeta_propiedad_url: cleanOrNull(tarjetaUrl),
       vehiculo_url: cleanOrNull(vehiculoUrl),
       cedula_url: cleanOrNull(cedulaUrl),
+      cedula_reverso_url: cleanOrNull(cedulaReversoUrl),
     });
   };
 
@@ -322,86 +327,96 @@ export const UserDetailEditor: React.FC<UserDetailEditorProps> = ({
       {/* Document & Photo URLs */}
       <div className="space-y-3 border-t border-white/10 pt-4">
         <p className="text-xs font-semibold uppercase tracking-wide text-[#94A3B8]">
-          Enlaces de fotos y documentos
+          Enlaces o rutas de Storage (kyc-documentos)
         </p>
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
           <label className="space-y-1 text-xs">
-            <span className="text-[#CBD5E1]">Foto de perfil (URL)</span>
+            <span className="text-[#CBD5E1]">Foto de perfil (URL o ruta)</span>
             <input
-              type="url"
+              type="text"
               value={avatarUrl}
               onChange={(e) => setAvatarUrl(e.target.value)}
-              placeholder="https://..."
+              placeholder="https://... o carpeta/archivo.jpg"
               className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 font-mono text-xs text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
             />
           </label>
           <label className="space-y-1 text-xs">
-            <span className="text-[#CBD5E1]">Selfie de verificación (URL)</span>
+            <span className="text-[#CBD5E1]">Selfie de verificación (URL o ruta)</span>
             <input
-              type="url"
+              type="text"
               value={selfieUrl}
               onChange={(e) => setSelfieUrl(e.target.value)}
-              placeholder="https://..."
+              placeholder="https://... o carpeta/selfie.jpg"
               className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 font-mono text-xs text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
             />
           </label>
           <label className="space-y-1 text-xs">
-            <span className="text-[#CBD5E1]">Foto del vehículo / placa (URL)</span>
+            <span className="text-[#CBD5E1]">Cédula frente (URL o ruta)</span>
             <input
-              type="url"
-              value={vehiculoUrl}
-              onChange={(e) => setVehiculoUrl(e.target.value)}
-              placeholder="https://..."
-              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 font-mono text-xs text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
-            />
-          </label>
-          <label className="space-y-1 text-xs">
-            <span className="text-[#CBD5E1]">Licencia frente (URL)</span>
-            <input
-              type="url"
-              value={licenciaUrl}
-              onChange={(e) => setLicenciaUrl(e.target.value)}
-              placeholder="https://..."
-              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 font-mono text-xs text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
-            />
-          </label>
-          <label className="space-y-1 text-xs">
-            <span className="text-[#CBD5E1]">Licencia respaldo (URL)</span>
-            <input
-              type="url"
-              value={licenciaReversoUrl}
-              onChange={(e) => setLicenciaReversoUrl(e.target.value)}
-              placeholder="https://..."
-              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 font-mono text-xs text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
-            />
-          </label>
-          <label className="space-y-1 text-xs">
-            <span className="text-[#CBD5E1]">Tarjeta de propiedad (URL)</span>
-            <input
-              type="url"
-              value={tarjetaUrl}
-              onChange={(e) => setTarjetaUrl(e.target.value)}
-              placeholder="https://..."
-              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 font-mono text-xs text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
-            />
-          </label>
-          <label className="space-y-1 text-xs">
-            <span className="text-[#CBD5E1]">SOAT / Seguro (URL)</span>
-            <input
-              type="url"
-              value={soatUrl}
-              onChange={(e) => setSoatUrl(e.target.value)}
-              placeholder="https://..."
-              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 font-mono text-xs text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
-            />
-          </label>
-          <label className="space-y-1 text-xs">
-            <span className="text-[#CBD5E1]">Cédula / Identidad (URL)</span>
-            <input
-              type="url"
+              type="text"
               value={cedulaUrl}
               onChange={(e) => setCedulaUrl(e.target.value)}
-              placeholder="https://..."
+              placeholder="https://... o carpeta/cedula_frente.jpg"
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 font-mono text-xs text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">Cédula respaldo (URL o ruta)</span>
+            <input
+              type="text"
+              value={cedulaReversoUrl}
+              onChange={(e) => setCedulaReversoUrl(e.target.value)}
+              placeholder="https://... o carpeta/cedula_reverso.jpg"
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 font-mono text-xs text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">Licencia frente (URL o ruta)</span>
+            <input
+              type="text"
+              value={licenciaUrl}
+              onChange={(e) => setLicenciaUrl(e.target.value)}
+              placeholder="https://... o carpeta/licencia_frente.jpg"
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 font-mono text-xs text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">Licencia respaldo (URL o ruta)</span>
+            <input
+              type="text"
+              value={licenciaReversoUrl}
+              onChange={(e) => setLicenciaReversoUrl(e.target.value)}
+              placeholder="https://... o carpeta/licencia_reverso.jpg"
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 font-mono text-xs text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">Tarjeta de propiedad (URL o ruta)</span>
+            <input
+              type="text"
+              value={tarjetaUrl}
+              onChange={(e) => setTarjetaUrl(e.target.value)}
+              placeholder="https://... o carpeta/tarjeta.jpg"
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 font-mono text-xs text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="text-[#CBD5E1]">SOAT / Seguro (URL o ruta)</span>
+            <input
+              type="text"
+              value={soatUrl}
+              onChange={(e) => setSoatUrl(e.target.value)}
+              placeholder="https://... o carpeta/soat.jpg"
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 font-mono text-xs text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
+            />
+          </label>
+          <label className="space-y-1 text-xs md:col-span-2">
+            <span className="text-[#CBD5E1]">Foto del vehículo / placa (URL o ruta)</span>
+            <input
+              type="text"
+              value={vehiculoUrl}
+              onChange={(e) => setVehiculoUrl(e.target.value)}
+              placeholder="https://... o carpeta/vehiculo.jpg"
               className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 font-mono text-xs text-white placeholder-[#64748B] outline-none focus:border-[#FACC15]"
             />
           </label>

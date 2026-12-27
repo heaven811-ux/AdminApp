@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import {
   getTrustTier,
+  isUserDriverCandidate,
   type ModuleId,
   type MoxiTrip,
   type MoxiUser,
@@ -70,8 +71,7 @@ export const OverviewMapModule: React.FC<OverviewMapModuleProps> = ({
   );
 
   const totalDriversCount = useMemo(
-    () =>
-      users.filter((u) => u.rol === 'conductor' || u.has_vehiculo_doc).length,
+    () => users.filter(isUserDriverCandidate).length,
     [users]
   );
 
@@ -83,7 +83,7 @@ export const OverviewMapModule: React.FC<OverviewMapModuleProps> = ({
   const onlineDrivers = useMemo(
     () =>
       users.filter(
-        (u) => u.rol === 'conductor' && u.disponible && !u.bloqueado
+        (u) => isUserDriverCandidate(u) && u.disponible && !u.bloqueado
       ),
     [users]
   );
@@ -97,7 +97,7 @@ export const OverviewMapModule: React.FC<OverviewMapModuleProps> = ({
   const pendingAlertsCount = useMemo(() => {
     const pendingDrivers = users.filter(
       (u) =>
-        u.rol === 'conductor' &&
+        isUserDriverCandidate(u) &&
         (u.estado_verificacion === 'pendiente' ||
           u.estado_verificacion === 'en_revision')
     ).length;

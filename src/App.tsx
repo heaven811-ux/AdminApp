@@ -20,6 +20,7 @@ import { MessagingCenterModule } from './components/MessagingCenterModule';
 import { TeamManagementModule } from './components/TeamManagementModule';
 import {
   isTeamRole,
+  isUserDriverCandidate,
   type ModuleId,
   type MoxiTrip,
   type MoxiUser,
@@ -340,7 +341,7 @@ export default function App() {
     () =>
       users.filter(
         (u) =>
-          (u.rol === 'conductor' || u.has_vehiculo_doc) &&
+          isUserDriverCandidate(u) &&
           (u.estado_verificacion === 'pendiente' ||
             u.estado_verificacion === 'en_revision')
       ).length,

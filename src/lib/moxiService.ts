@@ -1,6 +1,8 @@
 import { getSupabaseClient, withTimeout } from './supabase';
 import type {
   DocumentPhotoCategory,
+  DocumentPhotoStatus,
+  KycDocumentSlotKey,
   MoxiNotification,
   MoxiTrip,
   MoxiUser,
@@ -17,6 +19,17 @@ export const USERS_TABLE = 'usuarios';
 export const VEHICLE_DOCS_TABLE = 'vehiculos_documentos';
 export const TRIPS_TABLE = 'viajes';
 export const NOTIFICATIONS_TABLE = 'notificaciones';
+export const KYC_STORAGE_BUCKET = 'kyc-documentos';
+
+interface SignedUrlCacheEntry {
+  url: string;
+  source: 'direct' | 'signed' | 'public' | 'failed';
+  storagePath: string | null;
+  expiresAt: number;
+}
+
+const SIGNED_URL_TTL_MS = 50 * 60 * 1000;
+const signedUrlCache = new Map<string, SignedUrlCacheEntry>();
 
 interface PostgrestLikeError {
   message?: string;
@@ -391,57 +404,217 @@ function normalizeVerification(row: RawRow): VerificationStatus {
 }
 
 const IMAGE_FIELD_HINT_RE =
-  /(foto|photo|url|img|imagen|image|avatar|selfie|rostro|licencia|license|pase|brevete|soat|seguro|poliza|tarjeta|propiedad|matricula|runt|cedula|dni|identidad|doc|documento|vehiculo|vehicle|moto|carro|placa|plate|frente|anverso|reverso|respaldo|back|front|tecnomecanica)/i;
+  /(foto|photo|url|img|imagen|image|avatar|selfie|rostro|face|licencia|license|pase|brevete|soat|seguro|poliza|tarjeta|propiedad|matricula|runt|cedula|dni|identidad|doc|documento|vehiculo|vehicle|moto|carro|placa|plate|frente|anverso|reverso|respaldo|back|front|tecnomecanica|kyc|archivo|file|path|ruta)/i;
+
+const NON_IMAGE_FIELD_RE =
+  /(estado|status|motivo|razon|reason|observacion|nota|numero|number|num_|fecha|date|vence|vencimiento|vigencia|expir|categoria|category|tipo_doc|tipo_vehiculo|vehiculo_tipo|marca|modelo|color|anio|ano|year|email|correo|telefono|phone|celular|nombre|name|id$|_id$|uid|uuid|rol|role|aprobado|aprobada|verificado|verificada|rechazado|rechazada|bloqueado|disponible|activo|online|lat|lng|lon|precio|tarifa|calificacion|rating|score|estrellas|created_at|updated_at)/i;
+
+const NON_IMAGE_VALUE_RE =
+  /^(pendiente|aprobado|aprobada|approved|rechazado|rechazada|rejected|negado|negada|en_revision|revision|verified|verificado|verificada|true|false|si|sí|no|null|undefined|n\/a|-|sin placa|moto|carro|auto|camioneta|taxi|a1|a2|b1|b2|b3|c1|c2|c3)$/i;
 
 const IMAGE_EXTENSION_RE =
-  /\.(jpg|jpeg|png|webp|gif|bmp|avif|heic|svg)(\?.*)?$/i;
+  /\.(jpg|jpeg|png|webp|gif|bmp|avif|heic|svg|jfif|pdf)(\?.*)?$/i;
+
+export function extractKycStoragePath(rawValue: string): string | null {
+  const trimmed = rawValue.trim();
+  if (!trimmed || /^data:image\//i.test(trimmed)) return null;
+
+  // Match Supabase Storage URLs pointing to kyc-documentos (public, authenticated, or sign)
+  const bucketUrlMatch = trimmed.match(
+    /\/storage\/v1\/object\/(?:public|authenticated|sign)\/kyc-documentos\/([^?#]+)/i
+  );
+  if (bucketUrlMatch?.[1]) {
+    try {
+      return decodeURIComponent(bucketUrlMatch[1]).replace(/^\/+/, '');
+    } catch {
+      return bucketUrlMatch[1].replace(/^\/+/, '');
+    }
+  }
+
+  // Match relative URL containing kyc-documentos/
+  if (new RegExp(`^/?${KYC_STORAGE_BUCKET}/`, 'i').test(trimmed)) {
+    return trimmed
+      .replace(/^\/+/, '')
+      .replace(new RegExp(`^${KYC_STORAGE_BUCKET}/`, 'i'), '')
+      .split('?')[0]
+      .replace(/^\/+/, '');
+  }
+
+  // Any external http(s) URL that is not pointing to kyc-documentos
+  if (/^https?:\/\//i.test(trimmed)) return null;
+
+  // Relative storage path inside kyc-documentos (e.g. "userId/selfie.jpg" or "selfie_123.jpg")
+  const clean = trimmed.replace(/^\/+/, '').split('?')[0];
+  if (
+    clean &&
+    !NON_IMAGE_VALUE_RE.test(clean) &&
+    !/\s{2,}/.test(clean) &&
+    (clean.includes('/') || IMAGE_EXTENSION_RE.test(clean))
+  ) {
+    return clean;
+  }
+
+  return null;
+}
+
+export async function resolveKycPhotoUrl(
+  rawValue: string,
+  options?: { forceSign?: boolean }
+): Promise<{
+  url: string;
+  source: 'direct' | 'signed' | 'public' | 'failed';
+  storagePath: string | null;
+}> {
+  const trimmed = (rawValue || '').trim();
+  if (!trimmed) {
+    return { url: '', source: 'failed', storagePath: null };
+  }
+
+  if (/^data:image\//i.test(trimmed)) {
+    return { url: trimmed, source: 'direct', storagePath: null };
+  }
+
+  const storagePath = extractKycStoragePath(trimmed);
+
+  // External HTTP URLs not in kyc-documentos load directly unless forceSign finds a path
+  if (!storagePath && /^https?:\/\//i.test(trimmed)) {
+    return { url: trimmed, source: 'direct', storagePath: null };
+  }
+
+  if (!storagePath) {
+    return { url: trimmed, source: 'direct', storagePath: null };
+  }
+
+  const cacheKey = `${KYC_STORAGE_BUCKET}:${storagePath}`;
+  if (!options?.forceSign) {
+    const cached = signedUrlCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return {
+        url: cached.url,
+        source: cached.source,
+        storagePath: cached.storagePath,
+      };
+    }
+  }
+
+  const supabase = getSupabaseClient();
+
+  try {
+    const { data, error } = await withTimeout(
+      supabase.storage
+        .from(KYC_STORAGE_BUCKET)
+        .createSignedUrl(storagePath, 3600),
+      8000,
+      `Firma temporal de ${storagePath}`
+    );
+
+    if (!error && data?.signedUrl) {
+      const entry: SignedUrlCacheEntry = {
+        url: data.signedUrl,
+        source: 'signed',
+        storagePath,
+        expiresAt: Date.now() + SIGNED_URL_TTL_MS,
+      };
+      signedUrlCache.set(cacheKey, entry);
+      return { url: entry.url, source: entry.source, storagePath };
+    }
+  } catch (err) {
+    console.warn(`[Moxi Storage] createSignedUrl falló para "${storagePath}":`, err);
+  }
+
+  // Fallback to getPublicUrl
+  try {
+    const { data: publicData } = supabase.storage
+      .from(KYC_STORAGE_BUCKET)
+      .getPublicUrl(storagePath);
+
+    if (publicData?.publicUrl) {
+      const entry: SignedUrlCacheEntry = {
+        url: publicData.publicUrl,
+        source: 'public',
+        storagePath,
+        expiresAt: Date.now() + SIGNED_URL_TTL_MS,
+      };
+      signedUrlCache.set(cacheKey, entry);
+      return { url: entry.url, source: entry.source, storagePath };
+    }
+  } catch (err) {
+    console.warn(`[Moxi Storage] getPublicUrl falló para "${storagePath}":`, err);
+  }
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    return { url: trimmed, source: 'direct', storagePath };
+  }
+
+  const baseUrl = getSupabasePublicBase();
+  const manualFallback = baseUrl
+    ? `${baseUrl}/storage/v1/object/public/${KYC_STORAGE_BUCKET}/${storagePath}`
+    : '';
+  return {
+    url: manualFallback,
+    source: manualFallback ? 'public' : 'failed',
+    storagePath,
+  };
+}
 
 function resolveCandidateImageUrl(
   rawValue: string,
   fieldKey: string
-): string | null {
+): { url: string; rawPath: string } | null {
   const trimmed = rawValue.trim();
-  if (
-    !trimmed ||
-    trimmed === 'null' ||
-    trimmed === 'undefined' ||
-    trimmed === 'N/A' ||
-    trimmed === '-'
-  ) {
+  if (!trimmed || NON_IMAGE_VALUE_RE.test(trimmed)) {
     return null;
   }
 
   if (/^data:image\//i.test(trimmed)) {
-    return trimmed;
+    return { url: trimmed, rawPath: trimmed };
   }
 
   if (/^https?:\/\//i.test(trimmed)) {
-    return trimmed;
+    return { url: trimmed, rawPath: trimmed };
   }
 
   if (/supabase\.co\/storage\//i.test(trimmed)) {
-    return trimmed.startsWith('//')
+    const normalized = trimmed.startsWith('//')
       ? `https:${trimmed}`
       : `https://${trimmed.replace(/^\/+/, '')}`;
+    return { url: normalized, rawPath: trimmed };
   }
 
   const baseUrl = getSupabasePublicBase();
   if (trimmed.startsWith('/storage/v1/')) {
-    return baseUrl ? `${baseUrl}${trimmed}` : trimmed;
+    return {
+      url: baseUrl ? `${baseUrl}${trimmed}` : trimmed,
+      rawPath: trimmed,
+    };
   }
 
-  if (
-    IMAGE_FIELD_HINT_RE.test(fieldKey) &&
-    (IMAGE_EXTENSION_RE.test(trimmed) ||
-      trimmed.includes('/storage/') ||
-      (/^[a-z0-9_-]+\/.+/i.test(trimmed) && trimmed.includes('.')))
-  ) {
-    if (trimmed.startsWith('/')) {
-      return baseUrl ? `${baseUrl}${trimmed}` : trimmed;
+  // Explicitly skip non-image metadata columns unless value has an image extension + slash
+  if (NON_IMAGE_FIELD_RE.test(fieldKey) && !IMAGE_EXTENSION_RE.test(trimmed)) {
+    return null;
+  }
+
+  const looksLikeKycPath =
+    new RegExp(`^/?${KYC_STORAGE_BUCKET}/`, 'i').test(trimmed) ||
+    (IMAGE_FIELD_HINT_RE.test(fieldKey) &&
+      (IMAGE_EXTENSION_RE.test(trimmed) ||
+        trimmed.includes('/storage/') ||
+        (/^[a-z0-9_.-]+\/[a-z0-9_./-]+$/i.test(trimmed) &&
+          !trimmed.includes(' '))));
+
+  if (looksLikeKycPath) {
+    const cleanPath =
+      extractKycStoragePath(trimmed) || trimmed.replace(/^\/+/, '');
+    const cacheKey = `${KYC_STORAGE_BUCKET}:${cleanPath}`;
+    const cached = signedUrlCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now() && cached.url) {
+      return { url: cached.url, rawPath: trimmed };
     }
-    if (baseUrl) {
-      return `${baseUrl}/storage/v1/object/public/${trimmed.replace(/^\/+/, '')}`;
-    }
+
+    const publicPreview = baseUrl
+      ? `${baseUrl}/storage/v1/object/public/${KYC_STORAGE_BUCKET}/${cleanPath}`
+      : trimmed;
+    return { url: publicPreview, rawPath: trimmed };
   }
 
   return null;
@@ -458,16 +631,18 @@ function formatReadableFieldName(fieldKey: string): string {
 
 function classifyDocumentField(fieldKey: string): {
   category: DocumentPhotoCategory;
+  slotKey: KycDocumentSlotKey;
   label: string;
   subtitle: string;
 } {
   const k = fieldKey.toLowerCase();
-  const isBack = /(reverso|respaldo|back|trasera|dorso|posterior)/i.test(k);
-  const isFront = /(frente|frontal|front|anverso|delantera)/i.test(k);
+  const isBack = /(reverso|respaldo|back|trasera|dorso|posterior|vuelta)/i.test(k);
+  const isFront = /(frente|frontal|front|anverso|delantera|cara)/i.test(k);
 
-  if (/(selfie|rostro|face|verificacion_facial)/i.test(k)) {
+  if (/(selfie|rostro|face|biometr|verificacion_facial)/i.test(k)) {
     return {
       category: 'perfil',
+      slotKey: 'selfie',
       label: 'Selfie de verificación',
       subtitle: 'Identidad facial registrada',
     };
@@ -475,20 +650,26 @@ function classifyDocumentField(fieldKey: string): {
 
   if (
     /(avatar|perfil|profile|picture|foto_usuario|photo_url)/i.test(k) &&
-    !/(vehiculo|vehicle|moto|carro|placa|licencia|soat|tarjeta|cedula)/i.test(k)
+    !/(vehiculo|vehicle|moto|carro|placa|licencia|soat|tarjeta|cedula|dni)/i.test(k)
   ) {
     return {
       category: 'perfil',
+      slotKey: 'avatar',
       label: 'Foto de perfil',
       subtitle: 'Imagen principal de la cuenta',
     };
   }
 
   if (/(licencia|license|pase|brevete|conduccion)/i.test(k)) {
-    const sideLabel = isBack ? ' (Respaldo)' : isFront ? ' (Frente)' : '';
+    const slotKey: KycDocumentSlotKey = isBack
+      ? 'licencia_reverso'
+      : 'licencia_frente';
     return {
       category: 'licencia',
-      label: `Licencia de conducción${sideLabel}`,
+      slotKey,
+      label: isBack
+        ? 'Licencia de conducción (Respaldo)'
+        : 'Licencia de conducción (Frente)',
       subtitle: isBack
         ? 'Restricciones y categoría al respaldo'
         : 'Frente, categoría y vigencia',
@@ -499,6 +680,7 @@ function classifyDocumentField(fieldKey: string): {
     const sideLabel = isBack ? ' (Respaldo)' : isFront ? ' (Frente)' : '';
     return {
       category: 'tarjeta_propiedad',
+      slotKey: 'tarjeta_propiedad',
       label: `Tarjeta de propiedad / Matrícula${sideLabel}`,
       subtitle: 'Datos del vehículo y propietario',
     };
@@ -507,26 +689,37 @@ function classifyDocumentField(fieldKey: string): {
   if (/(soat|seguro|poliza|insurance)/i.test(k)) {
     return {
       category: 'soat',
+      slotKey: 'soat',
       label: 'Póliza SOAT / Seguro',
       subtitle: 'Vigencia y número de póliza',
     };
   }
 
   if (
-    /(cedula|dni|identidad|id_card|ine|dpi|pasaporte|documento_id|cc_)/i.test(k)
+    /(cedula|dni|identidad|id_card|ine|dpi|pasaporte|documento_id|cc_|doc_frente|doc_reverso|identificacion)/i.test(
+      k
+    )
   ) {
-    const sideLabel = isBack ? ' (Respaldo)' : isFront ? ' (Frente)' : '';
+    const slotKey: KycDocumentSlotKey = isBack
+      ? 'cedula_reverso'
+      : 'cedula_frente';
     return {
       category: 'identidad',
-      label: `Cédula / Documento de identidad${sideLabel}`,
-      subtitle: 'Documento oficial del usuario',
+      slotKey,
+      label: isBack
+        ? 'Cédula / Documento (Respaldo)'
+        : 'Cédula / Documento (Frente)',
+      subtitle: isBack
+        ? 'Reverso y código de verificación'
+        : 'Anverso del documento oficial',
     };
   }
 
   if (/(placa|plate)/i.test(k)) {
     return {
       category: 'vehiculo',
-      label: 'Foto de la placa / Vehículo',
+      slotKey: 'vehiculo',
+      label: 'Foto del vehículo / moto y placa',
       subtitle: 'Matrícula visible del vehículo',
     };
   }
@@ -534,15 +727,221 @@ function classifyDocumentField(fieldKey: string): {
   if (/(vehiculo|vehicle|moto|carro|auto|lateral|trasera|delantera)/i.test(k)) {
     return {
       category: 'vehiculo',
-      label: 'Foto del vehículo / moto',
-      subtitle: 'Vista del vehículo y placa',
+      slotKey: 'vehiculo',
+      label: 'Foto del vehículo / moto y placa',
+      subtitle: 'Vista exterior y placa visible',
     };
   }
 
   return {
     category: 'otro',
+    slotKey: 'otro',
     label: formatReadableFieldName(fieldKey) || 'Documento adjunto',
     subtitle: 'Imagen detectada en expediente',
+  };
+}
+
+function normalizePhotoStatus(value: unknown): DocumentPhotoStatus | null {
+  if (value === true || value === 1) return 'aprobado';
+  if (value === false || value === 0) return 'rechazado';
+  if (typeof value === 'object' && value !== null) {
+    const obj = value as RawRow;
+    return normalizePhotoStatus(
+      obj.estado ?? obj.status ?? obj.aprobado ?? obj.aprobada ?? obj.verified
+    );
+  }
+  const s = asString(value, '').toLowerCase().trim();
+  if (!s) return null;
+  if (
+    s === 'aprobado' ||
+    s === 'aprobada' ||
+    s === 'approved' ||
+    s === 'verificado' ||
+    s === 'verificada' ||
+    s === 'verified' ||
+    s === 'ok'
+  ) {
+    return 'aprobado';
+  }
+  if (
+    s === 'rechazado' ||
+    s === 'rechazada' ||
+    s === 'rejected' ||
+    s === 'negado' ||
+    s === 'negada' ||
+    s === 'denied'
+  ) {
+    return 'rechazado';
+  }
+  if (
+    s === 'pendiente' ||
+    s === 'pending' ||
+    s === 'en_revision' ||
+    s === 'revision'
+  ) {
+    return 'pendiente';
+  }
+  return null;
+}
+
+const JSON_STATUS_COLUMN_CANDIDATES = [
+  'documentos_estado',
+  'estados_documentos',
+  'kyc_estado',
+  'kyc_estados',
+  'verificacion_docs',
+  'revision_documentos',
+  'fotos_estado',
+  'docs_estado',
+  'estado_fotos',
+  'estado_docs_detalle',
+];
+
+function getSlotStatusAliases(
+  slotKey: KycDocumentSlotKey,
+  fieldKey: string
+): string[] {
+  const baseFromField = fieldKey
+    .toLowerCase()
+    .replace(/^foto_/, '')
+    .replace(/_url$/, '')
+    .replace(/_path$/, '');
+
+  const slotBases: Record<KycDocumentSlotKey, string[]> = {
+    selfie: ['selfie', 'foto_selfie', 'rostro'],
+    avatar: ['avatar', 'perfil', 'foto_perfil'],
+    cedula_frente: ['cedula_frente', 'cedula_anverso', 'documento_frente', 'cedula', 'dni'],
+    cedula_reverso: ['cedula_reverso', 'cedula_respaldo', 'documento_reverso'],
+    licencia_frente: ['licencia_frente', 'licencia_anverso', 'licencia'],
+    licencia_reverso: ['licencia_reverso', 'licencia_respaldo'],
+    tarjeta_propiedad: ['tarjeta_propiedad', 'tarjeta', 'matricula'],
+    soat: ['soat', 'seguro', 'poliza'],
+    vehiculo: ['vehiculo', 'foto_vehiculo', 'moto', 'placa'],
+    otro: [],
+  };
+
+  const bases = Array.from(new Set([baseFromField, ...slotBases[slotKey]].filter(Boolean)));
+  const cols: string[] = [];
+  for (const b of bases) {
+    cols.push(
+      `estado_${b}`,
+      `${b}_estado`,
+      `${b}_status`,
+      `${b}_aprobado`,
+      `${b}_aprobada`,
+      `${b}_verificado`,
+      `${b}_verificada`
+    );
+  }
+  return cols;
+}
+
+function getSlotReasonAliases(
+  slotKey: KycDocumentSlotKey,
+  fieldKey: string
+): string[] {
+  const baseFromField = fieldKey
+    .toLowerCase()
+    .replace(/^foto_/, '')
+    .replace(/_url$/, '')
+    .replace(/_path$/, '');
+  const bases = Array.from(new Set([baseFromField, slotKey].filter(Boolean)));
+  const cols: string[] = [];
+  for (const b of bases) {
+    cols.push(
+      `motivo_${b}`,
+      `motivo_rechazo_${b}`,
+      `${b}_motivo`,
+      `${b}_observacion`,
+      `${b}_nota`
+    );
+  }
+  return cols;
+}
+
+function parseMaybeJsonObject(val: unknown): RawRow | null {
+  if (!val) return null;
+  if (typeof val === 'object' && !Array.isArray(val)) return val as RawRow;
+  if (typeof val === 'string') {
+    const t = val.trim();
+    if (t.startsWith('{') && t.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(t);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as RawRow;
+        }
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function lookupPhotoStatusAndReason(
+  photo: { fieldKey: string; slotKey: KycDocumentSlotKey },
+  rows: RawRow[],
+  fallbackStatus: DocumentPhotoStatus
+): { estado: DocumentPhotoStatus; motivo_rechazo: string | null } {
+  const statusCols = getSlotStatusAliases(photo.slotKey, photo.fieldKey);
+  const reasonCols = getSlotReasonAliases(photo.slotKey, photo.fieldKey);
+
+  let foundStatus: DocumentPhotoStatus | null = null;
+  let foundReason: string | null = null;
+
+  for (const row of rows) {
+    for (const col of statusCols) {
+      if (row[col] !== undefined && row[col] !== null) {
+        const normalized = normalizePhotoStatus(row[col]);
+        if (normalized) {
+          foundStatus = normalized;
+          break;
+        }
+      }
+    }
+    if (foundStatus) break;
+  }
+
+  if (!foundStatus) {
+    for (const row of rows) {
+      for (const jsonCol of JSON_STATUS_COLUMN_CANDIDATES) {
+        const obj = parseMaybeJsonObject(row[jsonCol]);
+        if (!obj) continue;
+        const entry =
+          obj[photo.fieldKey] ?? obj[photo.slotKey];
+        if (entry !== undefined && entry !== null) {
+          const normalized = normalizePhotoStatus(entry);
+          if (normalized) {
+            foundStatus = normalized;
+            if (typeof entry === 'object' && !Array.isArray(entry)) {
+              foundReason = asNullableString(
+                (entry as RawRow).motivo ?? (entry as RawRow).motivo_rechazo
+              );
+            }
+            break;
+          }
+        }
+      }
+      if (foundStatus) break;
+    }
+  }
+
+  if (!foundReason) {
+    for (const row of rows) {
+      for (const col of reasonCols) {
+        const v = asNullableString(row[col]);
+        if (v) {
+          foundReason = v;
+          break;
+        }
+      }
+      if (foundReason) break;
+    }
+  }
+
+  return {
+    estado: foundStatus ?? fallbackStatus,
+    motivo_rechazo: foundReason,
   };
 }
 
@@ -581,9 +980,13 @@ function collectImagesFromValue(
         fieldKey,
         sourceTable,
         category: meta.category,
+        slotKey: meta.slotKey,
         label: meta.label,
         subtitle: meta.subtitle,
-        url: resolved,
+        url: resolved.url,
+        rawPath: resolved.rawPath,
+        estado: 'pendiente',
+        motivo_rechazo: null,
       });
     }
     return;
@@ -604,6 +1007,10 @@ function collectImagesFromValue(
 
   if (typeof value === 'object') {
     const obj = value as RawRow;
+    // Skip status JSON objects so we don't confuse them with photos
+    if (JSON_STATUS_COLUMN_CANDIDATES.includes(fieldKey.toLowerCase())) {
+      return;
+    }
     for (const [subKey, subVal] of Object.entries(obj)) {
       collectImagesFromValue(
         subVal,
@@ -627,31 +1034,33 @@ export function extractUserDocumentPhotos(
   return deduplicateGalleryPhotos(collected);
 }
 
+const SLOT_ORDER: Record<KycDocumentSlotKey, number> = {
+  selfie: 0,
+  cedula_frente: 1,
+  cedula_reverso: 2,
+  licencia_frente: 3,
+  licencia_reverso: 4,
+  tarjeta_propiedad: 5,
+  soat: 6,
+  vehiculo: 7,
+  avatar: 8,
+  otro: 9,
+};
+
 function deduplicateGalleryPhotos(
   photos: UserDocumentPhoto[]
 ): UserDocumentPhoto[] {
-  const seenUrls = new Set<string>();
+  const seenKeys = new Set<string>();
   const result: UserDocumentPhoto[] = [];
-  const categoryOrder: Record<DocumentPhotoCategory, number> = {
-    perfil: 0,
-    vehiculo: 1,
-    licencia: 2,
-    tarjeta_propiedad: 3,
-    soat: 4,
-    identidad: 5,
-    otro: 6,
-  };
 
   for (const photo of photos) {
-    const cleanUrl = photo.url.trim();
-    if (!cleanUrl || seenUrls.has(cleanUrl)) continue;
-    seenUrls.add(cleanUrl);
+    const dedupeKey = (photo.rawPath || photo.url).trim();
+    if (!dedupeKey || seenKeys.has(dedupeKey)) continue;
+    seenKeys.add(dedupeKey);
     result.push(photo);
   }
 
-  return result.sort(
-    (a, b) => categoryOrder[a.category] - categoryOrder[b.category]
-  );
+  return result.sort((a, b) => SLOT_ORDER[a.slotKey] - SLOT_ORDER[b.slotKey]);
 }
 
 function firstPhotoUrlByPredicate(
@@ -826,15 +1235,32 @@ export function normalizeMoxiUser(
   const cedulaUrl =
     asNullableString(
       row.cedula_url ??
+        row.cedula_frente_url ??
         row.foto_cedula ??
+        row.foto_cedula_frente ??
         row.documento_url ??
+        row.documento_frente_url ??
         row.foto_documento ??
         row.dni_url ??
         row.identidad_url
     ) ??
     firstPhotoUrlByPredicate(
       extractedGallery,
-      (p) => p.category === 'identidad'
+      (p) => p.slotKey === 'cedula_frente'
+    );
+
+  const cedulaReversoUrl =
+    asNullableString(
+      row.cedula_reverso_url ??
+        row.cedula_respaldo_url ??
+        row.foto_cedula_reverso ??
+        row.foto_cedula_respaldo ??
+        row.documento_reverso_url ??
+        row.dni_reverso_url
+    ) ??
+    firstPhotoUrlByPredicate(
+      extractedGallery,
+      (p) => p.slotKey === 'cedula_reverso'
     );
 
   return {
@@ -936,6 +1362,7 @@ export function normalizeMoxiUser(
     tarjeta_propiedad_url: tarjetaUrl,
     vehiculo_url: vehiculoUrl,
     cedula_url: cedulaUrl,
+    cedula_reverso_url: cedulaReversoUrl,
     documentos_galeria: extractedGallery,
     total_viajes: asNumber(
       row.total_viajes ??
@@ -1110,6 +1537,7 @@ function buildPrimaryAdminFallback(userId: string, email: string): MoxiUser {
     tarjeta_propiedad_url: null,
     vehiculo_url: null,
     cedula_url: null,
+    cedula_reverso_url: null,
     documentos_galeria: [],
     total_viajes: 0,
     created_at: new Date().toISOString(),
@@ -1431,6 +1859,8 @@ export async function fetchAllUsers(): Promise<{
           docNormalized.tarjeta_propiedad_url || user.tarjeta_propiedad_url;
         user.vehiculo_url = docNormalized.vehiculo_url || user.vehiculo_url;
         user.cedula_url = docNormalized.cedula_url || user.cedula_url;
+        user.cedula_reverso_url =
+          docNormalized.cedula_reverso_url || user.cedula_reverso_url;
 
         combinedGallery.push(...docNormalized.documentos_galeria);
 
@@ -1450,7 +1880,31 @@ export async function fetchAllUsers(): Promise<{
       }
     }
 
-    user.documentos_galeria = deduplicateGalleryPhotos(combinedGallery);
+    const fallbackPhotoStatus: DocumentPhotoStatus =
+      user.estado_verificacion === 'aprobado'
+        ? 'aprobado'
+        : user.estado_verificacion === 'rechazado'
+        ? 'rechazado'
+        : 'pendiente';
+    const lookupRows: RawRow[] = [
+      ...matchedEntries.map((m) => m.row),
+      row,
+    ];
+
+    user.documentos_galeria = deduplicateGalleryPhotos(combinedGallery).map(
+      (photo) => {
+        const meta = lookupPhotoStatusAndReason(
+          photo,
+          lookupRows,
+          fallbackPhotoStatus
+        );
+        return {
+          ...photo,
+          estado: meta.estado,
+          motivo_rechazo: meta.motivo_rechazo,
+        };
+      }
+    );
 
     const hasExplicitRating =
       row.calificacion !== undefined ||
@@ -1473,6 +1927,66 @@ export async function fetchAllUsers(): Promise<{
 
     return user;
   });
+
+  // Pre-resolve signed URLs for avatar/selfie thumbnails & kyc-documentos photos in parallel
+  await Promise.allSettled(
+    users.flatMap((u) => {
+      const tasks: Promise<void>[] = [];
+      const resolveField = (
+        raw: string | null,
+        apply: (resolved: string) => void
+      ) => {
+        if (!raw || /^data:image\//i.test(raw)) return;
+        if (!extractKycStoragePath(raw)) return;
+        tasks.push(
+          resolveKycPhotoUrl(raw).then((res) => {
+            if (res.url) apply(res.url);
+          })
+        );
+      };
+
+      u.documentos_galeria.forEach((doc) => {
+        const candidate = doc.rawPath || doc.url;
+        if (!candidate || /^data:image\//i.test(candidate)) return;
+        if (!extractKycStoragePath(candidate)) return;
+        tasks.push(
+          resolveKycPhotoUrl(candidate).then((res) => {
+            if (res.url) doc.url = res.url;
+          })
+        );
+      });
+
+      resolveField(u.avatar_url, (url) => {
+        u.avatar_url = url;
+      });
+      resolveField(u.selfie_url, (url) => {
+        u.selfie_url = url;
+      });
+      resolveField(u.licencia_url, (url) => {
+        u.licencia_url = url;
+      });
+      resolveField(u.licencia_reverso_url, (url) => {
+        u.licencia_reverso_url = url;
+      });
+      resolveField(u.soat_url, (url) => {
+        u.soat_url = url;
+      });
+      resolveField(u.tarjeta_propiedad_url, (url) => {
+        u.tarjeta_propiedad_url = url;
+      });
+      resolveField(u.vehiculo_url, (url) => {
+        u.vehiculo_url = url;
+      });
+      resolveField(u.cedula_url, (url) => {
+        u.cedula_url = url;
+      });
+      resolveField(u.cedula_reverso_url, (url) => {
+        u.cedula_reverso_url = url;
+      });
+
+      return tasks;
+    })
+  );
 
   return {
     users: sortByDateDesc(users),
@@ -1944,8 +2458,12 @@ export async function saveUserAndDocsChanges(
       value: payload.vehiculo_url,
     },
     {
-      candidates: ['cedula_url', 'foto_cedula', 'documento_url', 'foto_documento', 'dni_url', 'identidad_url'],
+      candidates: ['cedula_url', 'cedula_frente_url', 'foto_cedula', 'foto_cedula_frente', 'documento_url', 'documento_frente_url', 'foto_documento', 'dni_url', 'identidad_url'],
       value: payload.cedula_url,
+    },
+    {
+      candidates: ['cedula_reverso_url', 'cedula_respaldo_url', 'foto_cedula_reverso', 'foto_cedula_respaldo', 'documento_reverso_url', 'dni_reverso_url'],
+      value: payload.cedula_reverso_url,
     },
   ];
 
@@ -1993,26 +2511,33 @@ export async function saveUserAndDocsChanges(
   const pushManual = (
     url: string | null,
     category: DocumentPhotoCategory,
+    slotKey: KycDocumentSlotKey,
     fieldKey: string,
     label: string,
     subtitle: string,
     sourceTable: string
   ) => {
     if (!url || !url.trim()) return;
+    const prev = user.documentos_galeria.find((d) => d.slotKey === slotKey);
     rebuiltGallery.push({
       id: `${sourceTable}:${fieldKey}`,
       fieldKey,
       sourceTable,
       category,
+      slotKey,
       label,
       subtitle,
       url: url.trim(),
+      rawPath: url.trim(),
+      estado: prev?.estado ?? 'pendiente',
+      motivo_rechazo: prev?.motivo_rechazo ?? null,
     });
   };
 
   pushManual(
     payload.avatar_url,
     'perfil',
+    'avatar',
     'foto_perfil',
     'Foto de perfil',
     'Imagen principal de la cuenta',
@@ -2021,22 +2546,34 @@ export async function saveUserAndDocsChanges(
   pushManual(
     payload.selfie_url,
     'perfil',
+    'selfie',
     'selfie_url',
     'Selfie de verificación',
     'Identidad facial registrada',
     USERS_TABLE
   );
   pushManual(
-    payload.vehiculo_url,
-    'vehiculo',
-    'foto_vehiculo',
-    'Foto del vehículo / moto',
-    'Vista del vehículo y placa',
-    docRefs.length > 0 ? VEHICLE_DOCS_TABLE : USERS_TABLE
+    payload.cedula_url,
+    'identidad',
+    'cedula_frente',
+    'cedula_frente_url',
+    'Cédula / Documento (Frente)',
+    'Anverso del documento oficial',
+    USERS_TABLE
+  );
+  pushManual(
+    payload.cedula_reverso_url ?? user.cedula_reverso_url,
+    'identidad',
+    'cedula_reverso',
+    'cedula_reverso_url',
+    'Cédula / Documento (Respaldo)',
+    'Reverso y código de verificación',
+    USERS_TABLE
   );
   pushManual(
     payload.licencia_url,
     'licencia',
+    'licencia_frente',
     'licencia_frente',
     'Licencia de conducción (Frente)',
     'Frente, categoría y vigencia',
@@ -2046,12 +2583,14 @@ export async function saveUserAndDocsChanges(
     payload.licencia_reverso_url,
     'licencia',
     'licencia_reverso',
+    'licencia_reverso',
     'Licencia de conducción (Respaldo)',
     'Restricciones y categoría al respaldo',
     docRefs.length > 0 ? VEHICLE_DOCS_TABLE : USERS_TABLE
   );
   pushManual(
     payload.tarjeta_propiedad_url,
+    'tarjeta_propiedad',
     'tarjeta_propiedad',
     'tarjeta_propiedad',
     'Tarjeta de propiedad / Matrícula',
@@ -2061,18 +2600,20 @@ export async function saveUserAndDocsChanges(
   pushManual(
     payload.soat_url,
     'soat',
+    'soat',
     'soat_url',
     'Póliza SOAT / Seguro',
     'Vigencia y número de póliza',
     docRefs.length > 0 ? VEHICLE_DOCS_TABLE : USERS_TABLE
   );
   pushManual(
-    payload.cedula_url,
-    'identidad',
-    'cedula_url',
-    'Cédula / Documento de identidad',
-    'Documento oficial del usuario',
-    USERS_TABLE
+    payload.vehiculo_url,
+    'vehiculo',
+    'vehiculo',
+    'foto_vehiculo',
+    'Foto del vehículo / moto y placa',
+    'Vista exterior y placa visible',
+    docRefs.length > 0 ? VEHICLE_DOCS_TABLE : USERS_TABLE
   );
 
   // Preserve any extra auto-detected images that weren't explicitly cleared
@@ -2100,6 +2641,7 @@ export async function saveUserAndDocsChanges(
     tarjeta_propiedad_url: payload.tarjeta_propiedad_url,
     vehiculo_url: payload.vehiculo_url,
     cedula_url: payload.cedula_url,
+    cedula_reverso_url: payload.cedula_reverso_url ?? user.cedula_reverso_url,
     documentos_galeria: deduplicateGalleryPhotos([
       ...rebuiltGallery,
       ...user.documentos_galeria.filter((d) => d.category === 'otro'),
@@ -2109,6 +2651,231 @@ export async function saveUserAndDocsChanges(
   };
 
   return { updatedUser, updatedTables };
+}
+
+/**
+ * Updates approval/rejection status for an individual KYC photo across existing
+ * per-document columns or JSON maps in vehiculos_documentos and usuarios.
+ */
+export async function updateIndividualDocumentStatus(
+  user: MoxiUser,
+  photo: Pick<UserDocumentPhoto, 'fieldKey' | 'slotKey' | 'label' | 'sourceTable'>,
+  status: DocumentPhotoStatus,
+  reason?: string
+): Promise<{
+  updatedTables: string[];
+  updatedUserPatch: Partial<MoxiUser>;
+  persistedPerPhoto: boolean;
+}> {
+  const cleanReason = (reason || '').trim();
+  const ref = userRefMap.get(user.id);
+  const idCol = ref?.idColumn || user.id_column || 'id';
+  const idVal = ref?.idValue || user.id;
+  const rawUsuario = ref?.rawRow || user.raw_usuario || {};
+  const docRefs = vehicleDocRefMap.get(user.id) || [];
+
+  const statusCols = getSlotStatusAliases(photo.slotKey, photo.fieldKey);
+  const reasonCols = getSlotReasonAliases(photo.slotKey, photo.fieldKey);
+  const updatedTables: string[] = [];
+  let persistedPerPhoto = false;
+
+  const tryBuildPatchForRow = (rawRow: RawRow): RawRow => {
+    const keys = Object.keys(rawRow);
+    const patch: RawRow = {};
+
+    // 1. Flat per-document status column
+    const statusMatch = statusCols.find((c) => keys.includes(c));
+    if (statusMatch) {
+      const isBoolCol =
+        /_(aprobado|aprobada|verificado|verificada)$/i.test(statusMatch) ||
+        typeof rawRow[statusMatch] === 'boolean';
+      patch[statusMatch] = isBoolCol ? status === 'aprobado' : status;
+      persistedPerPhoto = true;
+    }
+
+    // 2. Flat per-document rejection reason column
+    const reasonMatch = reasonCols.find((c) => keys.includes(c));
+    if (reasonMatch) {
+      patch[reasonMatch] = status === 'rechazado' ? cleanReason || 'Foto rechazada' : null;
+      persistedPerPhoto = true;
+    }
+
+    // 3. JSON / JSONB map column
+    const jsonMatch = JSON_STATUS_COLUMN_CANDIDATES.find((c) => keys.includes(c));
+    if (jsonMatch) {
+      const currentObj = parseMaybeJsonObject(rawRow[jsonMatch]) || {};
+      const keyToStore = photo.fieldKey || photo.slotKey;
+      const sampleVal = Object.values(currentObj)[0];
+      const nextEntry =
+        typeof sampleVal === 'object' && sampleVal !== null
+          ? {
+              estado: status,
+              motivo: status === 'rechazado' ? cleanReason || null : null,
+              updated_at: new Date().toISOString(),
+            }
+          : status;
+      patch[jsonMatch] = {
+        ...currentObj,
+        [keyToStore]: nextEntry,
+        [photo.slotKey]: nextEntry,
+      };
+      persistedPerPhoto = true;
+    }
+
+    return patch;
+  };
+
+  const applyPatchToRow = async (
+    table: string,
+    filterCol: string,
+    filterVal: string,
+    rawRow: RawRow,
+    patch: RawRow
+  ) => {
+    if (Object.keys(patch).length === 0) return false;
+    const supabase = getSupabaseClient();
+    const { error } = await withTimeout(
+      supabase.from(table).update(patch).eq(filterCol, filterVal),
+      10000,
+      `Actualización KYC (${photo.label}) en ${table}`
+    );
+    if (error) {
+      if (isTableNotFoundError(error)) return false;
+      throw new Error(formatPostgrestError(table, error));
+    }
+    Object.assign(rawRow, patch);
+    if (!updatedTables.includes(table)) updatedTables.push(table);
+    return true;
+  };
+
+  // Prefer vehiculos_documentos first, then usuarios
+  for (const docRef of docRefs) {
+    const patch = tryBuildPatchForRow(docRef.rawRow);
+    await applyPatchToRow(
+      VEHICLE_DOCS_TABLE,
+      docRef.filterColumn,
+      docRef.filterValue,
+      docRef.rawRow,
+      patch
+    );
+  }
+
+  const userPatch = tryBuildPatchForRow(rawUsuario);
+  await applyPatchToRow(USERS_TABLE, idCol, idVal, rawUsuario, userPatch);
+
+  // If no per-photo status column exists yet, persist overall reason/status on rejection
+  // (or update overall approval flag if rejecting/observing) so Supabase always records the decision.
+  let nextEstadoVerificacion = user.estado_verificacion;
+  let nextMotivo = user.motivo_rechazo;
+
+  if (!persistedPerPhoto && status === 'rechazado') {
+    const note = cleanReason
+      ? `${photo.label}: ${cleanReason}`
+      : `${photo.label}: Foto negada / rechazada`;
+    const fallbackGroups = [
+      {
+        candidates: [
+          'motivo_rechazo',
+          'rejection_reason',
+          'razon_rechazo',
+          'observaciones',
+        ],
+        value: note,
+      },
+      {
+        candidates: [
+          'estado_verificacion',
+          'verification_status',
+          'estado_aprobacion',
+          'estado_documentos',
+          'estado_docs',
+          'estado',
+          'status',
+        ],
+        value: 'rechazado',
+      },
+      {
+        candidates: ['verificado', 'verified', 'aprobado', 'is_approved', 'documentos_aprobados'],
+        value: false,
+      },
+    ];
+
+    for (const docRef of docRefs) {
+      const p = pickExistingColumnPatch(docRef.rawRow, fallbackGroups);
+      if (await applyPatchToRow(VEHICLE_DOCS_TABLE, docRef.filterColumn, docRef.filterValue, docRef.rawRow, p)) {
+        nextEstadoVerificacion = 'rechazado';
+        nextMotivo = note;
+      }
+    }
+
+    const up = pickExistingColumnPatch(rawUsuario, fallbackGroups);
+    if (await applyPatchToRow(USERS_TABLE, idCol, idVal, rawUsuario, up)) {
+      nextEstadoVerificacion = 'rechazado';
+      nextMotivo = note;
+    }
+  }
+
+  const updatedGallery = user.documentos_galeria.map((item) => {
+    if (item.fieldKey === photo.fieldKey || item.slotKey === photo.slotKey) {
+      return {
+        ...item,
+        estado: status,
+        motivo_rechazo:
+          status === 'rechazado' ? cleanReason || 'Foto rechazada' : null,
+      };
+    }
+    return item;
+  });
+
+  // If every uploaded KYC photo is approved, keep clear status metadata updated
+  if (
+    status === 'aprobado' &&
+    updatedGallery.length > 0 &&
+    updatedGallery.every((d) => d.estado === 'aprobado')
+  ) {
+    const approveGroups = [
+      {
+        candidates: [
+          'estado_verificacion',
+          'verification_status',
+          'estado_aprobacion',
+          'estado_documentos',
+          'estado_docs',
+        ],
+        value: 'aprobado',
+      },
+      {
+        candidates: ['verificado', 'verified', 'aprobado', 'is_approved', 'documentos_aprobados'],
+        value: true,
+      },
+    ];
+    for (const docRef of docRefs) {
+      const p = pickExistingColumnPatch(docRef.rawRow, approveGroups);
+      await applyPatchToRow(
+        VEHICLE_DOCS_TABLE,
+        docRef.filterColumn,
+        docRef.filterValue,
+        docRef.rawRow,
+        p
+      );
+    }
+    const up = pickExistingColumnPatch(rawUsuario, approveGroups);
+    await applyPatchToRow(USERS_TABLE, idCol, idVal, rawUsuario, up);
+    nextEstadoVerificacion = 'aprobado';
+    nextMotivo = null;
+  }
+
+  return {
+    updatedTables,
+    persistedPerPhoto,
+    updatedUserPatch: {
+      documentos_galeria: updatedGallery,
+      estado_verificacion: nextEstadoVerificacion,
+      motivo_rechazo: nextMotivo,
+      raw_usuario: { ...rawUsuario },
+      raw_vehiculo_doc: docRefs[0]?.rawRow ? { ...docRefs[0].rawRow } : user.raw_vehiculo_doc,
+    },
+  };
 }
 
 export async function sendTeamPasswordResetEmail(email: string): Promise<void> {
@@ -2207,6 +2974,9 @@ export const supabaseService = {
   rejectDriverAccount,
   updateTeamMemberRole,
   saveUserAndDocsChanges,
+  updateIndividualDocumentStatus,
+  resolveKycPhotoUrl,
+  extractKycStoragePath,
   sendTeamPasswordResetEmail,
   fetchNotifications,
   sendMoxiNotification,

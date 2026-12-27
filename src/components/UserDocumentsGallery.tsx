@@ -13,8 +13,15 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import {
+  extractKycStoragePath,
+  resolveKycPhotoUrl,
+  updateIndividualDocumentStatus,
+} from '../lib/moxiService';
 import type {
   DocumentPhotoCategory,
+  DocumentPhotoStatus,
+  KycDocumentSlotKey,
   MoxiUser,
   UserDocumentPhoto,
 } from '../types/moxi';
@@ -27,13 +34,19 @@ export const PRESET_REJECTION_REASONS = [
   'Selfie o documento de identidad borroso / incompleto',
 ];
 
-interface GalleryCard {
+export interface GalleryCard {
   id: string;
+  fieldKey: string;
+  sourceTable: string;
   category: DocumentPhotoCategory;
+  slotKey: KycDocumentSlotKey;
   categoryLabel: string;
   title: string;
   subtitle: string;
   url: string | null;
+  rawPath: string | null;
+  estado: DocumentPhotoStatus;
+  motivo_rechazo?: string | null;
   fieldHint?: string;
 }
 
@@ -42,6 +55,7 @@ interface UserDocumentsGalleryProps {
   showMissingDriverSlots?: boolean;
   onApprove?: () => Promise<void> | void;
   onRejectWithReason?: (reason: string) => Promise<void> | void;
+  onUserPatched?: (userId: string, patch: Partial<MoxiUser>) => void;
   actionLoading?: 'approve' | 'reject' | null;
   columnsClassName?: string;
 }
@@ -56,62 +70,149 @@ const CATEGORY_LABELS: Record<DocumentPhotoCategory, string> = {
   otro: 'Documento Adicional',
 };
 
+const SLOT_ORDER: Record<KycDocumentSlotKey, number> = {
+  selfie: 0,
+  cedula_frente: 1,
+  cedula_reverso: 2,
+  licencia_frente: 3,
+  licencia_reverso: 4,
+  tarjeta_propiedad: 5,
+  soat: 6,
+  vehiculo: 7,
+  avatar: 8,
+  otro: 9,
+};
+
+const REQUIRED_KYC_SLOTS: Array<{
+  slotKey: KycDocumentSlotKey;
+  category: DocumentPhotoCategory;
+  title: string;
+  subtitle: string;
+}> = [
+  {
+    slotKey: 'selfie',
+    category: 'perfil',
+    title: 'Selfie de verificación',
+    subtitle: 'Identidad facial registrada',
+  },
+  {
+    slotKey: 'cedula_frente',
+    category: 'identidad',
+    title: 'Cédula / Documento (Frente)',
+    subtitle: 'Anverso del documento oficial',
+  },
+  {
+    slotKey: 'cedula_reverso',
+    category: 'identidad',
+    title: 'Cédula / Documento (Respaldo)',
+    subtitle: 'Reverso y código de verificación',
+  },
+  {
+    slotKey: 'licencia_frente',
+    category: 'licencia',
+    title: 'Licencia de conducción (Frente)',
+    subtitle: 'Categoría y vigencia',
+  },
+  {
+    slotKey: 'licencia_reverso',
+    category: 'licencia',
+    title: 'Licencia de conducción (Respaldo)',
+    subtitle: 'Restricciones al respaldo',
+  },
+  {
+    slotKey: 'tarjeta_propiedad',
+    category: 'tarjeta_propiedad',
+    title: 'Tarjeta de propiedad / Matrícula',
+    subtitle: 'Datos del vehículo y propietario',
+  },
+  {
+    slotKey: 'soat',
+    category: 'soat',
+    title: 'Póliza SOAT / Seguro',
+    subtitle: 'Vigencia y cobertura',
+  },
+  {
+    slotKey: 'vehiculo',
+    category: 'vehiculo',
+    title: 'Foto del vehículo / moto y placa',
+    subtitle: 'Vista exterior y placa visible',
+  },
+];
+
 export function buildUserGalleryCards(
   user: MoxiUser,
   showMissingDriverSlots: boolean
 ): GalleryCard[] {
   const cards: GalleryCard[] = [];
-  const seenUrls = new Set<string>();
+  const seenPaths = new Set<string>();
+
+  const defaultStatus: DocumentPhotoStatus =
+    user.estado_verificacion === 'aprobado'
+      ? 'aprobado'
+      : user.estado_verificacion === 'rechazado'
+      ? 'rechazado'
+      : 'pendiente';
 
   const pushPhoto = (photo: UserDocumentPhoto) => {
-    const clean = photo.url.trim();
-    if (!clean || seenUrls.has(clean)) return;
-    seenUrls.add(clean);
+    const rawKey = (photo.rawPath || photo.url).trim();
+    if (!rawKey || seenPaths.has(rawKey)) return;
+    seenPaths.add(rawKey);
     cards.push({
       id: photo.id,
+      fieldKey: photo.fieldKey,
+      sourceTable: photo.sourceTable,
       category: photo.category,
+      slotKey: photo.slotKey,
       categoryLabel: CATEGORY_LABELS[photo.category],
       title: photo.label,
       subtitle: photo.subtitle,
-      url: clean,
+      url: photo.url.trim(),
+      rawPath: rawKey,
+      estado: photo.estado || defaultStatus,
+      motivo_rechazo: photo.motivo_rechazo ?? null,
       fieldHint: `${photo.sourceTable}.${photo.fieldKey}`,
     });
   };
 
   user.documentos_galeria.forEach(pushPhoto);
 
-  // Fallback check on explicit typed fields in case any were populated directly
+  // Explicit typed field fallbacks (in case populated directly via edit/migration)
   const explicitFallbacks: Array<{
     url: string | null;
     category: DocumentPhotoCategory;
+    slotKey: KycDocumentSlotKey;
     title: string;
     subtitle: string;
     fieldKey: string;
   }> = [
     {
-      url: user.avatar_url,
-      category: 'perfil',
-      title: 'Foto de perfil',
-      subtitle: 'Imagen principal de la cuenta',
-      fieldKey: 'avatar_url',
-    },
-    {
       url: user.selfie_url,
       category: 'perfil',
+      slotKey: 'selfie',
       title: 'Selfie de verificación',
       subtitle: 'Identidad facial registrada',
       fieldKey: 'selfie_url',
     },
     {
-      url: user.vehiculo_url,
-      category: 'vehiculo',
-      title: 'Foto del vehículo / moto y placa',
-      subtitle: 'Vista exterior y matrícula',
-      fieldKey: 'vehiculo_url',
+      url: user.cedula_url,
+      category: 'identidad',
+      slotKey: 'cedula_frente',
+      title: 'Cédula / Documento (Frente)',
+      subtitle: 'Anverso del documento oficial',
+      fieldKey: 'cedula_url',
+    },
+    {
+      url: user.cedula_reverso_url,
+      category: 'identidad',
+      slotKey: 'cedula_reverso',
+      title: 'Cédula / Documento (Respaldo)',
+      subtitle: 'Reverso y código de verificación',
+      fieldKey: 'cedula_reverso_url',
     },
     {
       url: user.licencia_url,
       category: 'licencia',
+      slotKey: 'licencia_frente',
       title: 'Licencia de conducción (Frente)',
       subtitle: 'Categoría y vigencia',
       fieldKey: 'licencia_url',
@@ -119,6 +220,7 @@ export function buildUserGalleryCards(
     {
       url: user.licencia_reverso_url,
       category: 'licencia',
+      slotKey: 'licencia_reverso',
       title: 'Licencia de conducción (Respaldo)',
       subtitle: 'Restricciones al respaldo',
       fieldKey: 'licencia_reverso_url',
@@ -126,6 +228,7 @@ export function buildUserGalleryCards(
     {
       url: user.tarjeta_propiedad_url,
       category: 'tarjeta_propiedad',
+      slotKey: 'tarjeta_propiedad',
       title: 'Tarjeta de propiedad / Matrícula',
       subtitle: 'Datos del vehículo y propietario',
       fieldKey: 'tarjeta_propiedad_url',
@@ -133,112 +236,81 @@ export function buildUserGalleryCards(
     {
       url: user.soat_url,
       category: 'soat',
+      slotKey: 'soat',
       title: 'Póliza SOAT / Seguro',
       subtitle: 'Vigencia y cobertura',
       fieldKey: 'soat_url',
     },
     {
-      url: user.cedula_url,
-      category: 'identidad',
-      title: 'Cédula / Documento de identidad',
-      subtitle: 'Documento oficial del usuario',
-      fieldKey: 'cedula_url',
+      url: user.vehiculo_url,
+      category: 'vehiculo',
+      slotKey: 'vehiculo',
+      title: 'Foto del vehículo / moto y placa',
+      subtitle: 'Vista exterior y matrícula',
+      fieldKey: 'vehiculo_url',
+    },
+    {
+      url: user.avatar_url,
+      category: 'perfil',
+      slotKey: 'avatar',
+      title: 'Foto de perfil',
+      subtitle: 'Imagen principal de la cuenta',
+      fieldKey: 'avatar_url',
     },
   ];
 
   for (const item of explicitFallbacks) {
-    if (item.url && !seenUrls.has(item.url.trim())) {
-      seenUrls.add(item.url.trim());
-      cards.push({
-        id: `explicit-${item.fieldKey}`,
-        category: item.category,
-        categoryLabel: CATEGORY_LABELS[item.category],
-        title: item.title,
-        subtitle: item.subtitle,
-        url: item.url.trim(),
-        fieldHint: item.fieldKey,
-      });
+    if (!item.url) continue;
+    const trimmed = item.url.trim();
+    if (!trimmed || seenPaths.has(trimmed)) continue;
+    // Skip duplicate if another photo already fills this exact slot with identical filename
+    if (cards.some((c) => c.slotKey === item.slotKey && c.url === trimmed)) {
+      continue;
     }
+    seenPaths.add(trimmed);
+    cards.push({
+      id: `explicit-${item.fieldKey}`,
+      fieldKey: item.fieldKey,
+      sourceTable: user.has_vehiculo_doc ? 'vehiculos_documentos' : 'usuarios',
+      category: item.category,
+      slotKey: item.slotKey,
+      categoryLabel: CATEGORY_LABELS[item.category],
+      title: item.title,
+      subtitle: item.subtitle,
+      url: trimmed,
+      rawPath: trimmed,
+      estado: defaultStatus,
+      motivo_rechazo: null,
+      fieldHint: item.fieldKey,
+    });
   }
 
-  // Ensure key verification placeholders appear when reviewing a driver (or requested)
+  // Ensure every KYC document slot is displayed clearly when reviewing a driver expediente
   if (showMissingDriverSlots) {
-    const hasCategory = (cat: DocumentPhotoCategory) =>
-      cards.some((c) => c.category === cat);
+    const hasSlot = (slotKey: KycDocumentSlotKey) =>
+      cards.some((c) => c.slotKey === slotKey);
 
-    if (!hasCategory('perfil')) {
-      cards.push({
-        id: 'missing-perfil',
-        category: 'perfil',
-        categoryLabel: CATEGORY_LABELS.perfil,
-        title: 'Foto de perfil / Selfie de verificación',
-        subtitle: 'Identidad facial registrada',
-        url: null,
-      });
-    }
-    if (!hasCategory('vehiculo')) {
-      cards.push({
-        id: 'missing-vehiculo',
-        category: 'vehiculo',
-        categoryLabel: CATEGORY_LABELS.vehiculo,
-        title: 'Foto del vehículo / moto y placa',
-        subtitle: 'Vista exterior y placa visible',
-        url: null,
-      });
-    }
-    if (!hasCategory('licencia')) {
-      cards.push({
-        id: 'missing-licencia',
-        category: 'licencia',
-        categoryLabel: CATEGORY_LABELS.licencia,
-        title: 'Licencia de conducción (Frente y respaldo)',
-        subtitle: 'Categoría vigente y respaldo',
-        url: null,
-      });
-    }
-    if (!hasCategory('tarjeta_propiedad')) {
-      cards.push({
-        id: 'missing-tarjeta',
-        category: 'tarjeta_propiedad',
-        categoryLabel: CATEGORY_LABELS.tarjeta_propiedad,
-        title: 'Tarjeta de propiedad / Matrícula',
-        subtitle: 'Datos del vehículo y propietario',
-        url: null,
-      });
-    }
-    if (!hasCategory('soat')) {
-      cards.push({
-        id: 'missing-soat',
-        category: 'soat',
-        categoryLabel: CATEGORY_LABELS.soat,
-        title: 'Póliza SOAT / Seguro',
-        subtitle: 'Vigencia y placa verificable',
-        url: null,
-      });
-    }
-    if (!hasCategory('identidad')) {
-      cards.push({
-        id: 'missing-identidad',
-        category: 'identidad',
-        categoryLabel: CATEGORY_LABELS.identidad,
-        title: 'Cédula / Documento de identidad',
-        subtitle: 'Documento oficial del titular',
-        url: null,
-      });
+    for (const slot of REQUIRED_KYC_SLOTS) {
+      if (!hasSlot(slot.slotKey)) {
+        cards.push({
+          id: `missing-${slot.slotKey}`,
+          fieldKey: slot.slotKey,
+          sourceTable: 'kyc-documentos',
+          category: slot.category,
+          slotKey: slot.slotKey,
+          categoryLabel: CATEGORY_LABELS[slot.category],
+          title: slot.title,
+          subtitle: slot.subtitle,
+          url: null,
+          rawPath: null,
+          estado: 'pendiente',
+          motivo_rechazo: null,
+        });
+      }
     }
   }
 
-  const order: Record<DocumentPhotoCategory, number> = {
-    perfil: 0,
-    vehiculo: 1,
-    licencia: 2,
-    tarjeta_propiedad: 3,
-    soat: 4,
-    identidad: 5,
-    otro: 6,
-  };
-
-  return cards.sort((a, b) => order[a.category] - order[b.category]);
+  return cards.sort((a, b) => SLOT_ORDER[a.slotKey] - SLOT_ORDER[b.slotKey]);
 }
 
 export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
@@ -246,26 +318,120 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
   showMissingDriverSlots = false,
   onApprove,
   onRejectWithReason,
+  onUserPatched,
   actionLoading = null,
   columnsClassName = 'grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3',
 }) => {
+  const [resolvedUrls, setResolvedUrls] = useState<Record<string, string>>({});
+  const [signingIds, setSigningIds] = useState<Record<string, boolean>>({});
+  const [retriedIds, setRetriedIds] = useState<Record<string, boolean>>({});
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
+
+  const [photoStatuses, setPhotoStatuses] = useState<
+    Record<string, { estado: DocumentPhotoStatus; motivo?: string | null }>
+  >({});
+  const [photoActionLoading, setPhotoActionLoading] = useState<string | null>(null);
+  const [cardRejectOpenId, setCardRejectOpenId] = useState<string | null>(null);
+  const [cardRejectReason, setCardRejectReason] = useState('');
+  const [photoFeedback, setPhotoFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [zoom, setZoom] = useState(1);
   const [rotation, setRotation] = useState(0);
   const [lightboxRejectOpen, setLightboxRejectOpen] = useState(false);
   const [lightboxReason, setLightboxReason] = useState('');
 
-  const cards = useMemo(
+  const rawCards = useMemo(
     () => buildUserGalleryCards(user, showMissingDriverSlots),
     [user, showMissingDriverSlots]
+  );
+
+  // Reset transient state when switching user
+  useEffect(() => {
+    setLightboxIndex(null);
+    setLightboxRejectOpen(false);
+    setLightboxReason('');
+    setCardRejectOpenId(null);
+    setCardRejectReason('');
+    setPhotoFeedback(null);
+    setZoom(1);
+    setRotation(0);
+    setPhotoStatuses({});
+    setRetriedIds({});
+    setBrokenImages({});
+  }, [user.id]);
+
+  // Sign any internal kyc-documentos storage paths automatically when opening expediente
+  useEffect(() => {
+    let active = true;
+    const toSign = rawCards.filter((card) => {
+      const candidate = card.rawPath || card.url || '';
+      if (!candidate) return false;
+      if (/^data:image\//i.test(candidate)) return false;
+      return Boolean(extractKycStoragePath(candidate));
+    });
+
+    if (toSign.length === 0) return;
+
+    const pendingFlags: Record<string, boolean> = {};
+    toSign.forEach((c) => {
+      pendingFlags[c.id] = true;
+    });
+    setSigningIds((prev) => ({ ...prev, ...pendingFlags }));
+
+    void Promise.allSettled(
+      toSign.map(async (card) => {
+        const candidate = card.rawPath || card.url || '';
+        const res = await resolveKycPhotoUrl(candidate);
+        if (!active) return;
+        if (res.url) {
+          setResolvedUrls((prev) => ({ ...prev, [card.id]: res.url }));
+          setBrokenImages((prev) => {
+            const next = { ...prev };
+            delete next[`${user.id}-${card.id}`];
+            return next;
+          });
+        }
+      })
+    ).finally(() => {
+      if (!active) return;
+      setSigningIds((prev) => {
+        const next = { ...prev };
+        toSign.forEach((c) => {
+          delete next[c.id];
+        });
+        return next;
+      });
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [rawCards, user.id]);
+
+  const cards = useMemo(
+    () =>
+      rawCards.map((card) => {
+        const displayUrl = resolvedUrls[card.id] || card.url;
+        const localStatus = photoStatuses[card.id];
+        return {
+          ...card,
+          displayUrl,
+          estado: localStatus?.estado ?? card.estado,
+          motivo_rechazo: localStatus?.motivo ?? card.motivo_rechazo,
+        };
+      }),
+    [rawCards, resolvedUrls, photoStatuses]
   );
 
   const availablePhotos = useMemo(
     () =>
       cards.filter((c) => {
-        const cacheKey = `${user.id}-${c.id}-${c.url || ''}`;
-        return Boolean(c.url) && !brokenImages[cacheKey];
+        const cacheKey = `${user.id}-${c.id}`;
+        return Boolean(c.displayUrl) && !brokenImages[cacheKey];
       }),
     [cards, user.id, brokenImages]
   );
@@ -276,14 +442,6 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
       : null;
 
   useEffect(() => {
-    setLightboxIndex(null);
-    setLightboxRejectOpen(false);
-    setLightboxReason('');
-    setZoom(1);
-    setRotation(0);
-  }, [user.id]);
-
-  useEffect(() => {
     if (lightboxIndex === null) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -291,12 +449,14 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
       } else if (e.key === 'ArrowRight' && availablePhotos.length > 1) {
         setZoom(1);
         setRotation(0);
+        setLightboxRejectOpen(false);
         setLightboxIndex((prev) =>
           prev === null ? 0 : (prev + 1) % availablePhotos.length
         );
       } else if (e.key === 'ArrowLeft' && availablePhotos.length > 1) {
         setZoom(1);
         setRotation(0);
+        setLightboxRejectOpen(false);
         setLightboxIndex((prev) =>
           prev === null
             ? 0
@@ -308,28 +468,149 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [lightboxIndex, availablePhotos.length]);
 
+  const handleImageError = async (card: (typeof cards)[number]) => {
+    const cacheKey = `${user.id}-${card.id}`;
+    const candidate = card.rawPath || card.url || '';
+    if (!retriedIds[cacheKey] && candidate && !/^data:image\//i.test(candidate)) {
+      setRetriedIds((prev) => ({ ...prev, [cacheKey]: true }));
+      setSigningIds((prev) => ({ ...prev, [card.id]: true }));
+      try {
+        const res = await resolveKycPhotoUrl(candidate, { forceSign: true });
+        if (res.url && res.url !== card.displayUrl) {
+          setResolvedUrls((prev) => ({ ...prev, [card.id]: res.url }));
+          return;
+        }
+      } finally {
+        setSigningIds((prev) => {
+          const next = { ...prev };
+          delete next[card.id];
+          return next;
+        });
+      }
+    }
+    setBrokenImages((prev) => ({ ...prev, [cacheKey]: true }));
+  };
+
   const openLightbox = (cardId: string) => {
     const idx = availablePhotos.findIndex((p) => p.id === cardId);
     if (idx === -1) return;
     setZoom(1);
     setRotation(0);
     setLightboxRejectOpen(false);
+    setLightboxReason('');
     setLightboxIndex(idx);
+  };
+
+  const handleIndividualPhotoDecision = async (
+    card: (typeof cards)[number],
+    status: DocumentPhotoStatus,
+    reason?: string
+  ) => {
+    setPhotoFeedback(null);
+    setPhotoActionLoading(`${card.id}:${status}`);
+    try {
+      const result = await updateIndividualDocumentStatus(
+        user,
+        {
+          fieldKey: card.fieldKey,
+          slotKey: card.slotKey,
+          label: card.title,
+          sourceTable: card.sourceTable,
+        },
+        status,
+        reason
+      );
+
+      setPhotoStatuses((prev) => ({
+        ...prev,
+        [card.id]: {
+          estado: status,
+          motivo: status === 'rechazado' ? (reason || '').trim() || 'Foto rechazada' : null,
+        },
+      }));
+
+      if (onUserPatched) {
+        onUserPatched(user.id, result.updatedUserPatch);
+      }
+
+      setCardRejectOpenId(null);
+      setCardRejectReason('');
+      setLightboxRejectOpen(false);
+      setLightboxReason('');
+
+      const tablesText =
+        result.updatedTables.length > 0
+          ? ` Guardado en ${result.updatedTables.join(' y ')}.`
+          : '';
+      setPhotoFeedback({
+        type: 'success',
+        text:
+          status === 'aprobado'
+            ? `Foto "${card.title}" aprobada.${tablesText}`
+            : `Foto "${card.title}" negada / rechazada.${tablesText}`,
+      });
+    } catch (err) {
+      setPhotoFeedback({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? `No se pudo actualizar "${card.title}": ${err.message}`
+            : 'Error al actualizar el estado de la foto.',
+      });
+    } finally {
+      setPhotoActionLoading(null);
+    }
+  };
+
+  const handleLightboxApprove = async () => {
+    if (!activeLightboxPhoto) return;
+    if (activeLightboxPhoto.rawPath) {
+      await handleIndividualPhotoDecision(activeLightboxPhoto, 'aprobado');
+      return;
+    }
+    if (onApprove) {
+      await onApprove();
+      setLightboxIndex(null);
+    }
   };
 
   const handleLightboxRejectSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!onRejectWithReason || !lightboxReason.trim()) return;
-    await onRejectWithReason(lightboxReason.trim());
-    setLightboxRejectOpen(false);
-    setLightboxReason('');
-    setLightboxIndex(null);
+    if (!activeLightboxPhoto || !lightboxReason.trim()) return;
+    if (activeLightboxPhoto.rawPath) {
+      await handleIndividualPhotoDecision(
+        activeLightboxPhoto,
+        'rechazado',
+        lightboxReason.trim()
+      );
+      return;
+    }
+    if (onRejectWithReason) {
+      await onRejectWithReason(lightboxReason.trim());
+      setLightboxRejectOpen(false);
+      setLightboxReason('');
+      setLightboxIndex(null);
+    }
   };
 
-  const handleLightboxApprove = async () => {
-    if (!onApprove) return;
-    await onApprove();
-    setLightboxIndex(null);
+  const getStatusStyle = (estado: DocumentPhotoStatus) => {
+    if (estado === 'aprobado') {
+      return {
+        label: 'Aprobada',
+        className:
+          'border-emerald-500/35 bg-emerald-500/15 text-emerald-300',
+      };
+    }
+    if (estado === 'rechazado') {
+      return {
+        label: 'Negada',
+        className: 'border-red-500/35 bg-red-500/15 text-red-300',
+      };
+    }
+    return {
+      label: 'Pendiente',
+      className: 'border-[#FACC15]/30 bg-[#FACC15]/10 text-[#FACC15]',
+    };
   };
 
   if (cards.length === 0) {
@@ -340,33 +621,80 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
           Sin fotografías ni documentos cargados
         </p>
         <p className="mt-1 max-w-md text-xs text-[#94A3B8]">
-          Este usuario no tiene enlaces de imagen registrados en la tabla{' '}
-          <span className="font-mono text-[#CBD5E1]">usuarios</span> ni en
-          tablas de documentos asociadas.
+          Este usuario no tiene archivos registrados en{' '}
+          <span className="font-mono text-[#CBD5E1]">usuarios</span>,{' '}
+          <span className="font-mono text-[#CBD5E1]">vehiculos_documentos</span>{' '}
+          ni rutas en <span className="font-mono text-[#CBD5E1]">kyc-documentos</span>.
         </p>
       </div>
     );
   }
 
   return (
-    <>
+    <div className="space-y-4">
+      {photoFeedback && (
+        <div
+          role="status"
+          className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-2.5 text-xs ${
+            photoFeedback.type === 'success'
+              ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200'
+              : 'border-red-500/35 bg-red-500/10 text-red-200'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {photoFeedback.type === 'success' ? (
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+            ) : (
+              <XCircle className="h-4 w-4 shrink-0 text-red-400" />
+            )}
+            <span>{photoFeedback.text}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setPhotoFeedback(null)}
+            className="underline opacity-75 hover:opacity-100 cursor-pointer"
+          >
+            Ocultar
+          </button>
+        </div>
+      )}
+
       <div className={`grid ${columnsClassName}`}>
         {cards.map((card) => {
-          const cacheKey = `${user.id}-${card.id}-${card.url || ''}`;
+          const cacheKey = `${user.id}-${card.id}`;
+          const isSigning = Boolean(signingIds[card.id]);
           const isMissingOrBroken =
-            !card.url || Boolean(brokenImages[cacheKey]);
+            !card.displayUrl || Boolean(brokenImages[cacheKey]);
+          const statusStyle = getStatusStyle(card.estado);
+          const isApprovingThis = photoActionLoading === `${card.id}:aprobado`;
+          const isRejectingThis = photoActionLoading === `${card.id}:rechazado`;
+          const isRejectFormOpen = cardRejectOpenId === card.id;
 
           return (
             <div
               key={card.id}
-              className="flex flex-col overflow-hidden rounded-xl border border-white/10 bg-[#0B1120]"
+              className={`flex flex-col overflow-hidden rounded-xl border bg-[#0B1120] transition ${
+                card.estado === 'aprobado'
+                  ? 'border-emerald-500/30'
+                  : card.estado === 'rechazado'
+                  ? 'border-red-500/35'
+                  : 'border-white/10'
+              }`}
             >
+              {/* Card Header */}
               <div className="flex items-start justify-between gap-2 border-b border-white/10 px-4 py-3">
                 <div className="min-w-0">
-                  <p className="text-[11px] font-semibold tracking-wide text-[#FACC15] uppercase">
-                    {card.categoryLabel}
-                  </p>
-                  <p className="mt-0.5 text-sm font-semibold text-white truncate">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="text-[10px] font-semibold tracking-wide text-[#FACC15] uppercase">
+                      {card.categoryLabel}
+                    </p>
+                    <span
+                      className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-semibold ${statusStyle.className}`}
+                    >
+                      {statusStyle.label}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-sm font-semibold text-white truncate">
                     {card.title}
                   </p>
                   <p className="text-xs text-[#94A3B8] truncate">
@@ -386,37 +714,143 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
                 )}
               </div>
 
-              <div className="relative h-56 w-full bg-[#090E1A]">
-                {!isMissingOrBroken && card.url ? (
+              {/* Large Preview Canvas */}
+              <div className="relative h-60 w-full bg-[#090E1A]">
+                {isSigning && !card.displayUrl ? (
+                  <div className="flex h-full w-full flex-col items-center justify-center gap-2 text-xs text-[#94A3B8]">
+                    <Loader2 className="h-6 w-6 animate-spin text-[#FACC15]" />
+                    <span>Cargando foto desde kyc-documentos...</span>
+                  </div>
+                ) : !isMissingOrBroken && card.displayUrl ? (
                   <button
                     type="button"
                     onClick={() => openLightbox(card.id)}
                     className="group relative h-full w-full cursor-zoom-in overflow-hidden"
                   >
                     <img
-                      src={card.url}
+                      src={card.displayUrl}
                       alt={`${card.title} de ${user.nombre}`}
                       referrerPolicy="no-referrer"
-                      onError={() =>
-                        setBrokenImages((prev) => ({
-                          ...prev,
-                          [cacheKey]: true,
-                        }))
-                      }
+                      onError={() => void handleImageError(card)}
                       className="h-full w-full object-contain transition-transform duration-200 group-hover:scale-[1.03]"
                     />
+                    {isSigning && (
+                      <div className="absolute right-2.5 top-2.5 rounded-lg bg-[#0B1120]/80 p-1.5">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-[#FACC15]" />
+                      </div>
+                    )}
                   </button>
                 ) : (
                   <div className="flex h-full w-full flex-col items-center justify-center px-5 text-center">
                     <ImageOff className="h-7 w-7 text-[#475569]" />
                     <p className="mt-2 text-xs font-medium text-[#94A3B8]">
-                      {card.url
-                        ? 'No se pudo cargar la imagen del documento'
+                      {card.rawPath
+                        ? 'No se pudo cargar la imagen desde Storage'
                         : 'Archivo no adjuntado aún'}
                     </p>
+                    {card.rawPath && (
+                      <p className="mt-1 max-w-full truncate font-mono text-[10px] text-[#64748B]">
+                        {card.rawPath}
+                      </p>
+                    )}
                   </div>
                 )}
               </div>
+
+              {/* Per-Photo Rejection Note */}
+              {card.estado === 'rechazado' && card.motivo_rechazo && (
+                <div className="border-t border-red-500/25 bg-red-500/10 px-3.5 py-2 text-[11px] text-red-200">
+                  Motivo: <span className="font-medium">{card.motivo_rechazo}</span>
+                </div>
+              )}
+
+              {/* Per-Photo Approve / Deny Controls */}
+              {card.rawPath && (
+                <div className="border-t border-white/[0.08] bg-[#101829] px-3 py-2.5 space-y-2">
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      disabled={photoActionLoading !== null}
+                      onClick={() =>
+                        void handleIndividualPhotoDecision(card, 'aprobado')
+                      }
+                      className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition cursor-pointer disabled:opacity-50 ${
+                        card.estado === 'aprobado'
+                          ? 'bg-emerald-500 text-[#0B1120]'
+                          : 'border border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+                      }`}
+                    >
+                      {isApprovingThis ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                      )}
+                      Aprobar foto
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={photoActionLoading !== null}
+                      onClick={() => {
+                        setCardRejectOpenId((prev) =>
+                          prev === card.id ? null : card.id
+                        );
+                        setCardRejectReason(card.motivo_rechazo || '');
+                      }}
+                      className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition cursor-pointer disabled:opacity-50 ${
+                        card.estado === 'rechazado'
+                          ? 'bg-red-500 text-white'
+                          : 'border border-red-500/40 bg-red-500/10 text-red-300 hover:bg-red-500/20'
+                      }`}
+                    >
+                      {isRejectingThis ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <XCircle className="h-3.5 w-3.5" />
+                      )}
+                      Negar foto
+                    </button>
+                  </div>
+
+                  {isRejectFormOpen && (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void handleIndividualPhotoDecision(
+                          card,
+                          'rechazado',
+                          cardRejectReason.trim() || 'Foto ilegible o incorrecta'
+                        );
+                      }}
+                      className="space-y-2 rounded-lg border border-red-500/30 bg-[#0B1120] p-2.5"
+                    >
+                      <input
+                        type="text"
+                        value={cardRejectReason}
+                        onChange={(e) => setCardRejectReason(e.target.value)}
+                        placeholder="Motivo para negar / rechazar esta foto..."
+                        className="w-full rounded-md border border-white/10 bg-[#151E32] px-2.5 py-1.5 text-xs text-white placeholder-[#64748B] outline-none focus:border-red-400"
+                      />
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setCardRejectOpenId(null)}
+                          className="text-[11px] text-[#94A3B8] hover:text-white cursor-pointer"
+                        >
+                          Cancelar
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={photoActionLoading !== null}
+                          className="rounded-md bg-red-500 px-3 py-1 text-[11px] font-semibold text-white hover:bg-red-600 cursor-pointer disabled:opacity-50"
+                        >
+                          Confirmar rechazo
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </div>
+              )}
 
               {card.fieldHint && (
                 <div className="border-t border-white/[0.06] bg-[#0D1424] px-3.5 py-1.5 text-[10px] font-mono text-[#64748B] truncate">
@@ -428,7 +862,7 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
         })}
       </div>
 
-      {/* Full-Screen Zoomable Lightbox with Direct Approve / Reject Actions */}
+      {/* Full-Screen Zoomable Lightbox with Per-Photo Approve / Deny Actions */}
       {activeLightboxPhoto && lightboxIndex !== null && (
         <div
           role="dialog"
@@ -439,10 +873,19 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
           {/* Top Bar */}
           <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/10 bg-[#151E32] px-6 py-4">
             <div className="min-w-0">
-              <p className="text-[11px] font-semibold uppercase tracking-wide text-[#FACC15]">
-                {activeLightboxPhoto.categoryLabel} · Foto {lightboxIndex + 1}{' '}
-                de {availablePhotos.length}
-              </p>
+              <div className="flex items-center gap-2">
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-[#FACC15]">
+                  {activeLightboxPhoto.categoryLabel} · Foto {lightboxIndex + 1}{' '}
+                  de {availablePhotos.length}
+                </p>
+                <span
+                  className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
+                    getStatusStyle(activeLightboxPhoto.estado).className
+                  }`}
+                >
+                  {getStatusStyle(activeLightboxPhoto.estado).label}
+                </span>
+              </div>
               <h4 className="text-base font-bold text-white truncate">
                 {activeLightboxPhoto.title} — {user.nombre}
               </h4>
@@ -455,33 +898,30 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              {onRejectWithReason && (
-                <button
-                  type="button"
-                  onClick={() => setLightboxRejectOpen((prev) => !prev)}
-                  disabled={actionLoading !== null}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-1.5 text-xs font-semibold text-red-300 transition hover:bg-red-500/20 disabled:opacity-50 cursor-pointer whitespace-nowrap"
-                >
-                  <XCircle className="h-3.5 w-3.5" />
-                  Rechazar
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => setLightboxRejectOpen((prev) => !prev)}
+                disabled={photoActionLoading !== null || actionLoading !== null}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-1.5 text-xs font-semibold text-red-300 transition hover:bg-red-500/20 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+              >
+                <XCircle className="h-3.5 w-3.5" />
+                Negar / Rechazar foto
+              </button>
 
-              {onApprove && (
-                <button
-                  type="button"
-                  onClick={() => void handleLightboxApprove()}
-                  disabled={actionLoading !== null}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-[#0B1120] transition hover:bg-emerald-400 disabled:opacity-50 cursor-pointer whitespace-nowrap"
-                >
-                  {actionLoading === 'approve' ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <CheckCircle2 className="h-3.5 w-3.5" />
-                  )}
-                  Aprobar
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => void handleLightboxApprove()}
+                disabled={photoActionLoading !== null || actionLoading !== null}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-[#0B1120] transition hover:bg-emerald-400 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+              >
+                {photoActionLoading === `${activeLightboxPhoto.id}:aprobado` ||
+                actionLoading === 'approve' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                )}
+                Aprobar foto
+              </button>
 
               <div className="mx-1 h-5 w-px bg-white/10" />
 
@@ -525,7 +965,7 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
           </div>
 
           {/* Inline Reject Form inside Lightbox */}
-          {lightboxRejectOpen && onRejectWithReason && (
+          {lightboxRejectOpen && (
             <form
               onSubmit={(e) => void handleLightboxRejectSubmit(e)}
               className="border-b border-red-500/30 bg-[#151E32] px-6 py-4 space-y-3"
@@ -548,15 +988,20 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
                   required
                   value={lightboxReason}
                   onChange={(e) => setLightboxReason(e.target.value)}
-                  placeholder="Escribe el motivo del rechazo para este documento..."
+                  placeholder="Escribe el motivo del rechazo para esta foto..."
                   className="flex-1 min-w-[260px] rounded-lg border border-white/10 bg-[#0B1120] px-3.5 py-2 text-sm text-white placeholder-[#64748B] outline-none focus:border-red-400"
                 />
                 <button
                   type="submit"
-                  disabled={actionLoading === 'reject' || !lightboxReason.trim()}
+                  disabled={
+                    photoActionLoading !== null ||
+                    actionLoading === 'reject' ||
+                    !lightboxReason.trim()
+                  }
                   className="inline-flex items-center gap-2 rounded-lg bg-red-500 px-4 py-2 text-xs font-semibold text-white hover:bg-red-600 disabled:opacity-50 cursor-pointer"
                 >
-                  {actionLoading === 'reject' ? (
+                  {photoActionLoading === `${activeLightboxPhoto.id}:rechazado` ||
+                  actionLoading === 'reject' ? (
                     <>
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                       Rechazando...
@@ -578,6 +1023,7 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
                 onClick={() => {
                   setZoom(1);
                   setRotation(0);
+                  setLightboxRejectOpen(false);
                   setLightboxIndex(
                     (lightboxIndex - 1 + availablePhotos.length) %
                       availablePhotos.length
@@ -589,9 +1035,9 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
               </button>
             )}
 
-            {activeLightboxPhoto.url && (
+            {activeLightboxPhoto.displayUrl && (
               <img
-                src={activeLightboxPhoto.url}
+                src={activeLightboxPhoto.displayUrl}
                 alt={activeLightboxPhoto.title}
                 referrerPolicy="no-referrer"
                 style={{
@@ -609,6 +1055,7 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
                 onClick={() => {
                   setZoom(1);
                   setRotation(0);
+                  setLightboxRejectOpen(false);
                   setLightboxIndex((lightboxIndex + 1) % availablePhotos.length);
                 }}
                 className="fixed right-5 top-1/2 z-10 -translate-y-1/2 rounded-xl border border-white/15 bg-[#151E32]/90 p-3 text-white shadow-xl hover:border-[#FACC15] hover:text-[#FACC15] cursor-pointer"
@@ -628,6 +1075,7 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
                   onClick={() => {
                     setZoom(1);
                     setRotation(0);
+                    setLightboxRejectOpen(false);
                     setLightboxIndex(idx);
                   }}
                   className={`flex shrink-0 items-center gap-2.5 rounded-lg border px-2.5 py-1.5 text-left transition cursor-pointer ${
@@ -636,9 +1084,9 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
                       : 'border-white/10 bg-[#0B1120] hover:border-white/25'
                   }`}
                 >
-                  {photo.url && (
+                  {photo.displayUrl && (
                     <img
-                      src={photo.url}
+                      src={photo.displayUrl}
                       alt={photo.title}
                       referrerPolicy="no-referrer"
                       className="h-9 w-12 rounded object-cover bg-[#090E1A]"
@@ -649,7 +1097,7 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
                       {photo.title}
                     </p>
                     <p className="text-[10px] text-[#94A3B8] truncate">
-                      {photo.categoryLabel}
+                      {getStatusStyle(photo.estado).label} · {photo.categoryLabel}
                     </p>
                   </div>
                 </button>
@@ -658,6 +1106,6 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
           )}
         </div>
       )}
-    </>
+    </div>
   );
 };

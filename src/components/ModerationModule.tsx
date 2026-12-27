@@ -30,6 +30,7 @@ import {
   formatRoleLabel,
   getTrustTier,
   isTeamRole,
+  isUserDriverCandidate,
   type MoxiUser,
   type TrustTier,
   type UserDetailsUpdatePayload,
@@ -86,11 +87,18 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
     return counts;
   }, [users]);
 
+  const driverCandidatesCount = useMemo(
+    () => users.filter(isUserDriverCandidate).length,
+    [users]
+  );
+
   const filteredUsers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return users.filter((u) => {
       if (roleFilter === 'equipo') {
         if (!isTeamRole(u.rol)) return false;
+      } else if (roleFilter === 'conductor') {
+        if (!isUserDriverCandidate(u)) return false;
       } else if (roleFilter !== 'all' && u.rol !== roleFilter) {
         return false;
       }
@@ -414,7 +422,7 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
             {(
               [
                 { id: 'all', label: `Todos (${users.length})` },
-                { id: 'conductor', label: 'Conductores' },
+                { id: 'conductor', label: `Conductores (${driverCandidatesCount})` },
                 { id: 'pasajero', label: 'Pasajeros' },
                 { id: 'equipo', label: 'Equipo' },
               ] as const
@@ -892,14 +900,12 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
                 </h4>
                 <UserDocumentsGallery
                   user={selectedUser}
-                  showMissingDriverSlots={
-                    selectedUser.rol === 'conductor' ||
-                    selectedUser.has_vehiculo_doc
-                  }
+                  showMissingDriverSlots={isUserDriverCandidate(selectedUser)}
                   onApprove={() => handleApproveUser(selectedUser)}
                   onRejectWithReason={(reason) =>
                     handleRejectUser(selectedUser, reason)
                   }
+                  onUserPatched={onUserUpdated}
                   actionLoading={detailActionLoading}
                   columnsClassName="grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3"
                 />
