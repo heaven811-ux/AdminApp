@@ -13,11 +13,36 @@ type RawRow = Record<string, unknown>;
 
 export const PRIMARY_ADMIN_EMAIL = 'heaven811@gmail.com';
 
-const DOCUMENT_TABLE_CANDIDATES = [
+const DEFAULT_USER_TABLE_CANDIDATES = [
+  'usuarios',
+  'profiles',
+  'users',
+  'perfiles',
+  'conductores',
+  'pasajeros',
+  'drivers',
+  'passengers',
+  'clientes',
+  'cuentas',
+] as const;
+
+const DEFAULT_DOCUMENT_TABLE_CANDIDATES = [
   'vehiculos_documentos',
   'documentos',
   'vehiculos',
   'vehiculos_docs',
+  'driver_documents',
+  'documents',
+  'vehicles',
+] as const;
+
+const DEFAULT_TRIP_TABLE_CANDIDATES = ['viajes', 'trips', 'rides'] as const;
+
+const DEFAULT_NOTIFICATION_TABLE_CANDIDATES = [
+  'notificaciones',
+  'notifications',
+  'mensajes',
+  'messages',
 ] as const;
 
 interface PostgrestLikeError {
@@ -34,6 +59,193 @@ interface DriverDocsRef {
 }
 
 const driverDocsRefMap = new Map<string, DriverDocsRef[]>();
+const userSourceTableMap = new Map<string, string>();
+
+interface DiscoveredTables {
+  userTables: string[];
+  docTables: string[];
+  tripTables: string[];
+  notificationTables: string[];
+}
+
+let discoveredTablesCache: DiscoveredTables | null = null;
+let activeTripsTableName = 'viajes';
+let activeNotificationsTableName = 'notificaciones';
+
+function envTableOverride(key: string): string | null {
+  const env = import.meta.env as Record<string, unknown>;
+  const val = env[key];
+  return typeof val === 'string' && val.trim().length > 0 ? val.trim() : null;
+}
+
+function uniqueStrings(list: Array<string | null | undefined>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of list) {
+    if (!item) continue;
+    const clean = item.trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+async function discoverSupabaseTables(): Promise<DiscoveredTables> {
+  const envUsers = envTableOverride('VITE_SUPABASE_USERS_TABLE');
+  const envDocs = envTableOverride('VITE_SUPABASE_DOCS_TABLE');
+  const envTrips = envTableOverride('VITE_SUPABASE_TRIPS_TABLE');
+  const envNotifications = envTableOverride('VITE_SUPABASE_NOTIFICATIONS_TABLE');
+
+  if (discoveredTablesCache) {
+    return discoveredTablesCache;
+  }
+
+  const extraUserTables: string[] = [];
+  const extraDocTables: string[] = [];
+  const extraTripTables: string[] = [];
+  const extraNotificationTables: string[] = [];
+
+  try {
+    const baseUrl = getSupabasePublicBase();
+    const anonKey =
+      typeof import.meta.env.VITE_SUPABASE_ANON_KEY === 'string'
+        ? import.meta.env.VITE_SUPABASE_ANON_KEY.trim()
+        : '';
+
+    if (baseUrl && anonKey) {
+      const supabase = getSupabaseClient();
+      const {
+        data: { session },
+      } = await withTimeout(
+        supabase.auth.getSession(),
+        3500,
+        'Lectura de sesión para descubrimiento de tablas'
+      );
+
+      const response = await withTimeout(
+        fetch(`${baseUrl}/rest/v1/`, {
+          headers: {
+            apikey: anonKey,
+            Authorization: `Bearer ${session?.access_token || anonKey}`,
+            Accept: 'application/openapi+json, application/json',
+          },
+        }),
+        5000,
+        'Inspección de tablas disponibles en Supabase'
+      );
+
+      if (response.ok) {
+        const spec = (await response.json()) as {
+          paths?: Record<string, unknown>;
+          definitions?: Record<string, { properties?: Record<string, unknown> }>;
+          components?: {
+            schemas?: Record<string, { properties?: Record<string, unknown> }>;
+          };
+        };
+
+        const pathNames = Object.keys(spec.paths || {})
+          .map((p) => p.replace(/^\/+/, '').trim())
+          .filter((name) => name && !name.startsWith('rpc/'));
+
+        const schemaDefs = spec.definitions || spec.components?.schemas || {};
+
+        for (const tableName of pathNames) {
+          const lower = tableName.toLowerCase();
+          const cols = Object.keys(
+            schemaDefs[tableName]?.properties || {}
+          ).map((c) => c.toLowerCase());
+
+          if (
+            /(viaje|trip|ride|carrera|servicio)/i.test(lower) &&
+            !/(ticket|soporte|calificacion|rating)/i.test(lower)
+          ) {
+            extraTripTables.push(tableName);
+            continue;
+          }
+
+          if (/(notificacion|notification|mensaje|message|aviso|comunicado)/i.test(lower)) {
+            extraNotificationTables.push(tableName);
+            continue;
+          }
+
+          if (
+            /(calificacion|rating|review|soporte|ticket|pago|payment|tarifa|ciudad|zona)/i.test(
+              lower
+            )
+          ) {
+            continue;
+          }
+
+          const looksLikeDocTable =
+            /(doc|documento|document|vehiculo|vehicle|auto|moto)/i.test(lower) ||
+            (cols.some((c) => /(licencia|soat|tarjeta|placa|vehiculo)/.test(c)) &&
+              !cols.some((c) => /(email|correo|password|telefono)/.test(c)));
+
+          if (looksLikeDocTable) {
+            extraDocTables.push(tableName);
+            continue;
+          }
+
+          const looksLikeUserTable =
+            /(usuario|user|profile|perfil|conductor|driver|pasajero|passenger|cliente|cuenta|account|persona|miembro)/i.test(
+              lower
+            ) ||
+            cols.some((c) =>
+              /(email|correo|nombre|full_name|telefono|phone|calificacion|rating|rol|role)/.test(
+                c
+              )
+            );
+
+          if (looksLikeUserTable) {
+            extraUserTables.push(tableName);
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[Moxi] Descubrimiento automático de esquema omitido:', err);
+  }
+
+  discoveredTablesCache = {
+    userTables: uniqueStrings([
+      envUsers,
+      ...extraUserTables,
+      ...DEFAULT_USER_TABLE_CANDIDATES,
+    ]),
+    docTables: uniqueStrings([
+      envDocs,
+      ...extraDocTables,
+      ...DEFAULT_DOCUMENT_TABLE_CANDIDATES,
+    ]),
+    tripTables: uniqueStrings([
+      envTrips,
+      ...extraTripTables,
+      ...DEFAULT_TRIP_TABLE_CANDIDATES,
+    ]),
+    notificationTables: uniqueStrings([
+      envNotifications,
+      ...extraNotificationTables,
+      ...DEFAULT_NOTIFICATION_TABLE_CANDIDATES,
+    ]),
+  };
+
+  return discoveredTablesCache;
+}
+
+export function getActiveSyncTables(): {
+  userTables: string[];
+  tripTable: string;
+} {
+  const tablesFromUsers = Array.from(new Set(userSourceTableMap.values()));
+  return {
+    userTables:
+      tablesFromUsers.length > 0
+        ? tablesFromUsers
+        : ['usuarios', 'profiles', 'conductores', 'pasajeros'],
+    tripTable: activeTripsTableName || 'viajes',
+  };
+}
 
 export function isPrimaryAdminEmail(email?: string | null): boolean {
   return (email || '').trim().toLowerCase() === PRIMARY_ADMIN_EMAIL;
@@ -164,7 +376,15 @@ function normalizeRoleString(value: unknown): UserRole | null {
   if (raw === 'moderador' || raw === 'moderadora' || raw === 'moderator') {
     return 'moderador';
   }
-  if (raw === 'conductor' || raw === 'conductora' || raw === 'driver') {
+  if (
+    raw === 'conductor' ||
+    raw === 'conductora' ||
+    raw === 'driver' ||
+    raw === 'chofer' ||
+    raw === 'taxista' ||
+    raw === 'socio' ||
+    raw === 'socio_conductor'
+  ) {
     return 'conductor';
   }
   if (
@@ -173,7 +393,9 @@ function normalizeRoleString(value: unknown): UserRole | null {
     raw === 'passenger' ||
     raw === 'usuario' ||
     raw === 'user' ||
-    raw === 'cliente'
+    raw === 'cliente' ||
+    raw === 'rider' ||
+    raw === 'client'
   ) {
     return 'pasajero';
   }
@@ -234,7 +456,17 @@ function extractAuthorizedRole(
   if (
     isTruthyFlag(row.es_conductor) ||
     isTruthyFlag(row.is_driver) ||
-    Boolean(row.vehiculo_placa ?? row.placa ?? row.license_plate)
+    Boolean(
+      row.vehiculo_placa ??
+        row.placa ??
+        row.license_plate ??
+        row.vehiculo_marca ??
+        row.licencia_url ??
+        row.foto_licencia ??
+        row.soat_url ??
+        row.foto_soat ??
+        row.tarjeta_propiedad_url
+    )
   ) {
     return 'conductor';
   }
@@ -565,7 +797,7 @@ export function normalizeMoxiUser(
   );
   const rawStatus = asString(row.estado ?? row.status, '').toLowerCase().trim();
   const bloqueado =
-    Boolean(
+    isTruthyFlag(
       row.bloqueado ??
         row.is_blocked ??
         row.blocked ??
@@ -575,8 +807,9 @@ export function normalizeMoxiUser(
     ) || rawStatus === 'bloqueado';
 
   const disponible =
-    Boolean(
+    isTruthyFlag(
       row.disponible ??
+        row.available ??
         row.en_linea ??
         row.online ??
         row.is_online ??
@@ -587,7 +820,9 @@ export function normalizeMoxiUser(
     ) ||
     rawStatus === 'disponible' ||
     rawStatus === 'online' ||
-    rawStatus === 'conectado';
+    rawStatus === 'conectado' ||
+    rawStatus === 'activo' ||
+    rawStatus === 'active';
 
   const extractedGallery = extractUserDocumentPhotos(row, sourceTable);
 
@@ -893,71 +1128,162 @@ export async function fetchUserProfileByAuth(
   const supabase = getSupabaseClient();
   const cleanEmail = (email || '').trim().toLowerCase();
   const isRootAdmin = isPrimaryAdminEmail(cleanEmail);
+  const { userTables } = await discoverSupabaseTables();
 
-  try {
-    const { data: byId, error: byIdError } = await withTimeout(
-      supabase.from('usuarios').select('*').eq('id', userId).limit(1).maybeSingle(),
-      10000,
-      'Consulta de perfil por id en usuarios'
-    );
+  let lastNonMissingError: Error | null = null;
 
-    if (byIdError) {
-      throw new Error(formatPostgrestError('usuarios', byIdError));
-    }
-
-    if (byId) {
-      return normalizeMoxiUser(byId as RawRow, cleanEmail);
-    }
-
-    if (cleanEmail) {
-      const { data: byEmail, error: byEmailError } = await withTimeout(
-        supabase
-          .from('usuarios')
-          .select('*')
-          .ilike('email', cleanEmail)
-          .limit(1)
-          .maybeSingle(),
-        10000,
-        'Consulta de perfil por email en usuarios'
+  for (const tableName of userTables) {
+    try {
+      const { data: byId, error: byIdError } = await withTimeout(
+        supabase.from(tableName).select('*').eq('id', userId).limit(1).maybeSingle(),
+        8000,
+        `Consulta de perfil por id en ${tableName}`
       );
 
-      if (byEmailError && isMissingColumnError(byEmailError)) {
-        const { data: byCorreo, error: byCorreoError } = await withTimeout(
+      if (byIdError) {
+        if (isTableNotFoundError(byIdError)) continue;
+        if (!isMissingColumnError(byIdError)) {
+          lastNonMissingError = new Error(formatPostgrestError(tableName, byIdError));
+        }
+      } else if (byId) {
+        userSourceTableMap.set(userId, tableName);
+        return normalizeMoxiUser(byId as RawRow, cleanEmail, 'pasajero', tableName);
+      }
+
+      if (cleanEmail) {
+        const { data: byEmail, error: byEmailError } = await withTimeout(
           supabase
-            .from('usuarios')
+            .from(tableName)
             .select('*')
-            .ilike('correo', cleanEmail)
+            .ilike('email', cleanEmail)
             .limit(1)
             .maybeSingle(),
-          10000,
-          'Consulta de perfil por correo en usuarios'
+          8000,
+          `Consulta de perfil por email en ${tableName}`
         );
 
-        if (byCorreoError) {
-          throw new Error(formatPostgrestError('usuarios', byCorreoError));
-        }
+        if (byEmailError && isMissingColumnError(byEmailError)) {
+          const { data: byCorreo, error: byCorreoError } = await withTimeout(
+            supabase
+              .from(tableName)
+              .select('*')
+              .ilike('correo', cleanEmail)
+              .limit(1)
+              .maybeSingle(),
+            8000,
+            `Consulta de perfil por correo en ${tableName}`
+          );
 
-        if (byCorreo) {
-          return normalizeMoxiUser(byCorreo as RawRow, cleanEmail);
+          if (byCorreoError) {
+            if (!isTableNotFoundError(byCorreoError) && !isMissingColumnError(byCorreoError)) {
+              lastNonMissingError = new Error(
+                formatPostgrestError(tableName, byCorreoError)
+              );
+            }
+          } else if (byCorreo) {
+            const normalized = normalizeMoxiUser(
+              byCorreo as RawRow,
+              cleanEmail,
+              'pasajero',
+              tableName
+            );
+            if (normalized.id) userSourceTableMap.set(normalized.id, tableName);
+            return normalized;
+          }
+        } else if (byEmailError) {
+          if (!isTableNotFoundError(byEmailError)) {
+            lastNonMissingError = new Error(
+              formatPostgrestError(tableName, byEmailError)
+            );
+          }
+        } else if (byEmail) {
+          const normalized = normalizeMoxiUser(
+            byEmail as RawRow,
+            cleanEmail,
+            'pasajero',
+            tableName
+          );
+          if (normalized.id) userSourceTableMap.set(normalized.id, tableName);
+          return normalized;
         }
-      } else if (byEmailError) {
-        throw new Error(formatPostgrestError('usuarios', byEmailError));
-      } else if (byEmail) {
-        return normalizeMoxiUser(byEmail as RawRow, cleanEmail);
+      }
+    } catch (err) {
+      if (!isTableNotFoundError(err)) {
+        lastNonMissingError = err instanceof Error ? err : new Error(String(err));
       }
     }
-  } catch (err) {
-    if (isRootAdmin) {
-      return buildPrimaryAdminFallback(userId, cleanEmail);
-    }
-    throw err;
   }
 
   if (isRootAdmin) {
     return buildPrimaryAdminFallback(userId, cleanEmail);
   }
 
+  if (lastNonMissingError) {
+    throw lastNonMissingError;
+  }
+
   return null;
+}
+
+function mergeNormalizedUsers(primary: MoxiUser, incoming: MoxiUser): MoxiUser {
+  const rolePriority: Record<UserRole, number> = {
+    admin: 5,
+    coordinador: 4,
+    moderador: 3,
+    conductor: 2,
+    pasajero: 1,
+  };
+
+  const mergedGallery = deduplicateGalleryPhotos([
+    ...primary.documentos_galeria,
+    ...incoming.documentos_galeria,
+  ]);
+
+  const preferredRole =
+    rolePriority[incoming.rol] > rolePriority[primary.rol]
+      ? incoming.rol
+      : primary.rol;
+
+  return {
+    ...primary,
+    nombre:
+      primary.nombre !== 'Usuario Moxi' && primary.nombre.trim() !== ''
+        ? primary.nombre
+        : incoming.nombre,
+    email: primary.email || incoming.email,
+    telefono:
+      primary.telefono !== 'No registrado' ? primary.telefono : incoming.telefono,
+    rol: preferredRole,
+    calificacion:
+      primary.calificacion !== 5.0 ? primary.calificacion : incoming.calificacion,
+    bloqueado: primary.bloqueado || incoming.bloqueado,
+    disponible: primary.disponible || incoming.disponible,
+    latitud: primary.latitud ?? incoming.latitud,
+    longitud: primary.longitud ?? incoming.longitud,
+    estado_verificacion:
+      primary.estado_verificacion !== 'pendiente'
+        ? primary.estado_verificacion
+        : incoming.estado_verificacion,
+    motivo_rechazo: primary.motivo_rechazo ?? incoming.motivo_rechazo,
+    vehiculo_marca: primary.vehiculo_marca || incoming.vehiculo_marca,
+    vehiculo_modelo: primary.vehiculo_modelo || incoming.vehiculo_modelo,
+    vehiculo_placa:
+      primary.vehiculo_placa !== 'Sin placa'
+        ? primary.vehiculo_placa
+        : incoming.vehiculo_placa,
+    vehiculo_color: primary.vehiculo_color || incoming.vehiculo_color,
+    avatar_url: primary.avatar_url || incoming.avatar_url,
+    licencia_url: primary.licencia_url || incoming.licencia_url,
+    licencia_reverso_url:
+      primary.licencia_reverso_url || incoming.licencia_reverso_url,
+    soat_url: primary.soat_url || incoming.soat_url,
+    tarjeta_propiedad_url:
+      primary.tarjeta_propiedad_url || incoming.tarjeta_propiedad_url,
+    vehiculo_url: primary.vehiculo_url || incoming.vehiculo_url,
+    cedula_url: primary.cedula_url || incoming.cedula_url,
+    documentos_galeria: mergedGallery,
+    total_viajes: Math.max(primary.total_viajes, incoming.total_viajes),
+  };
 }
 
 export async function fetchAllUsers(): Promise<{
@@ -966,92 +1292,149 @@ export async function fetchAllUsers(): Promise<{
 }> {
   const supabase = getSupabaseClient();
   const warnings: string[] = [];
+  const { userTables, docTables } = await discoverSupabaseTables();
 
-  const [usuariosRes, ratingsRes, ...docTableResults] = await Promise.allSettled([
-    withTimeout(
-      supabase.from('usuarios').select('*'),
-      10000,
-      'Carga de tabla usuarios'
-    ),
+  const [ratingsRes, userTableResults, docTableResults] = await Promise.all([
     withTimeout(
       supabase.from('calificaciones').select('*'),
       10000,
       'Carga de tabla calificaciones'
+    ).catch((err) => ({ data: null, error: err as PostgrestLikeError })),
+    Promise.allSettled(
+      userTables.map((tableName) =>
+        withTimeout(
+          supabase.from(tableName).select('*'),
+          10000,
+          `Carga de tabla ${tableName}`
+        )
+      )
     ),
-    ...DOCUMENT_TABLE_CANDIDATES.map((tableName) =>
-      withTimeout(
-        supabase.from(tableName).select('*'),
-        10000,
-        `Carga de tabla ${tableName}`
+    Promise.allSettled(
+      docTables.map((tableName) =>
+        withTimeout(
+          supabase.from(tableName).select('*'),
+          10000,
+          `Carga de tabla ${tableName}`
+        )
       )
     ),
   ]);
 
-  if (usuariosRes.status === 'rejected') {
-    throw usuariosRes.reason instanceof Error
-      ? usuariosRes.reason
-      : new Error('Error cargando tabla usuarios');
-  }
-
-  if (usuariosRes.value.error) {
-    throw new Error(formatPostgrestError('usuarios', usuariosRes.value.error));
-  }
-
-  const userRows = (usuariosRes.value.data as RawRow[]) || [];
-  const hasExplicitRatingInUsuarios = userRows.some(
-    (r) =>
-      r.calificacion !== undefined ||
-      r.rating !== undefined ||
-      r.puntuacion !== undefined ||
-      r.score !== undefined
-  );
-
   // Build lookup from calificaciones if available (ignore PGRST205 silently)
   const ratingBuckets = new Map<string, number[]>();
-  if (ratingsRes.status === 'fulfilled') {
-    if (ratingsRes.value.error) {
-      if (!isTableNotFoundError(ratingsRes.value.error)) {
-        warnings.push(
-          formatPostgrestError('calificaciones', ratingsRes.value.error)
-        );
+  if (ratingsRes.error) {
+    if (!isTableNotFoundError(ratingsRes.error)) {
+      warnings.push(formatPostgrestError('calificaciones', ratingsRes.error));
+    }
+  } else {
+    const ratingRows = (ratingsRes.data as RawRow[]) || [];
+    for (const rRow of ratingRows) {
+      const targetId = asString(
+        rRow.calificado_id ??
+          rRow.usuario_id ??
+          rRow.conductor_id ??
+          rRow.pasajero_id ??
+          rRow.receptor_id ??
+          rRow.user_id
+      );
+      const val = asNullableNumber(
+        rRow.calificacion ??
+          rRow.puntuacion ??
+          rRow.rating ??
+          rRow.estrellas ??
+          rRow.stars ??
+          rRow.score ??
+          rRow.valor
+      );
+      if (targetId && val !== null) {
+        const arr = ratingBuckets.get(targetId) || [];
+        arr.push(val);
+        ratingBuckets.set(targetId, arr);
       }
-    } else {
-      const ratingRows = (ratingsRes.value.data as RawRow[]) || [];
-      for (const rRow of ratingRows) {
-        const targetId = asString(
-          rRow.calificado_id ??
-            rRow.usuario_id ??
-            rRow.conductor_id ??
-            rRow.pasajero_id ??
-            rRow.receptor_id ??
-            rRow.user_id
-        );
-        const val = asNullableNumber(
-          rRow.calificacion ??
-            rRow.puntuacion ??
-            rRow.rating ??
-            rRow.estrellas ??
-            rRow.stars ??
-            rRow.score ??
-            rRow.valor
-        );
-        if (targetId && val !== null) {
-          const arr = ratingBuckets.get(targetId) || [];
-          arr.push(val);
-          ratingBuckets.set(targetId, arr);
+    }
+  }
+
+  // Collect rows from all accessible user/profile tables
+  const usersById = new Map<string, MoxiUser>();
+  const emailToUserId = new Map<string, string>();
+  const rowsWithExplicitRating = new Set<string>();
+  let anyUserTableSucceeded = false;
+  let firstUserTableError: string | null = null;
+  userSourceTableMap.clear();
+
+  userTables.forEach((tableName, idx) => {
+    const res = userTableResults[idx];
+    if (!res) return;
+
+    if (res.status === 'rejected') {
+      console.warn(`[Moxi] Tabla de usuarios "${tableName}" omitida:`, res.reason);
+      return;
+    }
+
+    if (res.value.error) {
+      if (isTableNotFoundError(res.value.error)) {
+        return;
+      }
+      const msg = formatPostgrestError(tableName, res.value.error);
+      if (!firstUserTableError) firstUserTableError = msg;
+      warnings.push(msg);
+      return;
+    }
+
+    anyUserTableSucceeded = true;
+    const rows = (res.value.data as RawRow[]) || [];
+    const tableDefaultRole: UserRole = /(conductor|driver)/i.test(tableName)
+      ? 'conductor'
+      : 'pasajero';
+
+    for (const row of rows) {
+      const normalized = normalizeMoxiUser(
+        row,
+        null,
+        tableDefaultRole,
+        tableName
+      );
+      if (!normalized.id) continue;
+
+      if (
+        row.calificacion !== undefined ||
+        row.rating !== undefined ||
+        row.puntuacion !== undefined ||
+        row.score !== undefined
+      ) {
+        rowsWithExplicitRating.add(normalized.id);
+      }
+
+      const cleanEmail = normalized.email.trim().toLowerCase();
+      const existingIdByEmail =
+        cleanEmail && !usersById.has(normalized.id)
+          ? emailToUserId.get(cleanEmail)
+          : undefined;
+
+      const targetId = existingIdByEmail || normalized.id;
+      const existing = usersById.get(targetId);
+
+      if (existing) {
+        usersById.set(targetId, mergeNormalizedUsers(existing, normalized));
+      } else {
+        usersById.set(normalized.id, normalized);
+        userSourceTableMap.set(normalized.id, tableName);
+        if (cleanEmail) {
+          emailToUserId.set(cleanEmail, normalized.id);
         }
       }
     }
-  } else {
-    console.error('[Moxi Supabase Error] calificaciones:', ratingsRes.reason);
+  });
+
+  if (!anyUserTableSucceeded && firstUserTableError) {
+    throw new Error(firstUserTableError);
   }
 
   // Dynamically combine rows from existing document/vehicle tables
-  // Silently skip any candidate table that returns PGRST205 / table not found
   const docsByUserId = new Map<string, Array<{ tableName: string; row: RawRow }>>();
   driverDocsRefMap.clear();
 
-  DOCUMENT_TABLE_CANDIDATES.forEach((tableName, idx) => {
+  docTables.forEach((tableName, idx) => {
     const res = docTableResults[idx];
     if (!res) return;
 
@@ -1061,7 +1444,6 @@ export async function fetchAllUsers(): Promise<{
     }
 
     if (res.value.error) {
-      // Silently ignore PGRST205 / missing table so no red banner appears
       if (isTableNotFoundError(res.value.error)) {
         return;
       }
@@ -1078,9 +1460,15 @@ export async function fetchAllUsers(): Promise<{
           ? 'usuario_id'
           : dRow.user_id !== undefined
           ? 'user_id'
+          : dRow.profile_id !== undefined
+          ? 'profile_id'
           : 'id';
       const ownerId = asString(
-        dRow.conductor_id ?? dRow.usuario_id ?? dRow.user_id ?? dRow.id
+        dRow.conductor_id ??
+          dRow.usuario_id ??
+          dRow.user_id ??
+          dRow.profile_id ??
+          dRow.id
       );
       if (ownerId) {
         const list = docsByUserId.get(ownerId) || [];
@@ -1098,11 +1486,8 @@ export async function fetchAllUsers(): Promise<{
     }
   });
 
-  const usersById = new Map<string, MoxiUser>();
-
-  for (const row of userRows) {
-    const user = normalizeMoxiUser(row, null, 'pasajero', 'usuarios');
-    const docEntries = docsByUserId.get(user.id) || [];
+  for (const [userId, user] of usersById.entries()) {
+    const docEntries = docsByUserId.get(userId) || [];
     const combinedGallery: UserDocumentPhoto[] = [...user.documentos_galeria];
 
     for (const { tableName, row: docRow } of docEntries) {
@@ -1113,7 +1498,7 @@ export async function fetchAllUsers(): Promise<{
         tableName
       );
 
-      if (tableName !== 'documentos' && user.rol === 'pasajero') {
+      if (tableName !== 'documentos' && tableName !== 'documents' && user.rol === 'pasajero') {
         user.rol = 'conductor';
       }
 
@@ -1151,15 +1536,15 @@ export async function fetchAllUsers(): Promise<{
 
     user.documentos_galeria = deduplicateGalleryPhotos(combinedGallery);
 
-    if (!hasExplicitRatingInUsuarios) {
-      const scores = ratingBuckets.get(user.id);
+    if (!rowsWithExplicitRating.has(userId)) {
+      const scores = ratingBuckets.get(userId);
       if (scores && scores.length > 0) {
         const avg = scores.reduce((a, b) => a + b, 0) / scores.length;
         user.calificacion = Math.round(avg * 10) / 10;
       }
     }
 
-    usersById.set(user.id, user);
+    usersById.set(userId, user);
   }
 
   return {
@@ -1172,19 +1557,39 @@ export async function fetchAllTrips(
   usersList: MoxiUser[] = []
 ): Promise<MoxiTrip[]> {
   const supabase = getSupabaseClient();
+  const { tripTables } = await discoverSupabaseTables();
 
-  const { data, error } = await withTimeout(
-    supabase.from('viajes').select('*').limit(100),
-    10000,
-    'Carga de tabla viajes'
-  );
+  let selectedRows: RawRow[] | null = null;
+  let lastError: Error | null = null;
 
-  if (error) {
-    throw new Error(formatPostgrestError('viajes', error));
+  for (const tableName of tripTables) {
+    const { data, error } = await withTimeout(
+      supabase.from(tableName).select('*').limit(100),
+      10000,
+      `Carga de tabla ${tableName}`
+    );
+
+    if (error) {
+      if (isTableNotFoundError(error)) continue;
+      lastError = new Error(formatPostgrestError(tableName, error));
+      continue;
+    }
+
+    activeTripsTableName = tableName;
+    const rows = (data as RawRow[]) || [];
+    if (rows.length > 0 || selectedRows === null) {
+      selectedRows = rows;
+    }
+    if (rows.length > 0) break;
+  }
+
+  if (selectedRows === null) {
+    if (lastError) throw lastError;
+    return [];
   }
 
   const userNameMap = new Map(usersList.map((u) => [u.id, u]));
-  const trips = ((data as RawRow[]) || []).map((row) => {
+  const trips = selectedRows.map((row) => {
     const trip = normalizeMoxiTrip(row);
     if (trip.conductor_id && userNameMap.has(trip.conductor_id)) {
       const driver = userNameMap.get(trip.conductor_id)!;
@@ -1220,6 +1625,9 @@ export async function fetchOpenSupportTicketsCount(): Promise<{
   );
 
   if (error) {
+    if (isTableNotFoundError(error)) {
+      return { openCount: 0, warning: null };
+    }
     return {
       openCount: 0,
       warning: formatPostgrestError('soporte_tickets', error),
@@ -1244,70 +1652,72 @@ export async function fetchOpenSupportTicketsCount(): Promise<{
 
 export async function unblockUserWithResetRating(userId: string): Promise<void> {
   const supabase = getSupabaseClient();
+  const targetTable = userSourceTableMap.get(userId) || 'usuarios';
 
   const { error } = await withTimeout(
     supabase
-      .from('usuarios')
+      .from(targetTable)
       .update({
         bloqueado: false,
         calificacion: 2.0,
       })
       .eq('id', userId),
     10000,
-    'Desbloqueo de usuario en usuarios'
+    `Desbloqueo de usuario en ${targetTable}`
   );
 
   if (error) {
     if (isMissingColumnError(error)) {
       const { error: altError } = await withTimeout(
         supabase
-          .from('usuarios')
+          .from(targetTable)
           .update({
             is_blocked: false,
             rating: 2.0,
           })
           .eq('id', userId),
         10000,
-        'Desbloqueo de usuario (campos alternos)'
+        `Desbloqueo de usuario en ${targetTable} (campos alternos)`
       );
       if (altError) {
-        throw new Error(formatPostgrestError('usuarios', altError));
+        throw new Error(formatPostgrestError(targetTable, altError));
       }
       return;
     }
-    throw new Error(formatPostgrestError('usuarios', error));
+    throw new Error(formatPostgrestError(targetTable, error));
   }
 }
 
 export async function approveDriverAccount(driverId: string): Promise<void> {
   const supabase = getSupabaseClient();
+  const targetTable = userSourceTableMap.get(driverId) || 'usuarios';
 
   const { error } = await withTimeout(
     supabase
-      .from('usuarios')
+      .from(targetTable)
       .update({
         estado_verificacion: 'aprobado',
         motivo_rechazo: null,
       })
       .eq('id', driverId),
     10000,
-    'Aprobación de conductor en usuarios'
+    `Aprobación de conductor en ${targetTable}`
   );
 
   if (error && isMissingColumnError(error)) {
     const { error: altError } = await withTimeout(
       supabase
-        .from('usuarios')
+        .from(targetTable)
         .update({ verificado: true })
         .eq('id', driverId),
       10000,
-      'Aprobación de conductor (verificado)'
+      `Aprobación de conductor en ${targetTable} (verificado)`
     );
     if (altError && !isMissingColumnError(altError)) {
-      throw new Error(formatPostgrestError('usuarios', altError));
+      throw new Error(formatPostgrestError(targetTable, altError));
     }
   } else if (error) {
-    throw new Error(formatPostgrestError('usuarios', error));
+    throw new Error(formatPostgrestError(targetTable, error));
   }
 
   const docRefs = driverDocsRefMap.get(driverId) || [];
@@ -1351,33 +1761,34 @@ export async function rejectDriverAccount(
 ): Promise<void> {
   const supabase = getSupabaseClient();
   const cleanReason = reason.trim();
+  const targetTable = userSourceTableMap.get(driverId) || 'usuarios';
 
   const { error } = await withTimeout(
     supabase
-      .from('usuarios')
+      .from(targetTable)
       .update({
         estado_verificacion: 'rechazado',
         motivo_rechazo: cleanReason,
       })
       .eq('id', driverId),
     10000,
-    'Rechazo de documentos en usuarios'
+    `Rechazo de documentos en ${targetTable}`
   );
 
   if (error && isMissingColumnError(error)) {
     const { error: altError } = await withTimeout(
       supabase
-        .from('usuarios')
+        .from(targetTable)
         .update({ verificado: false, motivo_rechazo: cleanReason })
         .eq('id', driverId),
       10000,
-      'Rechazo de documentos (alterno)'
+      `Rechazo de documentos en ${targetTable} (alterno)`
     );
     if (altError && !isMissingColumnError(altError)) {
-      throw new Error(formatPostgrestError('usuarios', altError));
+      throw new Error(formatPostgrestError(targetTable, altError));
     }
   } else if (error) {
-    throw new Error(formatPostgrestError('usuarios', error));
+    throw new Error(formatPostgrestError(targetTable, error));
   }
 
   const docRefs = driverDocsRefMap.get(driverId) || [];
@@ -1420,33 +1831,34 @@ export async function updateTeamMemberRole(
   newRole: UserRole
 ): Promise<void> {
   const supabase = getSupabaseClient();
+  const targetTable = userSourceTableMap.get(userId) || 'usuarios';
 
   const { error } = await withTimeout(
-    supabase.from('usuarios').update({ rol: newRole }).eq('id', userId),
+    supabase.from(targetTable).update({ rol: newRole }).eq('id', userId),
     10000,
-    'Actualización de rol en usuarios'
+    `Actualización de rol en ${targetTable}`
   );
 
   if (error) {
     if (isMissingColumnError(error)) {
       const { error: roleErr } = await withTimeout(
-        supabase.from('usuarios').update({ role: newRole }).eq('id', userId),
+        supabase.from(targetTable).update({ role: newRole }).eq('id', userId),
         10000,
-        'Actualización de rol (usuarios.role)'
+        `Actualización de rol (${targetTable}.role)`
       );
       if (roleErr && isMissingColumnError(roleErr)) {
         const { error: tipoErr } = await withTimeout(
-          supabase.from('usuarios').update({ tipo: newRole }).eq('id', userId),
+          supabase.from(targetTable).update({ tipo: newRole }).eq('id', userId),
           10000,
-          'Actualización de rol (usuarios.tipo)'
+          `Actualización de rol (${targetTable}.tipo)`
         );
-        if (tipoErr) throw new Error(formatPostgrestError('usuarios', tipoErr));
+        if (tipoErr) throw new Error(formatPostgrestError(targetTable, tipoErr));
         return;
       }
-      if (roleErr) throw new Error(formatPostgrestError('usuarios', roleErr));
+      if (roleErr) throw new Error(formatPostgrestError(targetTable, roleErr));
       return;
     }
-    throw new Error(formatPostgrestError('usuarios', error));
+    throw new Error(formatPostgrestError(targetTable, error));
   }
 }
 
@@ -1475,21 +1887,37 @@ export async function fetchNotifications(): Promise<{
   missingTable: boolean;
 }> {
   const supabase = getSupabaseClient();
+  const { notificationTables } = await discoverSupabaseTables();
 
-  const { data, error } = await withTimeout(
-    supabase.from('notificaciones').select('*').limit(100),
-    10000,
-    'Carga de tabla notificaciones'
-  );
+  let lastError: Error | null = null;
+  for (const tableName of notificationTables) {
+    const { data, error } = await withTimeout(
+      supabase.from(tableName).select('*').limit(100),
+      10000,
+      `Carga de tabla ${tableName}`
+    );
 
-  if (error) {
-    throw new Error(formatPostgrestError('notificaciones', error));
+    if (error) {
+      if (isTableNotFoundError(error)) continue;
+      lastError = new Error(formatPostgrestError(tableName, error));
+      continue;
+    }
+
+    activeNotificationsTableName = tableName;
+    const normalized = ((data as RawRow[]) || []).map(normalizeNotification);
+    return {
+      notifications: sortByDateDesc(normalized),
+      missingTable: false,
+    };
   }
 
-  const normalized = ((data as RawRow[]) || []).map(normalizeNotification);
+  if (lastError) {
+    throw lastError;
+  }
+
   return {
-    notifications: sortByDateDesc(normalized),
-    missingTable: false,
+    notifications: [],
+    missingTable: true,
   };
 }
 
@@ -1504,11 +1932,12 @@ export async function sendMoxiNotification(payload: {
   enviado_por: string;
 }): Promise<MoxiNotification> {
   const supabase = getSupabaseClient();
+  const targetTable = activeNotificationsTableName || 'notificaciones';
 
   // Strictly inserts into notificaciones table without modifying approval/user status
   const { data, error } = await withTimeout(
     supabase
-      .from('notificaciones')
+      .from(targetTable)
       .insert([
         {
           titulo: payload.titulo.trim(),
@@ -1524,11 +1953,11 @@ export async function sendMoxiNotification(payload: {
       .select()
       .single(),
     10000,
-    'Envío de comunicado en notificaciones'
+    `Envío de comunicado en ${targetTable}`
   );
 
   if (error) {
-    throw new Error(formatPostgrestError('notificaciones', error));
+    throw new Error(formatPostgrestError(targetTable, error));
   }
 
   return normalizeNotification(data as RawRow);

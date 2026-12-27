@@ -6,6 +6,7 @@ import {
   fetchAllUsers,
   fetchOpenSupportTicketsCount,
   fetchUserProfileByAuth,
+  getActiveSyncTables,
   normalizeMoxiTrip,
   normalizeMoxiUser,
 } from './lib/moxiService';
@@ -243,99 +244,121 @@ export default function App() {
   useEffect(() => {
     if (!currentUser || !isSupabaseConfigured) return;
 
-    void loadWorkspaceData();
-
+    let cancelled = false;
     const supabase = getSupabaseClient();
-    const userChannel = supabase
-      .channel('moxi-usuarios-realtime')
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'usuarios' },
-        (payload) => {
-          if (payload.eventType === 'INSERT' && payload.new) {
-            const inserted = normalizeMoxiUser(
-              payload.new as Record<string, unknown>
-            );
-            setUsers((prev) => [
-              inserted,
-              ...prev.filter((u) => u.id !== inserted.id),
-            ]);
-          } else if (payload.eventType === 'UPDATE' && payload.new) {
-            const updated = normalizeMoxiUser(
-              payload.new as Record<string, unknown>
-            );
-            setUsers((prev) =>
-              prev.map((u) => {
-                if (u.id !== updated.id) return u;
-                const externalDocs = u.documentos_galeria.filter(
-                  (doc) => doc.sourceTable !== 'usuarios'
-                );
-                const seenUrls = new Set(
-                  updated.documentos_galeria.map((d) => d.url)
-                );
-                return {
-                  ...u,
-                  ...updated,
-                  avatar_url: updated.avatar_url || u.avatar_url,
-                  licencia_url: updated.licencia_url || u.licencia_url,
-                  licencia_reverso_url:
-                    updated.licencia_reverso_url || u.licencia_reverso_url,
-                  soat_url: updated.soat_url || u.soat_url,
-                  tarjeta_propiedad_url:
-                    updated.tarjeta_propiedad_url || u.tarjeta_propiedad_url,
-                  vehiculo_url: updated.vehiculo_url || u.vehiculo_url,
-                  cedula_url: updated.cedula_url || u.cedula_url,
-                  documentos_galeria: [
-                    ...updated.documentos_galeria,
-                    ...externalDocs.filter((d) => !seenUrls.has(d.url)),
-                  ],
-                };
-              })
-            );
-          } else if (payload.eventType === 'DELETE' && payload.old) {
-            const deletedId = String(
-              (payload.old as Record<string, unknown>).id ?? ''
-            );
-            setUsers((prev) => prev.filter((u) => u.id !== deletedId));
-          }
-        }
-      )
-      .subscribe();
+    const channels: ReturnType<typeof supabase.channel>[] = [];
 
-    const tripChannel = supabase
-      .channel('moxi-viajes-realtime')
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'viajes' },
-        (payload) => {
-          if (payload.eventType === 'INSERT' && payload.new) {
-            const inserted = normalizeMoxiTrip(
-              payload.new as Record<string, unknown>
-            );
-            setTrips((prev) => [
-              inserted,
-              ...prev.filter((t) => t.id !== inserted.id),
-            ]);
-          } else if (payload.eventType === 'UPDATE' && payload.new) {
-            const updated = normalizeMoxiTrip(
-              payload.new as Record<string, unknown>
-            );
-            setTrips((prev) =>
-              prev.map((t) => (t.id === updated.id ? updated : t))
-            );
-          } else if (payload.eventType === 'DELETE' && payload.old) {
-            const deletedId = String(
-              (payload.old as Record<string, unknown>).id ?? ''
-            );
-            setTrips((prev) => prev.filter((t) => t.id !== deletedId));
+    void loadWorkspaceData().then(() => {
+      if (cancelled) return;
+      const { userTables, tripTable } = getActiveSyncTables();
+
+      userTables.forEach((tableName) => {
+        const defaultRole = /(conductor|driver)/i.test(tableName)
+          ? 'conductor'
+          : 'pasajero';
+
+        const ch = supabase
+          .channel(`moxi-users-realtime-${tableName}`)
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: tableName },
+            (payload) => {
+              if (payload.eventType === 'INSERT' && payload.new) {
+                const inserted = normalizeMoxiUser(
+                  payload.new as Record<string, unknown>,
+                  null,
+                  defaultRole,
+                  tableName
+                );
+                setUsers((prev) => [
+                  inserted,
+                  ...prev.filter((u) => u.id !== inserted.id),
+                ]);
+              } else if (payload.eventType === 'UPDATE' && payload.new) {
+                const updated = normalizeMoxiUser(
+                  payload.new as Record<string, unknown>,
+                  null,
+                  defaultRole,
+                  tableName
+                );
+                setUsers((prev) =>
+                  prev.map((u) => {
+                    if (u.id !== updated.id) return u;
+                    const externalDocs = u.documentos_galeria.filter(
+                      (doc) => doc.sourceTable !== tableName
+                    );
+                    const seenUrls = new Set(
+                      updated.documentos_galeria.map((d) => d.url)
+                    );
+                    return {
+                      ...u,
+                      ...updated,
+                      avatar_url: updated.avatar_url || u.avatar_url,
+                      licencia_url: updated.licencia_url || u.licencia_url,
+                      licencia_reverso_url:
+                        updated.licencia_reverso_url || u.licencia_reverso_url,
+                      soat_url: updated.soat_url || u.soat_url,
+                      tarjeta_propiedad_url:
+                        updated.tarjeta_propiedad_url || u.tarjeta_propiedad_url,
+                      vehiculo_url: updated.vehiculo_url || u.vehiculo_url,
+                      cedula_url: updated.cedula_url || u.cedula_url,
+                      documentos_galeria: [
+                        ...updated.documentos_galeria,
+                        ...externalDocs.filter((d) => !seenUrls.has(d.url)),
+                      ],
+                    };
+                  })
+                );
+              } else if (payload.eventType === 'DELETE' && payload.old) {
+                const deletedId = String(
+                  (payload.old as Record<string, unknown>).id ?? ''
+                );
+                setUsers((prev) => prev.filter((u) => u.id !== deletedId));
+              }
+            }
+          )
+          .subscribe();
+        channels.push(ch);
+      });
+
+      const tripChannel = supabase
+        .channel(`moxi-trips-realtime-${tripTable}`)
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: tripTable },
+          (payload) => {
+            if (payload.eventType === 'INSERT' && payload.new) {
+              const inserted = normalizeMoxiTrip(
+                payload.new as Record<string, unknown>
+              );
+              setTrips((prev) => [
+                inserted,
+                ...prev.filter((t) => t.id !== inserted.id),
+              ]);
+            } else if (payload.eventType === 'UPDATE' && payload.new) {
+              const updated = normalizeMoxiTrip(
+                payload.new as Record<string, unknown>
+              );
+              setTrips((prev) =>
+                prev.map((t) => (t.id === updated.id ? updated : t))
+              );
+            } else if (payload.eventType === 'DELETE' && payload.old) {
+              const deletedId = String(
+                (payload.old as Record<string, unknown>).id ?? ''
+              );
+              setTrips((prev) => prev.filter((t) => t.id !== deletedId));
+            }
           }
-        }
-      )
-      .subscribe();
+        )
+        .subscribe();
+      channels.push(tripChannel);
+    });
 
     return () => {
-      void supabase.removeChannel(userChannel);
-      void supabase.removeChannel(tripChannel);
+      cancelled = true;
+      channels.forEach((ch) => {
+        void supabase.removeChannel(ch);
+      });
     };
   }, [currentUser, loadWorkspaceData]);
 

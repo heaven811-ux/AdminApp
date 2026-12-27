@@ -69,6 +69,11 @@ export const OverviewMapModule: React.FC<OverviewMapModuleProps> = ({
     [trips]
   );
 
+  const totalDriversCount = useMemo(
+    () => users.filter((u) => u.rol === 'conductor').length,
+    [users]
+  );
+
   const onlineDrivers = useMemo(
     () =>
       users.filter(
@@ -355,7 +360,7 @@ export const OverviewMapModule: React.FC<OverviewMapModuleProps> = ({
             {onlineDrivers.length}
           </p>
           <p className="mt-1.5 text-xs text-[#94A3B8]">
-            {driversWithCoords.length} con GPS en mapa
+            {driversWithCoords.length} con GPS · {totalDriversCount} registrados
           </p>
         </div>
 
