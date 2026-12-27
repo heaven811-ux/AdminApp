@@ -402,9 +402,9 @@ export const OverviewMapModule: React.FC<OverviewMapModuleProps> = ({
         <div className="flex items-center gap-3 rounded-xl border border-[#FACC15]/25 bg-[#FACC15]/10 px-4 py-3 text-xs text-[#FEF08A]">
           <AlertTriangle className="h-4 w-4 shrink-0 text-[#FACC15]" />
           <span>
-            No se encontró la tabla <code className="text-white">viajes</code>{' '}
-            en Supabase. El mapa sigue mostrando los conductores conectados con
-            coordenadas en tiempo real.
+            No se detectó ninguna tabla de viajes accesible en Supabase (o no
+            tiene permisos de lectura). El mapa sigue mostrando los conductores
+            conectados con coordenadas en tiempo real.
           </span>
         </div>
       )}

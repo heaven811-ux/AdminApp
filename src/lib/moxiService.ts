@@ -1,4 +1,9 @@
-import { getSupabaseClient, withTimeout } from './supabase';
+import {
+  getSupabaseClient,
+  supabaseAnonKey,
+  supabaseUrl,
+  withTimeout,
+} from './supabase';
 import type {
   MoxiNotification,
   MoxiTrip,
@@ -23,17 +28,34 @@ const ENV_NOTIFICATIONS_TABLE = (
 
 const USER_TABLE_CANDIDATES = Array.from(
   new Set(
-    [ENV_USERS_TABLE, 'usuarios', 'profiles', 'users'].filter(
-      (t): t is string => Boolean(t)
-    )
+    [
+      ENV_USERS_TABLE,
+      'usuarios',
+      'profiles',
+      'perfiles',
+      'users',
+      'cuentas',
+    ].filter((t): t is string => Boolean(t))
   )
 );
 
+const DRIVER_TABLE_CANDIDATES = ['conductores', 'drivers'];
+
 const TRIPS_TABLE_CANDIDATES = Array.from(
   new Set(
-    [ENV_TRIPS_TABLE, 'viajes', 'rides', 'trips'].filter(
-      (t): t is string => Boolean(t)
-    )
+    [
+      ENV_TRIPS_TABLE,
+      'viajes',
+      'rides',
+      'trips',
+      'carreras',
+      'servicios',
+      'solicitudes',
+      'solicitudes_viaje',
+      'bookings',
+      'orders',
+      'traslados',
+    ].filter((t): t is string => Boolean(t))
   )
 );
 
@@ -45,13 +67,20 @@ const NOTIFICATIONS_TABLE_CANDIDATES = Array.from(
       'notifications',
       'mensajes',
       'messages',
+      'comunicados',
+      'avisos',
+      'alerts',
     ].filter((t): t is string => Boolean(t))
   )
 );
 
 let cachedUsersTable: string | null = ENV_USERS_TABLE || null;
+let cachedDriversTable: string | null = null;
 let cachedTripsTable: string | null = ENV_TRIPS_TABLE || null;
 let cachedNotificationsTable: string | null = ENV_NOTIFICATIONS_TABLE || null;
+let schemaCache: Record<string, string[]> | null = null;
+let schemaFetched = false;
+const userSourceTableMap = new Map<string, string>();
 
 export function isPrimaryAdminEmail(email?: string | null): boolean {
   return (email || '').trim().toLowerCase() === PRIMARY_ADMIN_EMAIL;
@@ -152,7 +181,11 @@ function normalizeRoleString(value: unknown): UserRole | null {
   return null;
 }
 
-function extractAuthorizedRole(row: RawRow, authEmail?: string | null): UserRole {
+function extractAuthorizedRole(
+  row: RawRow,
+  authEmail?: string | null,
+  defaultRole: UserRole = 'pasajero'
+): UserRole {
   const rowEmail = asString(row.email ?? row.correo, '');
   if (isPrimaryAdminEmail(authEmail) || isPrimaryAdminEmail(rowEmail)) {
     return 'admin';
@@ -199,7 +232,15 @@ function extractAuthorizedRole(row: RawRow, authEmail?: string | null): UserRole
     if (parsed) return parsed;
   }
 
-  return 'pasajero';
+  if (
+    isTruthyFlag(row.es_conductor) ||
+    isTruthyFlag(row.is_driver) ||
+    Boolean(row.vehiculo_placa ?? row.placa ?? row.license_plate)
+  ) {
+    return 'conductor';
+  }
+
+  return defaultRole;
 }
 
 function normalizeVerification(row: RawRow): VerificationStatus {
@@ -208,7 +249,8 @@ function normalizeVerification(row: RawRow): VerificationStatus {
       row.verification_status ??
       row.estado_documentos ??
       row.document_status ??
-      row.approval_status,
+      row.approval_status ??
+      row.estado_aprobacion,
     ''
   )
     .toLowerCase()
@@ -229,7 +271,11 @@ function normalizeVerification(row: RawRow): VerificationStatus {
   return 'pendiente';
 }
 
-export function normalizeMoxiUser(row: RawRow, authEmail?: string | null): MoxiUser {
+export function normalizeMoxiUser(
+  row: RawRow,
+  authEmail?: string | null,
+  defaultRole: UserRole = 'pasajero'
+): MoxiUser {
   const calificacion = asNumber(
     row.calificacion ??
       row.rating ??
@@ -259,6 +305,7 @@ export function normalizeMoxiUser(row: RawRow, authEmail?: string | null): MoxiU
         row.is_online ??
         row.conectado ??
         row.is_available ??
+        row.activo ??
         false
     ) ||
     rawStatus === 'disponible' ||
@@ -276,7 +323,7 @@ export function normalizeMoxiUser(row: RawRow, authEmail?: string | null): MoxiU
       row.telefono ?? row.phone ?? row.celular ?? row.phone_number,
       'No registrado'
     ),
-    rol: extractAuthorizedRole(row, authEmail),
+    rol: extractAuthorizedRole(row, authEmail, defaultRole),
     calificacion,
     bloqueado,
     disponible,
@@ -419,6 +466,64 @@ export function normalizeNotification(row: RawRow): MoxiNotification {
   };
 }
 
+async function fetchOpenApiTableColumns(): Promise<Record<string, string[]> | null> {
+  if (schemaFetched) return schemaCache;
+  schemaFetched = true;
+
+  if (!supabaseUrl || !supabaseAnonKey) return null;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4500);
+
+  try {
+    const supabase = getSupabaseClient();
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    const token = session?.access_token || supabaseAnonKey;
+
+    const response = await fetch(`${supabaseUrl}/rest/v1/`, {
+      method: 'GET',
+      headers: {
+        apikey: supabaseAnonKey,
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/openapi+json',
+      },
+      signal: controller.signal,
+    });
+
+    if (!response.ok) return null;
+
+    const doc = (await response.json()) as {
+      definitions?: Record<string, { properties?: Record<string, unknown> }>;
+      paths?: Record<string, unknown>;
+    };
+
+    const map: Record<string, string[]> = {};
+    if (doc.definitions) {
+      for (const [tableName, def] of Object.entries(doc.definitions)) {
+        map[tableName] = Object.keys(def.properties || {}).map((c) =>
+          c.toLowerCase()
+        );
+      }
+    } else if (doc.paths) {
+      for (const pathKey of Object.keys(doc.paths)) {
+        const clean = pathKey.replace(/^\//, '');
+        if (clean && !clean.startsWith('rpc/')) {
+          map[clean] = [];
+        }
+      }
+    }
+
+    schemaCache = Object.keys(map).length > 0 ? map : null;
+    return schemaCache;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function discoverFirstAvailableTable(
   candidates: string[],
   label: string
@@ -466,14 +571,82 @@ async function discoverFirstAvailableTable(
 
 async function resolveUsersTable(): Promise<string> {
   if (cachedUsersTable) return cachedUsersTable;
-  const detected = await discoverFirstAvailableTable(USER_TABLE_CANDIDATES, 'usuarios');
+
+  const schema = await fetchOpenApiTableColumns();
+  const extraCandidates: string[] = [];
+  if (schema) {
+    for (const [table, cols] of Object.entries(schema)) {
+      const hasUserCols =
+        (cols.includes('email') || cols.includes('correo')) &&
+        (cols.includes('rol') ||
+          cols.includes('role') ||
+          cols.includes('tipo') ||
+          cols.includes('calificacion') ||
+          cols.includes('rating') ||
+          cols.includes('telefono') ||
+          cols.includes('phone'));
+      const isTripLike =
+        cols.includes('origen') ||
+        cols.includes('origin') ||
+        cols.includes('destino') ||
+        cols.includes('destination');
+      if (hasUserCols && !isTripLike) {
+        extraCandidates.push(table);
+      }
+    }
+  }
+
+  const ordered = Array.from(new Set([...USER_TABLE_CANDIDATES, ...extraCandidates]));
+  const detected = await discoverFirstAvailableTable(ordered, 'usuarios');
   cachedUsersTable = detected || USER_TABLE_CANDIDATES[0];
   return cachedUsersTable;
 }
 
+async function resolveDriversTableIfSplit(): Promise<string | null> {
+  if (cachedDriversTable) return cachedDriversTable;
+  const usersTable = await resolveUsersTable();
+  const candidates = DRIVER_TABLE_CANDIDATES.filter((t) => t !== usersTable);
+  const detected = await discoverFirstAvailableTable(candidates, 'conductores');
+  cachedDriversTable = detected;
+  return detected;
+}
+
 async function resolveTripsTable(): Promise<{ table: string; missing: boolean }> {
   if (cachedTripsTable) return { table: cachedTripsTable, missing: false };
-  const detected = await discoverFirstAvailableTable(TRIPS_TABLE_CANDIDATES, 'viajes');
+
+  const schema = await fetchOpenApiTableColumns();
+  const extraCandidates: string[] = [];
+  if (schema) {
+    for (const [table, cols] of Object.entries(schema)) {
+      const hasOrigin =
+        cols.includes('origen') ||
+        cols.includes('origin') ||
+        cols.includes('origen_texto') ||
+        cols.includes('origin_address') ||
+        cols.includes('pickup_address') ||
+        cols.includes('origen_lat') ||
+        cols.includes('pickup_lat');
+      const hasDest =
+        cols.includes('destino') ||
+        cols.includes('destination') ||
+        cols.includes('destino_texto') ||
+        cols.includes('destination_address') ||
+        cols.includes('dropoff_address') ||
+        cols.includes('destino_lat') ||
+        cols.includes('dropoff_lat');
+      const hasRideActors =
+        (cols.includes('conductor_id') || cols.includes('driver_id')) &&
+        (cols.includes('pasajero_id') ||
+          cols.includes('passenger_id') ||
+          cols.includes('rider_id'));
+      if ((hasOrigin && hasDest) || hasRideActors) {
+        extraCandidates.push(table);
+      }
+    }
+  }
+
+  const ordered = Array.from(new Set([...TRIPS_TABLE_CANDIDATES, ...extraCandidates]));
+  const detected = await discoverFirstAvailableTable(ordered, 'viajes');
   if (!detected) {
     return { table: TRIPS_TABLE_CANDIDATES[0], missing: true };
   }
@@ -488,10 +661,28 @@ async function resolveNotificationsTable(): Promise<{
   if (cachedNotificationsTable) {
     return { table: cachedNotificationsTable, missing: false };
   }
-  const detected = await discoverFirstAvailableTable(
-    NOTIFICATIONS_TABLE_CANDIDATES,
-    'notificaciones'
+
+  const schema = await fetchOpenApiTableColumns();
+  const extraCandidates: string[] = [];
+  if (schema) {
+    for (const [table, cols] of Object.entries(schema)) {
+      const hasTitle =
+        cols.includes('titulo') || cols.includes('title') || cols.includes('asunto');
+      const hasBody =
+        cols.includes('mensaje') ||
+        cols.includes('message') ||
+        cols.includes('contenido') ||
+        cols.includes('body');
+      if (hasTitle && hasBody) {
+        extraCandidates.push(table);
+      }
+    }
+  }
+
+  const ordered = Array.from(
+    new Set([...NOTIFICATIONS_TABLE_CANDIDATES, ...extraCandidates])
   );
+  const detected = await discoverFirstAvailableTable(ordered, 'notificaciones');
   if (!detected) {
     return { table: NOTIFICATIONS_TABLE_CANDIDATES[0], missing: true };
   }
@@ -546,7 +737,6 @@ export async function fetchUserProfileByAuth(
   try {
     const table = await resolveUsersTable();
 
-    // 1. Lookup by id
     const { data: byId, error: byIdError } = await withTimeout(
       supabase.from(table).select('*').eq('id', userId).limit(1).maybeSingle(),
       10000,
@@ -561,7 +751,6 @@ export async function fetchUserProfileByAuth(
       return normalizeMoxiUser(byId as RawRow, cleanEmail);
     }
 
-    // 2. Lookup by email case-insensitively (.ilike)
     if (cleanEmail) {
       const { data: byEmail, error: byEmailError } = await withTimeout(
         supabase
@@ -617,6 +806,7 @@ export async function fetchAllUsers(): Promise<MoxiUser[]> {
   const supabase = getSupabaseClient();
   const table = await resolveUsersTable();
 
+  let rows: RawRow[] = [];
   const { data, error } = await withTimeout(
     supabase.from(table).select('*').order('created_at', { ascending: false }),
     10000,
@@ -632,10 +822,57 @@ export async function fetchAllUsers(): Promise<MoxiUser[]> {
     if (fallbackError) {
       throw new Error(fallbackError.message);
     }
-    return ((fallbackData as RawRow[]) || []).map((row) => normalizeMoxiUser(row));
+    rows = (fallbackData as RawRow[]) || [];
+  } else {
+    rows = (data as RawRow[]) || [];
   }
 
-  return ((data as RawRow[]) || []).map((row) => normalizeMoxiUser(row));
+  const mapped = rows.map((row) => {
+    const user = normalizeMoxiUser(row);
+    userSourceTableMap.set(user.id, table);
+    return user;
+  });
+
+  // If drivers live in a split table (conductores/drivers) and weren't present in main users table
+  const hasDrivers = mapped.some((u) => u.rol === 'conductor');
+  if (!hasDrivers) {
+    const driversTable = await resolveDriversTableIfSplit();
+    if (driversTable) {
+      const { data: driverRows, error: driverErr } = await withTimeout(
+        supabase.from(driversTable).select('*'),
+        10000,
+        `Carga de conductores (${driversTable})`
+      );
+      if (!driverErr && Array.isArray(driverRows) && driverRows.length > 0) {
+        const byId = new Map(mapped.map((u) => [u.id, u]));
+        for (const dRow of driverRows as RawRow[]) {
+          const normalizedDriver = normalizeMoxiUser(dRow, null, 'conductor');
+          userSourceTableMap.set(normalizedDriver.id, driversTable);
+          const existing = byId.get(normalizedDriver.id);
+          if (existing) {
+            byId.set(normalizedDriver.id, {
+              ...existing,
+              ...normalizedDriver,
+              nombre:
+                normalizedDriver.nombre !== 'Usuario Moxi'
+                  ? normalizedDriver.nombre
+                  : existing.nombre,
+              email: normalizedDriver.email || existing.email,
+              telefono:
+                normalizedDriver.telefono !== 'No registrado'
+                  ? normalizedDriver.telefono
+                  : existing.telefono,
+            });
+          } else {
+            byId.set(normalizedDriver.id, normalizedDriver);
+          }
+        }
+        return Array.from(byId.values());
+      }
+    }
+  }
+
+  return mapped;
 }
 
 export async function fetchAllTrips(): Promise<{ trips: MoxiTrip[]; missingTable: boolean }> {
@@ -681,7 +918,7 @@ export async function fetchAllTrips(): Promise<{ trips: MoxiTrip[]; missingTable
 
 export async function unblockUserWithResetRating(userId: string): Promise<void> {
   const supabase = getSupabaseClient();
-  const table = await resolveUsersTable();
+  const table = userSourceTableMap.get(userId) || (await resolveUsersTable());
 
   const { error } = await withTimeout(
     supabase
@@ -719,7 +956,7 @@ export async function unblockUserWithResetRating(userId: string): Promise<void> 
 
 export async function approveDriverAccount(driverId: string): Promise<void> {
   const supabase = getSupabaseClient();
-  const table = await resolveUsersTable();
+  const table = userSourceTableMap.get(driverId) || (await resolveUsersTable());
 
   const { error } = await withTimeout(
     supabase
@@ -754,7 +991,7 @@ export async function approveDriverAccount(driverId: string): Promise<void> {
 
 export async function rejectDriverAccount(driverId: string, reason: string): Promise<void> {
   const supabase = getSupabaseClient();
-  const table = await resolveUsersTable();
+  const table = userSourceTableMap.get(driverId) || (await resolveUsersTable());
 
   const { error } = await withTimeout(
     supabase
