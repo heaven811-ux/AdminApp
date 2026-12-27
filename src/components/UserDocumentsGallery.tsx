@@ -33,6 +33,7 @@ import type {
   MoxiUser,
   UserDocumentPhoto,
 } from '../types/moxi';
+import { DriverVehicleCategories } from './DriverVehicleCategories';
 
 export const PRESET_REJECTION_REASONS = [
   'Licencia de conducción vencida o ilegible',
@@ -100,6 +101,15 @@ const PASSENGER_ALLOWED_SLOTS = new Set<KycDocumentSlotKey>([
   'selfie',
   'cedula_frente',
   'cedula_reverso',
+]);
+
+const DRIVER_PERSONAL_AND_LICENSE_SLOTS = new Set<KycDocumentSlotKey>([
+  'avatar',
+  'selfie',
+  'cedula_frente',
+  'cedula_reverso',
+  'licencia_frente',
+  'licencia_reverso',
 ]);
 
 const PASSENGER_CORE_SLOTS: Array<{
@@ -276,24 +286,45 @@ export function getDocumentChecklistSummary(
   missingLabels: string[];
 } {
   const uploadedCards = buildUserGalleryCards(user, false, mode);
-  const hasSlot = (slot: KycDocumentSlotKey) =>
-    uploadedCards.some((c) => c.slotKey === slot);
+  const vehicleDocs =
+    mode === 'conductor'
+      ? (user.vehiculos_registrados || []).flatMap((v) => v.documentos)
+      : [];
+  const hasSlot = (slot: KycDocumentSlotKey) => {
+    if (uploadedCards.some((c) => c.slotKey === slot)) return true;
+    if (mode === 'conductor') {
+      if (vehicleDocs.some((d) => d.slotKey === slot)) return true;
+      if (
+        slot === 'tarjeta_propiedad' &&
+        (user.vehiculos_registrados || []).some((v) => Boolean(v.tarjeta_propiedad_url))
+      ) {
+        return true;
+      }
+      if (
+        slot === 'placa' &&
+        (user.vehiculos_registrados || []).some((v) => Boolean(v.placa_url))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   const checklist =
     mode === 'pasajero'
       ? [
-          { slot: 'avatar' as const, label: 'Foto de perfil / Selfie', accepts: ['avatar', 'selfie'] as KycDocumentSlotKey[] },
+          { slot: 'avatar' as const, label: 'Foto de perfil en vivo', accepts: ['avatar', 'selfie'] as KycDocumentSlotKey[] },
           { slot: 'selfie' as const, label: 'Selfie con cédula', accepts: ['selfie'] as KycDocumentSlotKey[] },
-          { slot: 'cedula_frente' as const, label: 'Cédula frente', accepts: ['cedula_frente'] as KycDocumentSlotKey[] },
-          { slot: 'cedula_reverso' as const, label: 'Cédula reverso', accepts: ['cedula_reverso'] as KycDocumentSlotKey[] },
+          { slot: 'cedula_frente' as const, label: 'Cédula (Frente)', accepts: ['cedula_frente'] as KycDocumentSlotKey[] },
+          { slot: 'cedula_reverso' as const, label: 'Cédula (Reverso)', accepts: ['cedula_reverso'] as KycDocumentSlotKey[] },
         ]
       : [
-          { slot: 'avatar' as const, label: 'Foto de perfil', accepts: ['avatar', 'selfie'] as KycDocumentSlotKey[] },
+          { slot: 'avatar' as const, label: 'Foto de perfil en vivo', accepts: ['avatar', 'selfie'] as KycDocumentSlotKey[] },
           { slot: 'selfie' as const, label: 'Selfie con cédula', accepts: ['selfie'] as KycDocumentSlotKey[] },
-          { slot: 'cedula_frente' as const, label: 'Cédula frente', accepts: ['cedula_frente'] as KycDocumentSlotKey[] },
-          { slot: 'cedula_reverso' as const, label: 'Cédula reverso', accepts: ['cedula_reverso'] as KycDocumentSlotKey[] },
+          { slot: 'cedula_frente' as const, label: 'Cédula (Frente)', accepts: ['cedula_frente'] as KycDocumentSlotKey[] },
+          { slot: 'cedula_reverso' as const, label: 'Cédula (Reverso)', accepts: ['cedula_reverso'] as KycDocumentSlotKey[] },
           { slot: 'licencia_frente' as const, label: 'Licencia de conducción', accepts: ['licencia_frente'] as KycDocumentSlotKey[] },
-          { slot: 'tarjeta_propiedad' as const, label: 'Tarjeta de propiedad', accepts: ['tarjeta_propiedad'] as KycDocumentSlotKey[] },
+          { slot: 'tarjeta_propiedad' as const, label: 'Tarjeta / Licencia de tránsito', accepts: ['tarjeta_propiedad'] as KycDocumentSlotKey[] },
           { slot: 'placa' as const, label: 'Foto de placa en vivo', accepts: ['placa'] as KycDocumentSlotKey[] },
         ];
 
@@ -490,22 +521,32 @@ export function buildUserGalleryCards(
   }
 
   let cards = Array.from(byIdentity.values());
+  const hasStructuredVehicles =
+    effectiveMode === 'conductor' && (user.vehiculos_registrados?.length || 0) > 0;
 
   // In passenger mode, show ONLY passenger documents (profile/selfie, selfie with ID, ID front & back)
   if (effectiveMode === 'pasajero') {
     cards = cards.filter((c) => PASSENGER_ALLOWED_SLOTS.has(c.slotKey));
+  } else if (hasStructuredVehicles) {
+    // When structured Moto/Carro/Taxi tabs are active, keep top gallery focused on personal + license docs
+    cards = cards.filter((c) => DRIVER_PERSONAL_AND_LICENSE_SLOTS.has(c.slotKey));
   }
 
-  // Only show missing placeholders for genuinely required docs in the active mode (no empty SOAT/vehiculo clutter)
+  // Only show missing placeholders for genuinely required docs in the active mode
   if (showMissingSlots) {
     const hasSlot = (slotKey: KycDocumentSlotKey) =>
       cards.some((c) => c.slotKey === slotKey);
     const hasAnyFacePhoto = hasSlot('avatar') || hasSlot('selfie');
     const requiredSlots =
-      effectiveMode === 'pasajero' ? PASSENGER_CORE_SLOTS : DRIVER_CORE_SLOTS;
+      effectiveMode === 'pasajero'
+        ? PASSENGER_CORE_SLOTS
+        : hasStructuredVehicles
+        ? DRIVER_CORE_SLOTS.filter((s) =>
+            DRIVER_PERSONAL_AND_LICENSE_SLOTS.has(s.slotKey)
+          )
+        : DRIVER_CORE_SLOTS;
 
     for (const slot of requiredSlots) {
-      // Avoid emitting an empty profile/avatar card when the user already uploaded a selfie
       if (slot.slotKey === 'avatar' && hasAnyFacePhoto) continue;
       if (!hasSlot(slot.slotKey)) {
         cards.push({
@@ -987,7 +1028,14 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
     };
   };
 
-  if (cards.length === 0) {
+  const effectiveMode: GalleryMode = mode ?? 'conductor';
+  const isPlainPassenger =
+    effectiveMode === 'pasajero' ||
+    (user.rol === 'pasajero' && !user.has_vehiculo_doc);
+  const showVehicleCategoriesSection =
+    !isPlainPassenger && (user.vehiculos_registrados?.length || 0) > 0;
+
+  if (cards.length === 0 && !showVehicleCategoriesSection) {
     return (
       <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-white/15 bg-[#0B1120] px-6 py-10 text-center">
         <Camera className="h-8 w-8 text-[#475569]" />
@@ -1362,6 +1410,13 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
           );
         })}
       </div>
+
+      {/* Independent Vehicle Categories Section (Moto, Carro, Taxi) — strictly hidden for passengers */}
+      {showVehicleCategoriesSection && (
+        <div className="pt-2 border-t border-white/10">
+          <DriverVehicleCategories user={user} onUserPatched={onUserPatched} />
+        </div>
+      )}
 
       {/* Full-Screen Zoomable Lightbox with Per-Photo Approve / Deny Actions */}
       {activeLightboxPhoto && lightboxIndex !== null && (

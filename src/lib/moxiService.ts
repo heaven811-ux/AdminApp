@@ -2,6 +2,7 @@ import { getSupabaseClient, withTimeout } from './supabase';
 import type {
   DocumentPhotoCategory,
   DocumentPhotoStatus,
+  DriverVehicleRecord,
   KycDocumentSlotKey,
   MoxiNotification,
   MoxiTrip,
@@ -9,6 +10,7 @@ import type {
   UserDetailsUpdatePayload,
   UserDocumentPhoto,
   UserRole,
+  VehicleCategory,
   VerificationStatus,
 } from '../types/moxi';
 
@@ -47,6 +49,7 @@ interface UserMutationRef {
 }
 
 interface VehicleDocMutationRef {
+  rowId: string;
   filterColumn: string;
   filterValue: string;
   rawRow: RawRow;
@@ -54,6 +57,94 @@ interface VehicleDocMutationRef {
 
 const userRefMap = new Map<string, UserMutationRef>();
 const vehicleDocRefMap = new Map<string, VehicleDocMutationRef[]>();
+
+export function formatVehicleCategoryLabel(category: VehicleCategory): string {
+  if (category === 'moto') return 'Moto';
+  if (category === 'taxi') return 'Taxi';
+  return 'Carro';
+}
+
+export function detectVehicleCategoryFromPath(
+  pathOrUrl: string | null | undefined
+): VehicleCategory | null {
+  const s = (pathOrUrl || '').toLowerCase();
+  if (!s) return null;
+  if (/(?:^|\/|_|-)(taxi)(?:\/|_|-|\.|$)/i.test(s)) return 'taxi';
+  if (/(?:^|\/|_|-)(moto|motocicleta|motorcycle|scooter|bike)(?:\/|_|-|\.|$)/i.test(s)) {
+    return 'moto';
+  }
+  if (/(?:^|\/|_|-)(carro|auto|automovil|car|sedan|suv|camioneta)(?:\/|_|-|\.|$)/i.test(s)) {
+    return 'carro';
+  }
+  return null;
+}
+
+export function detectVehicleCategoryFromRow(
+  row: RawRow,
+  plate?: string,
+  paths: Array<string | null | undefined> = []
+): VehicleCategory {
+  const explicitValues = [
+    row.tipo_vehiculo,
+    row.vehiculo_tipo,
+    row.categoria,
+    row.categoria_vehiculo,
+    row.vehicle_type,
+    row.vehicle_category,
+    row.clase,
+    row.clase_vehiculo,
+    row.tipo,
+    row.servicio,
+    row.tipo_servicio,
+    row.modalidad,
+  ]
+    .map((v) => asString(v, '').toLowerCase().trim())
+    .filter(Boolean);
+
+  for (const val of explicitValues) {
+    if (/\btaxi\b|servicio\s*p[uú]blico|amarillo/.test(val) && !/mototaxi|moto\s*taxi/.test(val)) {
+      return 'taxi';
+    }
+  }
+  for (const val of explicitValues) {
+    if (/(moto|motocicleta|motorcycle|scooter|ciclo|bike|mototaxi)/.test(val)) {
+      return 'moto';
+    }
+  }
+  for (const val of explicitValues) {
+    if (/(carro|auto|autom[oó]vil|sed[aá]n|suv|camioneta|hatchback|pickup|van|\bcar\b|particular)/.test(val)) {
+      return 'carro';
+    }
+  }
+
+  for (const p of paths) {
+    const fromPath = detectVehicleCategoryFromPath(p);
+    if (fromPath) return fromPath;
+  }
+
+  // Fallback: standard Colombian license plate format
+  const cleanPlate = (plate || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (/^[A-Z]{3}\d{2}[A-Z]$/.test(cleanPlate)) {
+    return 'moto';
+  }
+  if (/^[A-Z]{3}\d{3}$/.test(cleanPlate)) {
+    const color = asString(row.vehiculo_color ?? row.color_vehiculo ?? row.color, '').toLowerCase();
+    if (color.includes('amarill') || color.includes('yellow')) {
+      return 'taxi';
+    }
+    return 'carro';
+  }
+
+  return 'carro';
+}
+
+function getVehicleRowUniqueId(row: RawRow, index: number): string {
+  const rawId = asNullableString(row.id ?? row.vehiculo_id ?? row.doc_id ?? row.uuid);
+  if (rawId) return rawId;
+  const plate = extractPlateText(row);
+  if (plate) return `plate_${plate}_${index}`;
+  return `vehiculo_row_${index}`;
+}
 
 export function isPrimaryAdminEmail(email?: string | null): boolean {
   return (email || '').trim().toLowerCase() === PRIMARY_ADMIN_EMAIL;
@@ -2183,6 +2274,9 @@ export async function fetchAllUsers(): Promise<{
       .toUpperCase()
       .replace(/[^A-Z0-9]/g, '');
 
+  // STRICT ISOLATION BY EXACT USER ID:
+  // Only link vehiculos_documentos rows whose owner FK column strictly equals the user's exact ID.
+  // Never link by name, phone, plate, email, JSON substring, or single-row orphan fallback.
   const DOC_OWNER_ID_COLS = [
     'usuario_id',
     'user_id',
@@ -2196,70 +2290,20 @@ export async function fetchAllUsers(): Promise<{
     'profile_id',
     'auth_id',
     'uid',
-    'id',
   ];
 
-  const USER_ID_COLS = [
+  const USER_EXACT_ID_COLS = [
     'id',
     'usuario_id',
     'user_id',
     'id_usuario',
-    'conductor_id',
-    'propietario_id',
     'auth_id',
     'uid',
   ];
 
-  const EMAIL_COLS = [
-    'email',
-    'correo',
-    'correo_electronico',
-    'user_email',
-    'email_conductor',
-    'correo_conductor',
-    'propietario_email',
-  ];
-
-  const PHONE_COLS = [
-    'telefono',
-    'phone',
-    'celular',
-    'movil',
-    'whatsapp',
-    'phone_number',
-    'tel',
-    'telefono_conductor',
-  ];
-
-  const NAME_COLS = [
-    'nombre_completo',
-    'nombre',
-    'full_name',
-    'display_name',
-    'propietario',
-    'nombre_propietario',
-    'nombre_conductor',
-    'conductor_nombre',
-    'driver_name',
-  ];
-
-  const PLATE_COLS = [
-    'vehiculo_placa',
-    'placa',
-    'numero_placa',
-    'placa_vehiculo',
-    'license_plate',
-    'plate',
-    'plate_number',
-  ];
-
-  const normalizeCedulaKey = (value: unknown): string => {
-    const parsed = isLikelyDocumentNumber(value);
-    return parsed ? parsed.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() : '';
-  };
-
   interface DocIndexEntry {
     index: number;
+    rowId: string;
     filterColumn: string;
     filterValue: string;
     row: RawRow;
@@ -2268,58 +2312,35 @@ export async function fetchAllUsers(): Promise<{
   const docEntries: DocIndexEntry[] = docRows.map((dRow, index) => {
     const ownerCol =
       DOC_OWNER_ID_COLS.find(
-        (col) => dRow[col] !== undefined && dRow[col] !== null && asString(dRow[col], '').trim() !== ''
+        (col) =>
+          dRow[col] !== undefined &&
+          dRow[col] !== null &&
+          asString(dRow[col], '').trim() !== ''
       ) || 'id';
+    const filterVal = asString(dRow[ownerCol], '').trim();
     return {
       index,
+      rowId: getVehicleRowUniqueId(dRow, index),
       filterColumn: ownerCol,
-      filterValue: asString(dRow[ownerCol], '').trim(),
+      filterValue: filterVal,
       row: dRow,
     };
   });
 
-  // Index vehiculos_documentos by normalized IDs, email, phone, name, plate, and cedula number
-  const docsByOwnerKey = new Map<string, DocIndexEntry[]>();
-  const pushDocKey = (key: string, entry: DocIndexEntry) => {
-    if (!key) return;
-    const list = docsByOwnerKey.get(key) || [];
-    if (!list.some((item) => item.row === entry.row)) {
-      list.push(entry);
-      docsByOwnerKey.set(key, list);
-    }
-  };
-
+  const docsByExactOwnerId = new Map<string, DocIndexEntry[]>();
   for (const entry of docEntries) {
     const dRow = entry.row;
-    DOC_OWNER_ID_COLS.forEach((k) => {
-      const v = asString(dRow[k], '').trim().toLowerCase();
-      if (v) pushDocKey(`id:${v}`, entry);
+    const ownerValues = new Set<string>();
+    DOC_OWNER_ID_COLS.forEach((col) => {
+      const v = asString(dRow[col], '').trim();
+      if (v) ownerValues.add(v);
     });
-    EMAIL_COLS.forEach((k) => {
-      const v = asString(dRow[k], '').trim().toLowerCase();
-      if (v) pushDocKey(`email:${v}`, entry);
-    });
-    PHONE_COLS.forEach((k) => {
-      const digits = normalizePhoneDigits(dRow[k]);
-      if (digits) {
-        pushDocKey(`phone:${digits}`, entry);
-        if (digits.length > 10) pushDocKey(`phone10:${digits.slice(-10)}`, entry);
-        if (digits.length >= 7) pushDocKey(`phone7:${digits.slice(-7)}`, entry);
+    ownerValues.forEach((ownerId) => {
+      const list = docsByExactOwnerId.get(ownerId) || [];
+      if (!list.some((item) => item.index === entry.index)) {
+        list.push(entry);
+        docsByExactOwnerId.set(ownerId, list);
       }
-    });
-    NAME_COLS.forEach((k) => {
-      const name = normalizeMatchText(dRow[k]);
-      if (name.length >= 3) pushDocKey(`name:${name}`, entry);
-    });
-    PLATE_COLS.forEach((k) => {
-      const plate = normalizePlateKey(dRow[k]);
-      if (plate.length >= 4 && plate !== 'SINPLACA') {
-        pushDocKey(`plate:${plate}`, entry);
-      }
-    });
-    CEDULA_NUMBER_COLUMN_CANDIDATES.forEach((k) => {
-      const docKey = normalizeCedulaKey(dRow[k]);
-      if (docKey.length >= 5) pushDocKey(`doc:${docKey}`, entry);
     });
   }
 
@@ -2338,152 +2359,46 @@ export async function fetchAllUsers(): Promise<{
 
   const matchedEntriesByUserId = new Map<string, DocIndexEntry[]>();
   const matchedDocIndices = new Set<number>();
-  const matchReasonByDocIdx = new Map<number, string>();
 
-  // Tier 1: Exact cross-join by ID, email, phone, name, plate, or document number (collects ALL matching rows)
   userRows.forEach((row, idx) => {
     const user = users[idx];
-    const keys: Array<{ key: string; reason: string }> = [
-      { key: `id:${user.id.trim().toLowerCase()}`, reason: 'id' },
-    ];
-    USER_ID_COLS.forEach((k) => {
-      const v = asString(row[k], '').trim().toLowerCase();
-      if (v) keys.push({ key: `id:${v}`, reason: k });
-    });
-    EMAIL_COLS.forEach((k) => {
-      const v = asString(row[k], '').trim().toLowerCase();
-      if (v) keys.push({ key: `email:${v}`, reason: 'email' });
-    });
-    if (user.email) {
-      keys.push({ key: `email:${user.email.trim().toLowerCase()}`, reason: 'email' });
-    }
-    PHONE_COLS.forEach((k) => {
-      const digits = normalizePhoneDigits(row[k]);
-      if (digits) {
-        keys.push({ key: `phone:${digits}`, reason: 'telefono' });
-        if (digits.length > 10) keys.push({ key: `phone10:${digits.slice(-10)}`, reason: 'telefono' });
-        if (digits.length >= 7) keys.push({ key: `phone7:${digits.slice(-7)}`, reason: 'telefono' });
-      }
-    });
-    NAME_COLS.forEach((k) => {
-      const name = normalizeMatchText(row[k]);
-      if (name.length >= 3) keys.push({ key: `name:${name}`, reason: 'nombre' });
-    });
-    if (user.nombre) {
-      const name = normalizeMatchText(user.nombre);
-      if (name.length >= 3) keys.push({ key: `name:${name}`, reason: 'nombre' });
-    }
-    PLATE_COLS.forEach((k) => {
-      const plate = normalizePlateKey(row[k]);
-      if (plate.length >= 4 && plate !== 'SINPLACA') {
-        keys.push({ key: `plate:${plate}`, reason: 'placa' });
-      }
-    });
-    CEDULA_NUMBER_COLUMN_CANDIDATES.forEach((k) => {
-      const docKey = normalizeCedulaKey(row[k]);
-      if (docKey.length >= 5) {
-        keys.push({ key: `doc:${docKey}`, reason: 'cedula' });
-      }
+    const exactIds = new Set<string>();
+    if (user.id.trim()) exactIds.add(user.id.trim());
+    USER_EXACT_ID_COLS.forEach((col) => {
+      const v = asString(row[col], '').trim();
+      if (v) exactIds.add(v);
     });
 
     const hits: DocIndexEntry[] = [];
-    for (const { key, reason } of keys) {
-      const found = docsByOwnerKey.get(key) || [];
+    exactIds.forEach((uid) => {
+      const found = docsByExactOwnerId.get(uid) || [];
       for (const entry of found) {
         if (!hits.some((h) => h.index === entry.index)) {
           hits.push(entry);
           matchedDocIndices.add(entry.index);
-          if (!matchReasonByDocIdx.has(entry.index)) {
-            matchReasonByDocIdx.set(entry.index, reason);
-          }
         }
       }
-    }
+    });
+
     if (hits.length > 0) {
       matchedEntriesByUserId.set(user.id, hits);
     }
   });
 
-  // Tier 1.5: Match unmatched vehiculos_documentos rows if serialized row contains a user ID, email, cedula, plate, phone, or name
-  for (const entry of docEntries) {
-    if (matchedDocIndices.has(entry.index)) continue;
-    const serialized = JSON.stringify(entry.row).toLowerCase();
-    const serializedAlphaNum = serialized.replace(/[^a-z0-9]/g, '');
-    const serializedDigits = serialized.replace(/\D/g, '');
-    const matchedUser = users.find((u) => {
-      const uid = u.id.trim().toLowerCase();
-      if (uid.length >= 8 && serialized.includes(uid)) return true;
-      const email = u.email.trim().toLowerCase();
-      if (email.length >= 6 && serialized.includes(email)) return true;
-      const docKey = normalizeCedulaKey(u.numero_cedula);
-      if (docKey.length >= 6 && serializedAlphaNum.includes(docKey)) return true;
-      const plateKey = normalizePlateKey(u.vehiculo_placa).toLowerCase();
-      if (plateKey.length >= 5 && plateKey !== 'sinplaca' && serializedAlphaNum.includes(plateKey)) {
-        return true;
-      }
-      const phoneDigits = normalizePhoneDigits(u.telefono);
-      if (phoneDigits.length >= 7 && serializedDigits.includes(phoneDigits.slice(-10))) {
-        return true;
-      }
-      const normName = normalizeMatchText(u.nombre);
-      if (normName.length >= 6 && normalizeMatchText(serialized).includes(normName)) {
-        return true;
-      }
-      return false;
-    });
-    if (matchedUser) {
-      const list = matchedEntriesByUserId.get(matchedUser.id) || [];
-      list.push(entry);
-      matchedEntriesByUserId.set(matchedUser.id, list);
-      matchedDocIndices.add(entry.index);
-      matchReasonByDocIdx.set(entry.index, 'row_content_match');
-    }
-  }
-
-  // Tier 2: Single-row fallback — if there is 1 unmatched row in vehiculos_documentos, link it to the best driver candidate
   const unmatchedDocs = docEntries.filter((e) => !matchedDocIndices.has(e.index));
-  if (unmatchedDocs.length === 1 && users.length > 0) {
-    const orphanDoc = unmatchedDocs[0];
-    const targetUser =
-      users.find((u) => u.rol === 'conductor' && !matchedEntriesByUserId.has(u.id)) ||
-      users.find(
-        (u) =>
-          !matchedEntriesByUserId.has(u.id) &&
-          (u.documentos_galeria.length > 0 ||
-            Boolean(u.avatar_url || u.selfie_url || u.vehiculo_placa !== 'Sin placa'))
-      ) ||
-      users.find((u) => !matchedEntriesByUserId.has(u.id) && u.rol === 'admin') ||
-      users[0];
-
-    const list = matchedEntriesByUserId.get(targetUser.id) || [];
-    list.push(orphanDoc);
-    matchedEntriesByUserId.set(targetUser.id, list);
-    matchedDocIndices.add(orphanDoc.index);
-    matchReasonByDocIdx.set(orphanDoc.index, 'single_row_fallback');
-  }
-
   if (unmatchedDocs.length > 0) {
     console.info(
-      `[Moxi KYC Sync] Filas sin vincular en ${VEHICLE_DOCS_TABLE}: ${unmatchedDocs.length}`,
-      unmatchedDocs.map((d) => ({
-        index: d.index,
-        columns: Object.keys(d.row),
-        placa: extractPlateText(d.row),
-        ownerVal: d.filterValue,
-      }))
+      `[Moxi KYC Isolation] ${unmatchedDocs.length} fila(s) en ${VEHICLE_DOCS_TABLE} ignoradas por no coincidir exactamente con ningún usuario_id / user_id.`
     );
   }
 
-  // Merge ALL matched vehiculos_documentos rows & photo statuses into each user
+  // Merge strictly matched vehiculos_documentos rows & build independent DriverVehicleRecord entries
   users.forEach((user, idx) => {
     const row = userRows[idx];
     const matchedEntries = matchedEntriesByUserId.get(user.id) || [];
     const combinedGallery: UserDocumentPhoto[] = [...user.documentos_galeria];
-    const platesSet = new Set<string>(
-      user.vehiculo_placa && user.vehiculo_placa !== 'Sin placa'
-        ? [user.vehiculo_placa]
-        : []
-    );
+    const platesSet = new Set<string>();
+    const vehicleRecords: DriverVehicleRecord[] = [];
 
     if (matchedEntries.length > 0) {
       user.has_vehiculo_doc = true;
@@ -2495,6 +2410,7 @@ export async function fetchAllUsers(): Promise<{
       vehicleDocRefMap.set(
         user.id,
         matchedEntries.map((m) => ({
+          rowId: m.rowId,
           filterColumn: m.filterColumn,
           filterValue: m.filterValue,
           rawRow: m.row,
@@ -2509,7 +2425,7 @@ export async function fetchAllUsers(): Promise<{
           VEHICLE_DOCS_TABLE
         );
 
-        // Keep admin/coordinator/moderator intact; promote pasajero with vehicle doc to conductor
+        // Keep admin/coordinator/moderator intact; promote pasajero ONLY when they own a matching vehicle doc row
         if (user.rol === 'pasajero') {
           user.rol = 'conductor';
         }
@@ -2531,7 +2447,7 @@ export async function fetchAllUsers(): Promise<{
           user.terminos_ley_1581_fecha = docNormalized.terminos_ley_1581_fecha;
         }
 
-        // Also scan every column containing placa, vehiculo, or moto in this row for an image path/URL
+        // Scan this specific vehicle row for plate photo (explicit columns, then unused _path/_url columns in THIS row)
         let rowPlatePhoto = docNormalized.placa_url;
         if (!rowPlatePhoto) {
           for (const [colKey, colVal] of Object.entries(entry.row)) {
@@ -2542,6 +2458,126 @@ export async function fetchAllUsers(): Promise<{
           }
         }
 
+        const rowDocs: UserDocumentPhoto[] = [...docNormalized.documentos_galeria];
+        if (!rowPlatePhoto) {
+          const usedRowIdentities = new Set<string>();
+          rowDocs.forEach((p) => {
+            if (p.slotKey !== 'placa' && p.slotKey !== 'vehiculo' && p.slotKey !== 'otro') {
+              const id = canonicalizePhotoIdentity(p.rawPath || p.url);
+              if (id) usedRowIdentities.add(id);
+            }
+          });
+          const rowCandidates: Array<{ priority: number; fieldKey: string; rawPath: string }> = [];
+          for (const [colKey, colVal] of Object.entries(entry.row)) {
+            if (!/(?:_path|_url)$/i.test(colKey)) continue;
+            if (typeof colVal !== 'string') continue;
+            const trimmed = colVal.trim();
+            if (!trimmed || !isLikelyImageValue(trimmed)) continue;
+            const canon = canonicalizePhotoIdentity(trimmed);
+            if (!canon || usedRowIdentities.has(canon)) continue;
+            const priority = /(placa|plate)/i.test(colKey)
+              ? 3
+              : /(vehiculo|vehicle|moto|carro|taxi)/i.test(colKey)
+              ? 2
+              : 1;
+            rowCandidates.push({ priority, fieldKey: colKey, rawPath: trimmed });
+          }
+          rowCandidates.sort((a, b) => b.priority - a.priority);
+          if (rowCandidates[0]) {
+            rowPlatePhoto = rowCandidates[0].rawPath;
+            const resolved = resolveCandidateImageUrl(
+              rowCandidates[0].rawPath,
+              rowCandidates[0].fieldKey,
+              VEHICLE_DOCS_TABLE
+            );
+            rowDocs.push({
+              id: `${VEHICLE_DOCS_TABLE}:${entry.rowId}:${rowCandidates[0].fieldKey}`,
+              fieldKey: rowCandidates[0].fieldKey,
+              sourceTable: VEHICLE_DOCS_TABLE,
+              category: 'vehiculo',
+              slotKey: 'placa',
+              label: 'Foto de placa en vivo',
+              subtitle: 'Verificación visual de la matrícula',
+              url: resolved?.url || rowCandidates[0].rawPath,
+              rawPath: rowCandidates[0].rawPath,
+              estado: 'pendiente',
+              motivo_rechazo: null,
+            });
+          }
+        }
+
+        const vehicleCategory = detectVehicleCategoryFromRow(
+          entry.row,
+          docNormalized.vehiculo_placa,
+          [
+            rowPlatePhoto,
+            docNormalized.tarjeta_propiedad_url,
+            docNormalized.soat_url,
+            docNormalized.vehiculo_url,
+            ...rowDocs.map((d) => d.rawPath),
+          ]
+        );
+
+        const rowFallbackStatus: DocumentPhotoStatus =
+          docNormalized.estado_verificacion === 'aprobado'
+            ? 'aprobado'
+            : docNormalized.estado_verificacion === 'rechazado'
+            ? 'rechazado'
+            : 'pendiente';
+
+        const vehicleOnlyDocs: UserDocumentPhoto[] = deduplicateGalleryPhotos(rowDocs)
+          .filter(
+            (p) =>
+              p.slotKey === 'placa' ||
+              p.slotKey === 'tarjeta_propiedad' ||
+              p.slotKey === 'soat' ||
+              p.slotKey === 'vehiculo' ||
+              p.slotKey === 'otro'
+          )
+          .map((p) => {
+            const meta = lookupPhotoStatusAndReason(
+              p,
+              [entry.row],
+              rowFallbackStatus
+            );
+            return {
+              ...p,
+              id: `${entry.rowId}:${p.id}`,
+              estado: meta.estado,
+              motivo_rechazo: meta.motivo_rechazo,
+              vehicleCategory,
+              vehicleRowId: entry.rowId,
+            };
+          });
+
+        const taggedAllDocs = rowDocs.map((p) => ({
+          ...p,
+          id: `${entry.rowId}:${p.id}`,
+          vehicleCategory,
+          vehicleRowId: entry.rowId,
+        }));
+
+        vehicleRecords.push({
+          id: entry.rowId,
+          filterColumn: entry.filterColumn,
+          filterValue: entry.filterValue,
+          categoria: vehicleCategory,
+          tipoLabel: formatVehicleCategoryLabel(vehicleCategory),
+          placa: docNormalized.vehiculo_placa || 'Sin placa',
+          marca: docNormalized.vehiculo_marca,
+          modelo: docNormalized.vehiculo_modelo,
+          color: docNormalized.vehiculo_color,
+          anio: docNormalized.vehiculo_anio,
+          estado_verificacion: docNormalized.estado_verificacion,
+          motivo_rechazo: docNormalized.motivo_rechazo,
+          placa_url: rowPlatePhoto,
+          tarjeta_propiedad_url: docNormalized.tarjeta_propiedad_url,
+          soat_url: docNormalized.soat_url,
+          vehiculo_url: docNormalized.vehiculo_url,
+          documentos: vehicleOnlyDocs,
+          rawRow: entry.row,
+        });
+
         if (
           docNormalized.vehiculo_placa &&
           docNormalized.vehiculo_placa !== 'Sin placa'
@@ -2549,7 +2585,6 @@ export async function fetchAllUsers(): Promise<{
           platesSet.add(docNormalized.vehiculo_placa);
         }
 
-        // Prefer the row's plate if we don't have one yet, OR if this row carries a live plate photo
         if (docNormalized.vehiculo_placa !== 'Sin placa') {
           if (user.vehiculo_placa === 'Sin placa' || rowPlatePhoto) {
             user.vehiculo_placa = docNormalized.vehiculo_placa;
@@ -2562,7 +2597,7 @@ export async function fetchAllUsers(): Promise<{
           docNormalized.vehiculo_modelo || user.vehiculo_modelo;
         user.vehiculo_color =
           docNormalized.vehiculo_color || user.vehiculo_color;
-        user.vehiculo_tipo = docNormalized.vehiculo_tipo || user.vehiculo_tipo;
+        user.vehiculo_tipo = docNormalized.vehiculo_tipo || formatVehicleCategoryLabel(vehicleCategory);
         user.vehiculo_anio = docNormalized.vehiculo_anio || user.vehiculo_anio;
 
         user.avatar_url = user.avatar_url || docNormalized.avatar_url;
@@ -2581,12 +2616,7 @@ export async function fetchAllUsers(): Promise<{
         user.cedula_reverso_url =
           docNormalized.cedula_reverso_url || user.cedula_reverso_url;
 
-        combinedGallery.push(...docNormalized.documentos_galeria);
-
-        console.info(
-          `[Moxi KYC Join] ${VEHICLE_DOCS_TABLE}[${entry.index}] (${docNormalized.vehiculo_placa}) → ${user.nombre} (${user.email}) vía "${matchReasonByDocIdx.get(entry.index)}" · ${docNormalized.documentos_galeria.length} fotos detectadas`,
-          docNormalized.documentos_galeria.map((p) => `${p.fieldKey} → ${p.rawPath}`)
-        );
+        combinedGallery.push(...taggedAllDocs);
 
         if (
           entry.row.estado_verificacion !== undefined ||
@@ -2602,103 +2632,25 @@ export async function fetchAllUsers(): Promise<{
         user.motivo_rechazo =
           docNormalized.motivo_rechazo ?? user.motivo_rechazo;
       }
+    } else if (user.rol === 'pasajero') {
+      // Strictly strip any stray vehicle metadata on a passenger with no vehiculos_documentos rows
+      user.vehiculo_placa = 'Sin placa';
+      user.vehiculo_marca = '';
+      user.vehiculo_modelo = '';
+      user.vehiculo_color = '';
+      user.vehiculo_tipo = '';
+      user.vehiculo_anio = '';
+      user.placa_url = null;
+      user.tarjeta_propiedad_url = null;
+      user.soat_url = null;
+      user.vehiculo_url = null;
+      user.licencia_url = null;
+      user.licencia_reverso_url = null;
+    } else if (user.vehiculo_placa && user.vehiculo_placa !== 'Sin placa') {
+      platesSet.add(user.vehiculo_placa);
     }
 
-    // Fallback 1: check any existing placa photo in combinedGallery
-    if (!user.placa_url) {
-      const candidatePlateFromGallery = combinedGallery.find(
-        (p) => p.slotKey === 'placa'
-      );
-      if (candidatePlateFromGallery) {
-        user.placa_url =
-          candidatePlateFromGallery.rawPath || candidatePlateFromGallery.url;
-      }
-    }
-
-    // Fallback 2: scan ALL columns ending in _path or _url across vehiculos_documentos (and usuarios)
-    // that are NOT already used by another KYC card (avatar, selfie, cedula, licencia, tarjeta, soat)
-    if (!user.placa_url) {
-      const usedOtherIdentities = new Set<string>();
-      const registerUsed = (val: string | null | undefined) => {
-        if (!val) return;
-        const id = canonicalizePhotoIdentity(val);
-        if (id) usedOtherIdentities.add(id);
-      };
-      registerUsed(user.avatar_url);
-      registerUsed(user.selfie_url);
-      registerUsed(user.cedula_url);
-      registerUsed(user.cedula_reverso_url);
-      registerUsed(user.licencia_url);
-      registerUsed(user.licencia_reverso_url);
-      registerUsed(user.tarjeta_propiedad_url);
-      registerUsed(user.soat_url);
-      combinedGallery.forEach((p) => {
-        if (p.slotKey !== 'placa' && p.slotKey !== 'vehiculo' && p.slotKey !== 'otro') {
-          registerUsed(p.rawPath || p.url);
-        }
-      });
-
-      const candidates: Array<{
-        priority: number;
-        sourceTable: string;
-        fieldKey: string;
-        rawPath: string;
-      }> = [];
-
-      const scanRowForUnusedPathOrUrl = (targetRow: RawRow, tableLabel: string) => {
-        for (const [colKey, colVal] of Object.entries(targetRow)) {
-          if (!/(?:_path|_url)$/i.test(colKey)) continue;
-          if (typeof colVal !== 'string') continue;
-          const trimmed = colVal.trim();
-          if (!trimmed || !isLikelyImageValue(trimmed)) continue;
-          const canon = canonicalizePhotoIdentity(trimmed);
-          if (!canon || usedOtherIdentities.has(canon)) continue;
-
-          let priority = 0;
-          if (/(placa|plate)/i.test(colKey)) priority = 3;
-          else if (/(vehiculo|vehicle|moto|carro)/i.test(colKey)) priority = 2;
-          else if (tableLabel === VEHICLE_DOCS_TABLE) priority = 1;
-          else continue;
-
-          candidates.push({
-            priority,
-            sourceTable: tableLabel,
-            fieldKey: colKey,
-            rawPath: trimmed,
-          });
-        }
-      };
-
-      matchedEntries.forEach((m) =>
-        scanRowForUnusedPathOrUrl(m.row, VEHICLE_DOCS_TABLE)
-      );
-      scanRowForUnusedPathOrUrl(row, USERS_TABLE);
-
-      candidates.sort((a, b) => b.priority - a.priority);
-      const best = candidates[0];
-      if (best) {
-        user.placa_url = best.rawPath;
-        const resolved = resolveCandidateImageUrl(
-          best.rawPath,
-          best.fieldKey,
-          best.sourceTable
-        );
-        combinedGallery.push({
-          id: `${best.sourceTable}:${best.fieldKey}:plate_fallback`,
-          fieldKey: best.fieldKey,
-          sourceTable: best.sourceTable,
-          category: 'vehiculo',
-          slotKey: 'placa',
-          label: 'Foto de placa en vivo',
-          subtitle: `Detectada en ${best.sourceTable}.${best.fieldKey}`,
-          url: resolved?.url || best.rawPath,
-          rawPath: best.rawPath,
-          estado: 'pendiente',
-          motivo_rechazo: null,
-        });
-      }
-    }
-
+    user.vehiculos_registrados = vehicleRecords;
     user.placas_registradas = Array.from(platesSet);
 
     const fallbackPhotoStatus: DocumentPhotoStatus =
@@ -2712,11 +2664,28 @@ export async function fetchAllUsers(): Promise<{
       row,
     ];
 
-    user.documentos_galeria = deduplicateGalleryPhotos(combinedGallery).map(
+    const filteredGallery =
+      user.rol === 'pasajero' && matchedEntries.length === 0
+        ? combinedGallery.filter(
+            (p) =>
+              p.slotKey === 'avatar' ||
+              p.slotKey === 'selfie' ||
+              p.slotKey === 'cedula_frente' ||
+              p.slotKey === 'cedula_reverso'
+          )
+        : combinedGallery;
+
+    user.documentos_galeria = deduplicateGalleryPhotos(filteredGallery).map(
       (photo) => {
         const meta = lookupPhotoStatusAndReason(
           photo,
-          lookupRows,
+          photo.vehicleRowId
+            ? [
+                ...(matchedEntries
+                  .filter((m) => m.rowId === photo.vehicleRowId)
+                  .map((m) => m.row)),
+              ]
+            : lookupRows,
           fallbackPhotoStatus
         );
         return {
@@ -2747,7 +2716,7 @@ export async function fetchAllUsers(): Promise<{
     }
   });
 
-  // Pre-resolve signed URLs for avatar/selfie thumbnails & kyc-documentos photos in parallel
+  // Pre-resolve signed URLs strictly for each user's photos and vehicle records
   await Promise.allSettled(
     users.flatMap((u) => {
       const tasks: Promise<void>[] = [];
@@ -2773,6 +2742,31 @@ export async function fetchAllUsers(): Promise<{
             if (res.url) doc.url = res.url;
           })
         );
+      });
+
+      (u.vehiculos_registrados || []).forEach((v) => {
+        v.documentos.forEach((doc) => {
+          const candidate = doc.rawPath || doc.url;
+          if (!candidate || /^data:image\//i.test(candidate)) return;
+          if (!extractKycStoragePath(candidate)) return;
+          tasks.push(
+            resolveKycPhotoUrl(candidate).then((res) => {
+              if (res.url) doc.url = res.url;
+            })
+          );
+        });
+        resolveField(v.placa_url, (url) => {
+          v.placa_url = url;
+        });
+        resolveField(v.tarjeta_propiedad_url, (url) => {
+          v.tarjeta_propiedad_url = url;
+        });
+        resolveField(v.soat_url, (url) => {
+          v.soat_url = url;
+        });
+        resolveField(v.vehiculo_url, (url) => {
+          v.vehiculo_url = url;
+        });
       });
 
       resolveField(u.avatar_url, (url) => {
@@ -2810,16 +2804,27 @@ export async function fetchAllUsers(): Promise<{
     })
   );
 
-  // Auto-map confirmed canonical files inside kyc-documentos/{userId}/ via createSignedUrl
-  // even when corresponding columns in usuarios / vehiculos_documentos are null.
+  // Auto-map confirmed canonical files strictly inside kyc-documentos/{user.id}/ via createSignedUrl.
+  // Passengers without vehiculos_documentos ONLY probe personal identity files.
   await Promise.allSettled(
     users.map(async (u) => {
+      const isPlainPassenger = u.rol === 'pasajero' && !u.has_vehiculo_doc;
       const canonicalMap = await resolveUserStorageKycFiles(u);
       const entries = Object.values(canonicalMap);
       if (entries.length === 0) return;
 
       const addedDocs: UserDocumentPhoto[] = [];
       for (const entry of entries) {
+        if (
+          isPlainPassenger &&
+          entry.slotKey !== 'avatar' &&
+          entry.slotKey !== 'selfie' &&
+          entry.slotKey !== 'cedula_frente' &&
+          entry.slotKey !== 'cedula_reverso'
+        ) {
+          continue;
+        }
+
         if (entry.slotKey === 'avatar' && !u.avatar_url) {
           u.avatar_url = entry.url;
         } else if (entry.slotKey === 'cedula_frente' && !u.cedula_url) {
@@ -3642,7 +3647,10 @@ export async function saveUserAndDocsChanges(
  */
 export async function updateIndividualDocumentStatus(
   user: MoxiUser,
-  photo: Pick<UserDocumentPhoto, 'fieldKey' | 'slotKey' | 'label' | 'sourceTable'>,
+  photo: Pick<
+    UserDocumentPhoto,
+    'fieldKey' | 'slotKey' | 'label' | 'sourceTable' | 'vehicleRowId' | 'vehicleCategory'
+  >,
   status: DocumentPhotoStatus,
   reason?: string
 ): Promise<{
@@ -3655,7 +3663,11 @@ export async function updateIndividualDocumentStatus(
   const idCol = ref?.idColumn || user.id_column || 'id';
   const idVal = ref?.idValue || user.id;
   const rawUsuario = ref?.rawRow || user.raw_usuario || {};
-  const docRefs = vehicleDocRefMap.get(user.id) || [];
+  const allDocRefs = vehicleDocRefMap.get(user.id) || [];
+  // Scope strictly to the target vehicle row when approving/denying a document inside Moto, Carro, or Taxi
+  const scopedDocRefs = photo.vehicleRowId
+    ? allDocRefs.filter((r) => r.rowId === photo.vehicleRowId)
+    : allDocRefs;
 
   const statusCols = getSlotStatusAliases(photo.slotKey, photo.fieldKey);
   const reasonCols = getSlotReasonAliases(photo.slotKey, photo.fieldKey);
@@ -3666,7 +3678,6 @@ export async function updateIndividualDocumentStatus(
     const keys = Object.keys(rawRow);
     const patch: RawRow = {};
 
-    // 1. Flat per-document status column
     const statusMatch = statusCols.find((c) => keys.includes(c));
     if (statusMatch) {
       const isBoolCol =
@@ -3676,14 +3687,12 @@ export async function updateIndividualDocumentStatus(
       persistedPerPhoto = true;
     }
 
-    // 2. Flat per-document rejection reason column
     const reasonMatch = reasonCols.find((c) => keys.includes(c));
     if (reasonMatch) {
       patch[reasonMatch] = status === 'rechazado' ? cleanReason || 'Foto rechazada' : null;
       persistedPerPhoto = true;
     }
 
-    // 3. JSON / JSONB map column
     const jsonMatch = JSON_STATUS_COLUMN_CANDIDATES.find((c) => keys.includes(c));
     if (jsonMatch) {
       const currentObj = parseMaybeJsonObject(rawRow[jsonMatch]) || {};
@@ -3731,23 +3740,29 @@ export async function updateIndividualDocumentStatus(
     return true;
   };
 
-  // Prefer vehiculos_documentos first, then usuarios
-  for (const docRef of docRefs) {
+  for (const docRef of scopedDocRefs) {
     const patch = tryBuildPatchForRow(docRef.rawRow);
+    const rowIdCol =
+      docRef.rawRow.id !== undefined && docRef.rawRow.id !== null
+        ? 'id'
+        : docRef.filterColumn;
+    const rowIdVal =
+      rowIdCol === 'id' ? String(docRef.rawRow.id) : docRef.filterValue;
     await applyPatchToRow(
       VEHICLE_DOCS_TABLE,
-      docRef.filterColumn,
-      docRef.filterValue,
+      rowIdCol,
+      rowIdVal,
       docRef.rawRow,
       patch
     );
   }
 
-  const userPatch = tryBuildPatchForRow(rawUsuario);
-  await applyPatchToRow(USERS_TABLE, idCol, idVal, rawUsuario, userPatch);
+  // Only update usuarios table if not scoped to a single specific vehicle row
+  if (!photo.vehicleRowId) {
+    const userPatch = tryBuildPatchForRow(rawUsuario);
+    await applyPatchToRow(USERS_TABLE, idCol, idVal, rawUsuario, userPatch);
+  }
 
-  // If no per-photo status column exists yet, persist overall reason/status on rejection
-  // (or update overall approval flag if rejecting/observing) so Supabase always records the decision.
   let nextEstadoVerificacion = user.estado_verificacion;
   let nextMotivo = user.motivo_rechazo;
 
@@ -3783,23 +3798,37 @@ export async function updateIndividualDocumentStatus(
       },
     ];
 
-    for (const docRef of docRefs) {
+    for (const docRef of scopedDocRefs) {
       const p = pickExistingColumnPatch(docRef.rawRow, fallbackGroups);
-      if (await applyPatchToRow(VEHICLE_DOCS_TABLE, docRef.filterColumn, docRef.filterValue, docRef.rawRow, p)) {
+      const rowIdCol =
+        docRef.rawRow.id !== undefined && docRef.rawRow.id !== null
+          ? 'id'
+          : docRef.filterColumn;
+      const rowIdVal =
+        rowIdCol === 'id' ? String(docRef.rawRow.id) : docRef.filterValue;
+      if (await applyPatchToRow(VEHICLE_DOCS_TABLE, rowIdCol, rowIdVal, docRef.rawRow, p)) {
+        if (!photo.vehicleRowId) {
+          nextEstadoVerificacion = 'rechazado';
+          nextMotivo = note;
+        }
+      }
+    }
+
+    if (!photo.vehicleRowId) {
+      const up = pickExistingColumnPatch(rawUsuario, fallbackGroups);
+      if (await applyPatchToRow(USERS_TABLE, idCol, idVal, rawUsuario, up)) {
         nextEstadoVerificacion = 'rechazado';
         nextMotivo = note;
       }
     }
-
-    const up = pickExistingColumnPatch(rawUsuario, fallbackGroups);
-    if (await applyPatchToRow(USERS_TABLE, idCol, idVal, rawUsuario, up)) {
-      nextEstadoVerificacion = 'rechazado';
-      nextMotivo = note;
-    }
   }
 
   const updatedGallery = user.documentos_galeria.map((item) => {
-    if (item.fieldKey === photo.fieldKey || item.slotKey === photo.slotKey) {
+    const matchesTarget = photo.vehicleRowId
+      ? item.vehicleRowId === photo.vehicleRowId &&
+        (item.fieldKey === photo.fieldKey || item.slotKey === photo.slotKey)
+      : item.fieldKey === photo.fieldKey || item.slotKey === photo.slotKey;
+    if (matchesTarget) {
       return {
         ...item,
         estado: status,
@@ -3810,53 +3839,49 @@ export async function updateIndividualDocumentStatus(
     return item;
   });
 
-  // If every uploaded KYC photo is approved, keep clear status metadata updated
-  if (
-    status === 'aprobado' &&
-    updatedGallery.length > 0 &&
-    updatedGallery.every((d) => d.estado === 'aprobado')
-  ) {
-    const approveGroups = [
-      {
-        candidates: [
-          'estado_verificacion',
-          'verification_status',
-          'estado_aprobacion',
-          'estado_documentos',
-          'estado_docs',
-        ],
-        value: 'aprobado',
-      },
-      {
-        candidates: ['verificado', 'verified', 'aprobado', 'is_approved', 'documentos_aprobados'],
-        value: true,
-      },
-    ];
-    for (const docRef of docRefs) {
-      const p = pickExistingColumnPatch(docRef.rawRow, approveGroups);
-      await applyPatchToRow(
-        VEHICLE_DOCS_TABLE,
-        docRef.filterColumn,
-        docRef.filterValue,
-        docRef.rawRow,
-        p
-      );
-    }
-    const up = pickExistingColumnPatch(rawUsuario, approveGroups);
-    await applyPatchToRow(USERS_TABLE, idCol, idVal, rawUsuario, up);
-    nextEstadoVerificacion = 'aprobado';
-    nextMotivo = null;
-  }
+  const updatedVehicles = (user.vehiculos_registrados || []).map((vehicle) => {
+    if (photo.vehicleRowId && vehicle.id !== photo.vehicleRowId) return vehicle;
+    if (!photo.vehicleRowId) return vehicle;
+    const nextDocs = vehicle.documentos.map((doc) => {
+      if (doc.fieldKey === photo.fieldKey || doc.slotKey === photo.slotKey) {
+        return {
+          ...doc,
+          estado: status,
+          motivo_rechazo:
+            status === 'rechazado' ? cleanReason || 'Foto rechazada' : null,
+        };
+      }
+      return doc;
+    });
+    const nextVehicleStatus: VerificationStatus =
+      status === 'rechazado'
+        ? 'rechazado'
+        : nextDocs.length > 0 && nextDocs.every((d) => d.estado === 'aprobado')
+        ? 'aprobado'
+        : vehicle.estado_verificacion;
+    return {
+      ...vehicle,
+      documentos: nextDocs,
+      estado_verificacion: nextVehicleStatus,
+      motivo_rechazo:
+        status === 'rechazado'
+          ? `${photo.label}: ${cleanReason || 'Foto rechazada'}`
+          : nextVehicleStatus === 'aprobado'
+          ? null
+          : vehicle.motivo_rechazo,
+    };
+  });
 
   return {
     updatedTables,
     persistedPerPhoto,
     updatedUserPatch: {
       documentos_galeria: updatedGallery,
+      vehiculos_registrados: updatedVehicles,
       estado_verificacion: nextEstadoVerificacion,
       motivo_rechazo: nextMotivo,
       raw_usuario: { ...rawUsuario },
-      raw_vehiculo_doc: docRefs[0]?.rawRow ? { ...docRefs[0].rawRow } : user.raw_vehiculo_doc,
+      raw_vehiculo_doc: allDocRefs[0]?.rawRow ? { ...allDocRefs[0].rawRow } : user.raw_vehiculo_doc,
     },
   };
 }
@@ -4236,45 +4261,10 @@ const VEHICLE_COLUMN_WRITE_CANDIDATES = [
 ];
 
 function collectUserStorageFolders(user: MoxiUser): string[] {
-  const folders = new Set<string>();
-  const addFolder = (raw: string | null | undefined) => {
-    const clean = (raw || '').trim().replace(/^\/+|\/+$/g, '');
-    if (clean && !clean.includes(' ')) {
-      folders.add(clean);
-    }
-  };
-
-  addFolder(user.id);
-
-  // Extract parent folder(s) from any already-loaded Storage path (e.g. "conductores/<uuid>/selfie.jpg")
-  user.documentos_galeria.forEach((doc) => {
-    const p = extractKycStoragePath(doc.rawPath || doc.url || '');
-    if (!p) return;
-    const parts = p.split('/').filter(Boolean);
-    if (parts.length >= 2) {
-      parts.pop();
-      addFolder(parts.join('/'));
-      if (parts.length >= 2) {
-        addFolder(parts[parts.length - 1]);
-      }
-    }
-  });
-
-  // Also check IDs in raw_usuario and raw_vehiculo_docs
-  const idKeys = ['id', 'usuario_id', 'user_id', 'conductor_id', 'auth_id', 'uid'];
-  const inspect = (r: RawRow | null | undefined) => {
-    if (!r) return;
-    idKeys.forEach((k) => {
-      const v = asNullableString(r[k]);
-      if (v && v.length >= 6) addFolder(v);
-    });
-  };
-  inspect(user.raw_usuario);
-  (user.raw_vehiculo_docs || (user.raw_vehiculo_doc ? [user.raw_vehiculo_doc] : [])).forEach(
-    inspect
-  );
-
-  return Array.from(folders);
+  // STRICT ISOLATION: only ever inspect the exact user's own folder in kyc-documentos/{user.id}
+  const cleanId = (user.id || '').trim().replace(/^\/+|\/+$/g, '');
+  if (!cleanId || cleanId.includes(' ')) return [];
+  return [cleanId];
 }
 
 export interface CanonicalKycFileSpec {
@@ -4406,37 +4396,44 @@ export async function resolveUserStorageKycFiles(
   user: MoxiUser,
   options?: { forceSign?: boolean }
 ): Promise<Partial<Record<KycDocumentSlotKey, ResolvedCanonicalKycFile>>> {
-  const folders = collectUserStorageFolders(user);
-  const primaryFolder = (user.id || '').trim().replace(/^\/+|\/+$/g, '') || folders[0];
+  const primaryFolder = (user.id || '').trim().replace(/^\/+|\/+$/g, '');
   if (!primaryFolder) return {};
 
-  const candidateFolders = Array.from(new Set([primaryFolder, ...folders]));
+  // Strictly restrict passengers without vehiculos_documentos to personal identity files only
+  const isPlainPassenger = user.rol === 'pasajero' && !user.has_vehiculo_doc;
+  const specsToCheck = isPlainPassenger
+    ? CANONICAL_KYC_STORAGE_FILES.filter(
+        (spec) =>
+          spec.slotKey === 'avatar' ||
+          spec.slotKey === 'cedula_frente' ||
+          spec.slotKey === 'cedula_reverso'
+      )
+    : CANONICAL_KYC_STORAGE_FILES;
+
+  const candidateFolders = [primaryFolder];
   const result: Partial<Record<KycDocumentSlotKey, ResolvedCanonicalKycFile>> = {};
 
   // Check exact "{userId}/{nombre_archivo}" via createSignedUrl in parallel
   await Promise.allSettled(
-    CANONICAL_KYC_STORAGE_FILES.map(async (spec) => {
-      for (const folder of candidateFolders) {
-        const storagePath = `${folder}/${spec.filename}`;
-        const signedUrl = await createSignedUrlIfExists(storagePath, options);
-        if (signedUrl) {
-          result[spec.slotKey] = {
-            slotKey: spec.slotKey,
-            category: spec.category,
-            label: spec.label,
-            subtitle: spec.subtitle,
-            filename: spec.filename,
-            storagePath,
-            url: signedUrl,
-          };
-          return;
-        }
+    specsToCheck.map(async (spec) => {
+      const storagePath = `${primaryFolder}/${spec.filename}`;
+      const signedUrl = await createSignedUrlIfExists(storagePath, options);
+      if (signedUrl) {
+        result[spec.slotKey] = {
+          slotKey: spec.slotKey,
+          category: spec.category,
+          label: spec.label,
+          subtitle: spec.subtitle,
+          filename: spec.filename,
+          storagePath,
+          url: signedUrl,
+        };
       }
     })
   );
 
   // If any canonical slot wasn't found by exact .jpg name, inspect Storage folder listing once
-  const missingSpecs = CANONICAL_KYC_STORAGE_FILES.filter(
+  const missingSpecs = specsToCheck.filter(
     (spec) => !result[spec.slotKey]
   );
   if (missingSpecs.length > 0) {
@@ -4605,7 +4602,11 @@ export async function findUserPlatePhotoInStorage(user: MoxiUser): Promise<{
  */
 export async function uploadDriverPlatePhoto(
   user: MoxiUser,
-  file: File
+  file: File,
+  options?: {
+    vehicleCategory?: VehicleCategory;
+    vehicleRowId?: string;
+  }
 ): Promise<{
   storagePath: string;
   signedUrl: string;
@@ -4620,11 +4621,15 @@ export async function uploadDriverPlatePhoto(
   }
 
   const supabase = getSupabaseClient();
-  const folders = collectUserStorageFolders(user);
-  const targetFolder = folders[0] || user.id;
+  const targetFolder = (user.id || '').trim().replace(/^\/+|\/+$/g, '');
+  if (!targetFolder) {
+    throw new Error('No se encontró el ID exacto del usuario para subir la foto.');
+  }
   const rawExt = (file.name.split('.').pop() || 'jpg').toLowerCase();
   const ext = /^(jpg|jpeg|png|webp|gif|avif|heic)$/.test(rawExt) ? rawExt : 'jpg';
-  const storagePath = `${targetFolder}/plate_photo.${ext === 'jpeg' ? 'jpg' : ext}`;
+  const normalizedExt = ext === 'jpeg' ? 'jpg' : ext;
+  const subPrefix = options?.vehicleCategory ? `${options.vehicleCategory}/` : '';
+  const storagePath = `${targetFolder}/${subPrefix}plate_photo.${normalizedExt}`;
 
   const { error: uploadError } = await withTimeout(
     supabase.storage.from(KYC_STORAGE_BUCKET).upload(storagePath, file, {
@@ -4652,7 +4657,10 @@ export async function uploadDriverPlatePhoto(
   const idCol = ref?.idColumn || user.id_column || 'id';
   const idVal = ref?.idValue || user.id;
   const rawUsuario = ref?.rawRow || user.raw_usuario || {};
-  const docRefs = vehicleDocRefMap.get(user.id) || [];
+  const allDocRefs = vehicleDocRefMap.get(user.id) || [];
+  const scopedDocRefs = options?.vehicleRowId
+    ? allDocRefs.filter((r) => r.rowId === options.vehicleRowId)
+    : allDocRefs;
   const updatedTables: string[] = [];
 
   const updateRowWithBestCol = async (
@@ -4681,31 +4689,61 @@ export async function uploadDriverPlatePhoto(
     return true;
   };
 
-  for (const docRef of docRefs) {
+  for (const docRef of scopedDocRefs) {
+    const rowIdCol =
+      docRef.rawRow.id !== undefined && docRef.rawRow.id !== null
+        ? 'id'
+        : docRef.filterColumn;
+    const rowIdVal =
+      rowIdCol === 'id' ? String(docRef.rawRow.id) : docRef.filterValue;
     await updateRowWithBestCol(
       VEHICLE_DOCS_TABLE,
-      docRef.filterColumn,
-      docRef.filterValue,
+      rowIdCol,
+      rowIdVal,
       docRef.rawRow
     );
   }
-  await updateRowWithBestCol(USERS_TABLE, idCol, idVal, rawUsuario);
+  if (!options?.vehicleRowId) {
+    await updateRowWithBestCol(USERS_TABLE, idCol, idVal, rawUsuario);
+  }
+
+  const nextPhoto: UserDocumentPhoto = {
+    id: `${options?.vehicleRowId || 'user'}:placa_upload`,
+    fieldKey: 'plate_photo_path',
+    sourceTable: scopedDocRefs.length > 0 ? VEHICLE_DOCS_TABLE : USERS_TABLE,
+    category: 'vehiculo',
+    slotKey: 'placa',
+    label: 'Foto de placa en vivo',
+    subtitle: 'Verificación visual de la matrícula',
+    url: finalUrl,
+    rawPath: storagePath,
+    estado: 'pendiente',
+    motivo_rechazo: null,
+    vehicleCategory: options?.vehicleCategory,
+    vehicleRowId: options?.vehicleRowId,
+  };
+
+  const nextVehicles = (user.vehiculos_registrados || []).map((vehicle) => {
+    if (!options?.vehicleRowId || vehicle.id !== options.vehicleRowId) {
+      return vehicle;
+    }
+    return {
+      ...vehicle,
+      placa_url: finalUrl,
+      documentos: [
+        ...vehicle.documentos.filter((d) => d.slotKey !== 'placa'),
+        nextPhoto,
+      ],
+    };
+  });
 
   const nextGallery = deduplicateGalleryPhotos([
-    ...user.documentos_galeria.filter((d) => d.slotKey !== 'placa'),
-    {
-      id: `${docRefs.length > 0 ? VEHICLE_DOCS_TABLE : USERS_TABLE}:placa_upload`,
-      fieldKey: 'plate_photo_path',
-      sourceTable: docRefs.length > 0 ? VEHICLE_DOCS_TABLE : USERS_TABLE,
-      category: 'vehiculo',
-      slotKey: 'placa',
-      label: 'Foto de placa en vivo',
-      subtitle: 'Subida desde Centro de Control',
-      url: finalUrl,
-      rawPath: storagePath,
-      estado: 'pendiente',
-      motivo_rechazo: null,
-    },
+    ...user.documentos_galeria.filter((d) =>
+      options?.vehicleRowId
+        ? !(d.vehicleRowId === options.vehicleRowId && d.slotKey === 'placa')
+        : d.slotKey !== 'placa'
+    ),
+    nextPhoto,
   ]);
 
   return {
@@ -4713,10 +4751,11 @@ export async function uploadDriverPlatePhoto(
     signedUrl: finalUrl,
     updatedTables,
     updatedUserPatch: {
-      placa_url: finalUrl,
+      placa_url: options?.vehicleRowId ? user.placa_url || finalUrl : finalUrl,
+      vehiculos_registrados: nextVehicles,
       documentos_galeria: nextGallery,
       raw_usuario: { ...rawUsuario },
-      raw_vehiculo_doc: docRefs[0]?.rawRow ? { ...docRefs[0].rawRow } : user.raw_vehiculo_doc,
+      raw_vehiculo_doc: allDocRefs[0]?.rawRow ? { ...allDocRefs[0].rawRow } : user.raw_vehiculo_doc,
     },
   };
 }

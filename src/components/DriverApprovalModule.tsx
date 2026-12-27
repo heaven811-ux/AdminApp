@@ -173,8 +173,16 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
 
   const uploadedPhotosCount = useMemo(() => {
     if (!selectedDriver) return 0;
-    return buildUserGalleryCards(selectedDriver, false, galleryMode).length;
-  }, [selectedDriver, galleryMode]);
+    const personal = buildUserGalleryCards(selectedDriver, false, galleryMode).length;
+    const vehicleDocs =
+      isDriverTab
+        ? (selectedDriver.vehiculos_registrados || []).reduce(
+            (sum, v) => sum + v.documentos.length,
+            0
+          )
+        : 0;
+    return personal + vehicleDocs;
+  }, [selectedDriver, galleryMode, isDriverTab]);
 
   const checklistSummary = useMemo(() => {
     if (!selectedDriver) return null;
@@ -593,11 +601,14 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
               filteredDrivers.map((driver) => {
                 const isSelected = selectedDriver?.id === driver.id;
                 const statusInfo = getStatusLabel(driver.estado_verificacion);
-                const photoCount = buildUserGalleryCards(
-                  driver,
-                  false,
-                  galleryMode
-                ).length;
+                const photoCount =
+                  buildUserGalleryCards(driver, false, galleryMode).length +
+                  (isDriverTab
+                    ? (driver.vehiculos_registrados || []).reduce(
+                        (sum, v) => sum + v.documentos.length,
+                        0
+                      )
+                    : 0);
 
                 return (
                   <button
@@ -752,25 +763,25 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
                         </button>
 
                         {isDriverTab &&
+                          (selectedDriver.has_vehiculo_doc ||
+                            selectedDriver.vehiculo_placa !== 'Sin placa') &&
                           (selectedDriver.placas_registradas &&
                           selectedDriver.placas_registradas.length > 0
                             ? selectedDriver.placas_registradas
                             : [selectedDriver.vehiculo_placa]
-                          ).map((plate) => (
-                            <div
-                              key={plate}
-                              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold ${
-                                plate !== 'Sin placa'
-                                  ? 'border-[#0B1120] bg-[#FACC15] text-[#0B1120]'
-                                  : 'border-white/15 bg-[#0B1120] text-[#94A3B8]'
-                              }`}
-                            >
-                              <Car className="h-3.5 w-3.5 shrink-0" />
-                              <span className="font-mono font-bold tracking-wider uppercase">
-                                {plate}
-                              </span>
-                            </div>
-                          ))}
+                          )
+                            .filter((p) => p && p !== 'Sin placa')
+                            .map((plate) => (
+                              <div
+                                key={plate}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-[#0B1120] bg-[#FACC15] px-2.5 py-1 text-xs font-semibold text-[#0B1120]"
+                              >
+                                <Car className="h-3.5 w-3.5 shrink-0" />
+                                <span className="font-mono font-bold tracking-wider uppercase">
+                                  {plate}
+                                </span>
+                              </div>
+                            ))}
 
                         {checklistSummary && (
                           <div className="flex flex-wrap items-center gap-1.5">

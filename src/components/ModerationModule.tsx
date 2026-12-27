@@ -548,7 +548,8 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
                             </p>
                             <p className="mt-0.5 text-xs text-[#94A3B8] truncate">
                               {u.email || 'Sin correo'} · {u.telefono}
-                              {u.vehiculo_placa !== 'Sin placa'
+                              {isUserDriverCandidate(u) &&
+                              u.vehiculo_placa !== 'Sin placa'
                                 ? ` · Placa ${u.vehiculo_placa}`
                                 : ''}
                             </p>
@@ -723,8 +724,9 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
                   <p className="text-xs text-[#94A3B8]">
                     {selectedUser.email || 'Sin correo'} ·{' '}
                     {selectedUser.telefono}
-                    {selectedUser.vehiculo_marca ||
-                    selectedUser.vehiculo_placa !== 'Sin placa'
+                    {isUserDriverCandidate(selectedUser) &&
+                    (selectedUser.vehiculo_marca ||
+                      selectedUser.vehiculo_placa !== 'Sin placa')
                       ? ` · ${selectedUser.vehiculo_marca || 'Vehículo'} ${
                           selectedUser.vehiculo_modelo
                         } · Placa ${selectedUser.vehiculo_placa}`
