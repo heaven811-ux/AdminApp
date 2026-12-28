@@ -289,6 +289,147 @@ function getPhotoStatusMeta(estado: DocumentPhotoStatus): {
   };
 }
 
+interface VehicleHeaderFormState {
+  placa: string;
+  marca: string;
+  modelo: string;
+  color: string;
+  soat_vencimiento: string;
+  tecnomecanica_vencimiento: string;
+}
+
+function normalizeDateForInput(raw: unknown): string {
+  if (!raw) return '';
+  const str = String(raw).trim();
+  if (!str) return '';
+  const isoMatch = str.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (isoMatch) return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
+  const dmyMatch = str.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})/);
+  if (dmyMatch) {
+    return `${dmyMatch[3]}-${dmyMatch[2].padStart(2, '0')}-${dmyMatch[1].padStart(2, '0')}`;
+  }
+  const parsed = new Date(str);
+  if (!Number.isNaN(parsed.getTime())) {
+    return parsed.toISOString().slice(0, 10);
+  }
+  return '';
+}
+
+function pickFirstStringFromRows(rows: Array<Record<string, unknown> | null | undefined>, keys: string[]): string {
+  for (const row of rows) {
+    if (!row) continue;
+    for (const key of keys) {
+      const val = row[key];
+      if (val === undefined || val === null) continue;
+      const str = String(val).trim();
+      if (str && str.toLowerCase() !== 'null' && str.toLowerCase() !== 'sin placa') {
+        return str;
+      }
+    }
+  }
+  return '';
+}
+
+/**
+ * Reads Placa, Marca, Modelo, Color, Vencimiento SOAT and Vencimiento Tecnomecánica
+ * looking first in vehiculos_documentos (vehicle / vehicle.rawRow) and falling back
+ * directly to the columns in usuarios (user / user.raw_usuario).
+ */
+function extractPreloadedVehicleFields(
+  vehicle: DriverVehicleRecord,
+  user: MoxiUser
+): VehicleHeaderFormState {
+  const docRow =
+    vehicle.rawRow &&
+    !vehicle.id.startsWith('usuarios_') &&
+    !vehicle.id.startsWith('storage_')
+      ? vehicle.rawRow
+      : null;
+  const userRow = user.raw_usuario || null;
+  const rows = [docRow, userRow];
+
+  const vehiclePlacaClean =
+    vehicle.placa && vehicle.placa !== 'Sin placa' ? vehicle.placa.trim() : '';
+  const userPlacaClean =
+    user.vehiculo_placa && user.vehiculo_placa !== 'Sin placa'
+      ? user.vehiculo_placa.trim()
+      : '';
+
+  const placa = (
+    vehiclePlacaClean ||
+    pickFirstStringFromRows([docRow], ['placa', 'plate', 'vehiculo_placa', 'placa_vehiculo', 'numero_placa', 'license_plate', 'matricula']) ||
+    userPlacaClean ||
+    pickFirstStringFromRows([userRow], ['placa', 'plate', 'vehiculo_placa', 'placa_vehiculo', 'numero_placa', 'license_plate', 'matricula'])
+  ).toUpperCase();
+
+  const marca =
+    (vehicle.marca || '').trim() ||
+    pickFirstStringFromRows([docRow], ['marca', 'vehiculo_marca', 'marca_vehiculo', 'vehicle_make', 'brand', 'make']) ||
+    (user.vehiculo_marca || '').trim() ||
+    pickFirstStringFromRows([userRow], ['marca', 'vehiculo_marca', 'marca_vehiculo', 'vehicle_make', 'brand', 'make']);
+
+  const modelo =
+    (vehicle.modelo || '').trim() ||
+    pickFirstStringFromRows([docRow], ['modelo', 'vehiculo_modelo', 'modelo_vehiculo', 'vehicle_model', 'model', 'linea']) ||
+    (user.vehiculo_modelo || '').trim() ||
+    pickFirstStringFromRows([userRow], ['modelo', 'vehiculo_modelo', 'modelo_vehiculo', 'vehicle_model', 'model', 'linea']);
+
+  const color =
+    (vehicle.color || '').trim() ||
+    pickFirstStringFromRows([docRow], ['color', 'vehiculo_color', 'color_vehiculo', 'vehicle_color']) ||
+    (user.vehiculo_color || '').trim() ||
+    pickFirstStringFromRows([userRow], ['color', 'vehiculo_color', 'color_vehiculo', 'vehicle_color']);
+
+  const soatRaw =
+    vehicle.soat_vencimiento ||
+    pickFirstStringFromRows(rows, [
+      'soat_vencimiento',
+      'fecha_vencimiento_soat',
+      'vencimiento_soat',
+      'soat_fecha_vencimiento',
+      'soat_vigencia',
+      'vigencia_soat',
+      'fecha_soat',
+      'soat_expiracion',
+      'soat_expiry',
+      'soat_vence',
+    ]) ||
+    user.soat_vencimiento ||
+    '';
+
+  const tecnoRaw =
+    vehicle.tecnomecanica_vencimiento ||
+    pickFirstStringFromRows(rows, [
+      'tecnomecanica_vencimiento',
+      'tecno_vencimiento',
+      'vencimiento_tecnomecanica',
+      'fecha_vencimiento_tecnomecanica',
+      'tecnomecanica_fecha_vencimiento',
+      'tecnomecanica_vigencia',
+      'vigencia_tecnomecanica',
+      'fecha_tecnomecanica',
+      'tecnomecanica_expiracion',
+      'tecnomecanica_expiry',
+      'tecnomecanica_vence',
+      'rtm_vencimiento',
+      'fecha_vencimiento_rtm',
+      'vencimiento_rtm',
+      'rtm_fecha_vencimiento',
+      'vencimiento_tecno',
+    ]) ||
+    user.tecnomecanica_vencimiento ||
+    '';
+
+  return {
+    placa,
+    marca,
+    modelo,
+    color,
+    soat_vencimiento: normalizeDateForInput(soatRaw),
+    tecnomecanica_vencimiento: normalizeDateForInput(tecnoRaw),
+  };
+}
+
 function buildFiveCardsForVehicle(
   vehicle: DriverVehicleRecord,
   user: MoxiUser,
@@ -461,17 +602,9 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
   );
   const [savingLicenseExpiry, setSavingLicenseExpiry] = useState(false);
 
-  // Editable vehicle header details (Placa, Color, SOAT Expiry, Tecnomecánica Expiry)
+  // Editable vehicle header details (Placa, Marca, Modelo, Color, SOAT Expiry, Tecnomecánica Expiry)
   const [vehicleHeaderData, setVehicleHeaderData] = useState<
-    Record<
-      string,
-      {
-        placa: string;
-        color: string;
-        soat_vencimiento: string;
-        tecnomecanica_vencimiento: string;
-      }
-    >
+    Record<string, VehicleHeaderFormState>
   >({});
   const [savingHeaderVehicleId, setSavingHeaderVehicleId] = useState<string | null>(null);
 
@@ -481,7 +614,7 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
 
   const fileInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
-  // Reset state when switching user
+  // Reset transient UI state strictly when switching user
   useEffect(() => {
     setActiveModality(getDefaultModality());
     setResolvedUrls({});
@@ -493,30 +626,21 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
     setCardRejectReason('');
     setFeedback(null);
     setLightboxCard(null);
+  }, [user.id]);
+
+  // Sync editable header & expiry inputs from vehiculos_documentos first, falling back to usuarios
+  useEffect(() => {
     setLicenseExpiryInput(user.licencia_vencimiento || '');
     const initialSoat: Record<string, string> = {};
-    const initialHeaders: Record<
-      string,
-      {
-        placa: string;
-        color: string;
-        soat_vencimiento: string;
-        tecnomecanica_vencimiento: string;
-      }
-    > = {};
+    const initialHeaders: Record<string, VehicleHeaderFormState> = {};
     (user.vehiculos_registrados || []).forEach((v) => {
-      initialSoat[v.id] = v.soat_vencimiento || user.soat_vencimiento || '';
-      initialHeaders[v.id] = {
-        placa: v.placa !== 'Sin placa' ? v.placa : '',
-        color: v.color || '',
-        soat_vencimiento: v.soat_vencimiento || user.soat_vencimiento || '',
-        tecnomecanica_vencimiento:
-          v.tecnomecanica_vencimiento || user.tecnomecanica_vencimiento || '',
-      };
+      const preloaded = extractPreloadedVehicleFields(v, user);
+      initialSoat[v.id] = preloaded.soat_vencimiento;
+      initialHeaders[v.id] = preloaded;
     });
     setSoatExpiryByVehicle(initialSoat);
     setVehicleHeaderData(initialHeaders);
-  }, [user.id, user.vehiculos_registrados, user.licencia_vencimiento, user.soat_vencimiento, user.tecnomecanica_vencimiento]);
+  }, [user.id, user.vehiculos_registrados, user.raw_usuario, user.licencia_vencimiento, user.soat_vencimiento, user.tecnomecanica_vencimiento]);
 
   // Probe Storage subfolders (`{userId}/moto/`, `{userId}/carro/`, `{userId}/taxi/`) strictly without cross-leaking into Moto!
   // Only allow root fallback on a category if there is a REAL vehiculos_documentos row for that exact category.
@@ -980,20 +1104,16 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
   };
 
   const handleVehicleHeaderChange = (
-    vehicleId: string,
-    field: 'placa' | 'color' | 'soat_vencimiento' | 'tecnomecanica_vencimiento',
+    vehicle: DriverVehicleRecord,
+    field: keyof VehicleHeaderFormState,
     value: string
   ) => {
     setVehicleHeaderData((prev) => {
-      const current = prev[vehicleId] || {
-        placa: '',
-        color: '',
-        soat_vencimiento: '',
-        tecnomecanica_vencimiento: '',
-      };
+      const current =
+        prev[vehicle.id] || extractPreloadedVehicleFields(vehicle, user);
       return {
         ...prev,
-        [vehicleId]: {
+        [vehicle.id]: {
           ...current,
           [field]: value,
         },
@@ -1002,22 +1122,25 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
     if (field === 'soat_vencimiento') {
       setSoatExpiryByVehicle((prev) => ({
         ...prev,
-        [vehicleId]: value,
+        [vehicle.id]: value,
       }));
     }
   };
 
-  const handleSaveVehicleHeader = async (vehicleId: string) => {
-    const current = vehicleHeaderData[vehicleId];
-    if (!current) return;
-    setSavingHeaderVehicleId(vehicleId);
+  const handleSaveVehicleHeader = async (vehicle: DriverVehicleRecord) => {
+    const current =
+      vehicleHeaderData[vehicle.id] || extractPreloadedVehicleFields(vehicle, user);
+    setSavingHeaderVehicleId(vehicle.id);
     setFeedback(null);
     try {
-      const res = await updateVehicleHeaderDetails(user, vehicleId, {
+      const res = await updateVehicleHeaderDetails(user, vehicle.id, {
         placa: current.placa,
+        marca: current.marca,
+        modelo: current.modelo,
         color: current.color,
         soat_vencimiento: current.soat_vencimiento || null,
         tecnomecanica_vencimiento: current.tecnomecanica_vencimiento || null,
+        categoria: vehicle.categoria,
       });
       if (onUserPatched) {
         onUserPatched(user.id, res.updatedUserPatch);
@@ -1025,7 +1148,9 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
       setFeedback({
         type: 'success',
         text: `Datos del vehículo (${current.placa || 'sin placa'}) guardados en ${
-          res.updatedTables.join(' y ') || 'vehiculos_documentos'
+          res.updatedTables.length > 0
+            ? res.updatedTables.join(' y ')
+            : 'usuarios y vehiculos_documentos'
         } correctamente.`,
       });
     } catch (err) {
@@ -1328,33 +1453,21 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
         </div>
       ) : (
         <div className="space-y-4">
-          {/* Real vehiculos_documentos Rows Summary */}
-          <div className="rounded-xl border border-white/10 bg-[#0B1120] p-4 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Database className="h-4 w-4 text-[#FACC15]" />
-                <h4 className="text-xs font-bold uppercase tracking-wide text-white">
-                  Filas reales en vehiculos_documentos
-                </h4>
+          {/* Real vehiculos_documentos Rows Summary (only shown when linked rows exist) */}
+          {rawRowsSummary.length > 0 && (
+            <div className="rounded-xl border border-white/10 bg-[#0B1120] p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Database className="h-4 w-4 text-[#FACC15]" />
+                  <h4 className="text-xs font-bold uppercase tracking-wide text-white">
+                    Filas reales en vehiculos_documentos
+                  </h4>
+                </div>
+                <span className="rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-300">
+                  {rawRowsSummary.length} fila(s) vinculada(s) al ID {user.id}
+                </span>
               </div>
-              <span
-                className={`rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold ${
-                  rawRowsSummary.length > 0
-                    ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300'
-                    : 'border-white/15 bg-white/5 text-[#94A3B8]'
-                }`}
-              >
-                {rawRowsSummary.length} fila(s) vinculada(s) al ID {user.id}
-              </span>
-            </div>
 
-            {rawRowsSummary.length === 0 ? (
-              <p className="text-xs text-[#94A3B8]">
-                No se encontraron filas en{' '}
-                <span className="font-mono text-[#CBD5E1]">vehiculos_documentos</span>{' '}
-                vinculadas a <span className="font-mono text-[#FACC15]">{user.id}</span>.
-              </p>
-            ) : (
               <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
                 {rawRowsSummary.map((item) => (
                   <div
@@ -1412,8 +1525,8 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
                   </div>
                 ))}
               </div>
-            )}
-          </div>
+            </div>
+          )}
 
           {activeVehicles.length === 0 && activeTabMeta ? (
             <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-white/15 bg-[#0B1120] px-6 py-8 text-center">
@@ -1512,21 +1625,18 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
                   activeCategoryStorage,
                   canonicalLicenseFile
                 );
-                const currentHeader = vehicleHeaderData[vehicle.id] || {
-                  placa: vehicle.placa !== 'Sin placa' ? vehicle.placa : '',
-                  color: vehicle.color || '',
-                  soat_vencimiento: vehicle.soat_vencimiento || user.soat_vencimiento || '',
-                  tecnomecanica_vencimiento:
-                    vehicle.tecnomecanica_vencimiento || user.tecnomecanica_vencimiento || '',
-                };
+                const currentHeader =
+                  vehicleHeaderData[vehicle.id] ||
+                  extractPreloadedVehicleFields(vehicle, user);
                 const soatInputVal =
                   currentHeader.soat_vencimiento ||
                   soatExpiryByVehicle[vehicle.id] ||
-                  vehicle.soat_vencimiento ||
-                  user.soat_vencimiento ||
                   '';
                 const soatValidity = evaluateDateValidity(soatInputVal, 'soat');
-                const headerSoatValidity = evaluateDateValidity(currentHeader.soat_vencimiento, 'soat');
+                const headerSoatValidity = evaluateDateValidity(
+                  currentHeader.soat_vencimiento,
+                  'soat'
+                );
                 const headerTecnoValidity = evaluateDateValidity(
                   currentHeader.tecnomecanica_vencimiento,
                   'tecnomecanica'
@@ -1565,7 +1675,12 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
                               </span>
                             </div>
                             <p className="mt-0.5 text-xs text-[#94A3B8]">
-                              {[vehicle.marca, vehicle.modelo, vehicle.anio, currentHeader.color]
+                              {[
+                                currentHeader.marca,
+                                currentHeader.modelo,
+                                vehicle.anio,
+                                currentHeader.color,
+                              ]
                                 .filter(Boolean)
                                 .join(' · ') || 'Detalles del vehículo'}
                             </p>
@@ -1607,9 +1722,9 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
                         </div>
                       </div>
 
-                      {/* 3. Datos del vehículo editables: Placa, Color, SOAT y Tecnomecánica (con badges vigente/vencido) */}
-                      <div className="rounded-xl border border-white/[0.08] bg-[#0B1120]/90 p-3.5 space-y-3">
-                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] pb-2">
+                      {/* 3. Datos del vehículo editables: Placa, Marca, Modelo, Color, SOAT y Tecnomecánica */}
+                      <div className="rounded-xl border border-white/[0.08] bg-[#0B1120]/90 p-4 space-y-3.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] pb-2.5">
                           <span className="text-xs font-bold uppercase tracking-wider text-[#FACC15]">
                             Datos y vigencias del vehículo
                           </span>
@@ -1627,9 +1742,9 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
                           </div>
                         </div>
 
-                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
                           {/* Placa */}
-                          <div className="space-y-1">
+                          <div className="flex flex-col gap-1">
                             <label className="text-[11px] font-semibold text-[#CBD5E1]">
                               Placa del vehículo
                             </label>
@@ -1638,18 +1753,50 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
                               value={currentHeader.placa}
                               onChange={(e) =>
                                 handleVehicleHeaderChange(
-                                  vehicle.id,
+                                  vehicle,
                                   'placa',
                                   e.target.value.toUpperCase()
                                 )
                               }
-                              placeholder="Ej: ABC123"
-                              className="w-full rounded-lg border border-white/15 bg-[#151E32] px-3 py-1.5 font-mono text-xs font-bold text-white uppercase outline-none focus:border-[#FACC15]"
+                              placeholder="Ej: TUL63E"
+                              className="w-full rounded-lg border border-white/15 bg-[#151E32] px-3 py-2 font-mono text-xs font-bold text-white uppercase outline-none focus:border-[#FACC15]"
+                            />
+                          </div>
+
+                          {/* Marca */}
+                          <div className="flex flex-col gap-1">
+                            <label className="text-[11px] font-semibold text-[#CBD5E1]">
+                              Marca
+                            </label>
+                            <input
+                              type="text"
+                              value={currentHeader.marca}
+                              onChange={(e) =>
+                                handleVehicleHeaderChange(vehicle, 'marca', e.target.value)
+                              }
+                              placeholder="Ej: Yamaha, Bajaj, Chevrolet"
+                              className="w-full rounded-lg border border-white/15 bg-[#151E32] px-3 py-2 text-xs text-white outline-none focus:border-[#FACC15]"
+                            />
+                          </div>
+
+                          {/* Modelo */}
+                          <div className="flex flex-col gap-1">
+                            <label className="text-[11px] font-semibold text-[#CBD5E1]">
+                              Modelo / Línea
+                            </label>
+                            <input
+                              type="text"
+                              value={currentHeader.modelo}
+                              onChange={(e) =>
+                                handleVehicleHeaderChange(vehicle, 'modelo', e.target.value)
+                              }
+                              placeholder="Ej: NMAX 155, Pulsar 200"
+                              className="w-full rounded-lg border border-white/15 bg-[#151E32] px-3 py-2 text-xs text-white outline-none focus:border-[#FACC15]"
                             />
                           </div>
 
                           {/* Color */}
-                          <div className="space-y-1">
+                          <div className="flex flex-col gap-1">
                             <label className="text-[11px] font-semibold text-[#CBD5E1]">
                               Color del vehículo
                             </label>
@@ -1657,82 +1804,68 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
                               type="text"
                               value={currentHeader.color}
                               onChange={(e) =>
-                                handleVehicleHeaderChange(vehicle.id, 'color', e.target.value)
+                                handleVehicleHeaderChange(vehicle, 'color', e.target.value)
                               }
                               placeholder="Ej: Negro, Blanco, Rojo"
-                              className="w-full rounded-lg border border-white/15 bg-[#151E32] px-3 py-1.5 text-xs text-white outline-none focus:border-[#FACC15]"
+                              className="w-full rounded-lg border border-white/15 bg-[#151E32] px-3 py-2 text-xs text-white outline-none focus:border-[#FACC15]"
                             />
                           </div>
 
-                          {/* Vencimiento SOAT */}
-                          <div className="space-y-1">
-                            <div className="flex items-center justify-between gap-1">
-                              <label className="text-[11px] font-semibold text-[#CBD5E1]">
-                                Vencimiento SOAT
-                              </label>
-                              <span
-                                className={`text-[10px] font-medium ${
-                                  headerSoatValidity.state === 'vigente'
-                                    ? 'text-emerald-400 font-semibold'
-                                    : headerSoatValidity.state === 'vencida'
-                                    ? 'text-red-400 font-bold'
-                                    : 'text-[#94A3B8]'
-                                }`}
-                              >
-                                {headerSoatValidity.state === 'vigente'
-                                  ? '✓ Vigente'
-                                  : headerSoatValidity.state === 'vencida'
-                                  ? '✗ Vencido'
-                                  : 'Sin fecha'}
-                              </span>
-                            </div>
+                          {/* Vencimiento SOAT (apilado verticalmente: título -> estado -> input) */}
+                          <div className="flex flex-col gap-1.5">
+                            <label className="text-[11px] font-semibold text-[#CBD5E1] leading-tight">
+                              Vencimiento SOAT
+                            </label>
+                            <span
+                              className={`inline-flex w-fit items-center rounded border px-2 py-0.5 text-[10px] font-semibold ${headerSoatValidity.badgeClass}`}
+                            >
+                              {headerSoatValidity.state === 'vigente'
+                                ? '✓ Vigente'
+                                : headerSoatValidity.state === 'vencida'
+                                ? '✗ Vencido'
+                                : 'Sin fecha registrada'}
+                            </span>
                             <input
                               type="date"
+                              aria-label="Vencimiento SOAT"
                               value={currentHeader.soat_vencimiento}
                               onChange={(e) =>
                                 handleVehicleHeaderChange(
-                                  vehicle.id,
+                                  vehicle,
                                   'soat_vencimiento',
                                   e.target.value
                                 )
                               }
-                              className="w-full rounded-lg border border-white/15 bg-[#151E32] px-2.5 py-1.5 font-mono text-xs text-white outline-none focus:border-[#FACC15]"
+                              className="w-full rounded-lg border border-white/15 bg-[#151E32] px-2.5 py-2 font-mono text-xs text-white outline-none focus:border-[#FACC15]"
                             />
                           </div>
 
-                          {/* Vencimiento Tecnomecánica */}
-                          <div className="space-y-1">
-                            <div className="flex items-center justify-between gap-1">
-                              <label className="text-[11px] font-semibold text-[#CBD5E1]">
-                                Vencimiento Tecnomecánica
-                              </label>
-                              <span
-                                className={`text-[10px] font-medium ${
-                                  headerTecnoValidity.state === 'vigente'
-                                    ? 'text-emerald-400 font-semibold'
-                                    : headerTecnoValidity.state === 'vencida'
-                                    ? 'text-red-400 font-bold'
-                                    : 'text-[#94A3B8]'
-                                }`}
-                              >
-                                {headerTecnoValidity.state === 'vigente'
-                                  ? '✓ Vigente'
-                                  : headerTecnoValidity.state === 'vencida'
-                                  ? '✗ Vencido'
-                                  : 'Sin fecha'}
-                              </span>
-                            </div>
+                          {/* Vencimiento Tecnomecánica (apilado verticalmente: título -> estado -> input) */}
+                          <div className="flex flex-col gap-1.5">
+                            <label className="text-[11px] font-semibold text-[#CBD5E1] leading-tight">
+                              Vencimiento Tecnomecánica
+                            </label>
+                            <span
+                              className={`inline-flex w-fit items-center rounded border px-2 py-0.5 text-[10px] font-semibold ${headerTecnoValidity.badgeClass}`}
+                            >
+                              {headerTecnoValidity.state === 'vigente'
+                                ? '✓ Vigente'
+                                : headerTecnoValidity.state === 'vencida'
+                                ? '✗ Vencido'
+                                : 'Sin fecha registrada'}
+                            </span>
                             <input
                               type="date"
+                              aria-label="Vencimiento Tecnomecánica"
                               value={currentHeader.tecnomecanica_vencimiento}
                               onChange={(e) =>
                                 handleVehicleHeaderChange(
-                                  vehicle.id,
+                                  vehicle,
                                   'tecnomecanica_vencimiento',
                                   e.target.value
                                 )
                               }
-                              className="w-full rounded-lg border border-white/15 bg-[#151E32] px-2.5 py-1.5 font-mono text-xs text-white outline-none focus:border-[#FACC15]"
+                              className="w-full rounded-lg border border-white/15 bg-[#151E32] px-2.5 py-2 font-mono text-xs text-white outline-none focus:border-[#FACC15]"
                             />
                           </div>
                         </div>
@@ -1741,8 +1874,8 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
                           <button
                             type="button"
                             disabled={savingHeaderVehicleId === vehicle.id}
-                            onClick={() => void handleSaveVehicleHeader(vehicle.id)}
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-[#FACC15] px-4 py-1.5 text-xs font-semibold text-[#0B1120] transition hover:bg-[#FDE047] disabled:opacity-50 cursor-pointer shadow"
+                            onClick={() => void handleSaveVehicleHeader(vehicle)}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-[#FACC15] px-4 py-2 text-xs font-semibold text-[#0B1120] transition hover:bg-[#FDE047] disabled:opacity-50 cursor-pointer shadow"
                           >
                             {savingHeaderVehicleId === vehicle.id ? (
                               <>
