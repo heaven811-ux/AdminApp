@@ -23,6 +23,7 @@ import {
 import {
   detectVehicleCategoryFromRow,
   extractKycStoragePath,
+  fetchFreshUserVehicleData,
   formatVehicleCategoryLabel,
   listUnassignedRootVehicleStorageFiles,
   moveVehicleOrStorageToCategory,
@@ -330,10 +331,36 @@ function pickFirstStringFromRows(rows: Array<Record<string, unknown> | null | un
   return '';
 }
 
+function pickFirstDateByRegex(
+  rows: Array<Record<string, unknown> | null | undefined>,
+  topicRegex: RegExp
+): string {
+  for (const row of rows) {
+    if (!row) continue;
+    for (const [key, val] of Object.entries(row)) {
+      if (val === undefined || val === null) continue;
+      const lower = key.toLowerCase();
+      if (!topicRegex.test(lower)) continue;
+      if (
+        /(url|path|foto|photo|img|image|file|bucket|mime|nombre|name|estado|status|motivo|razon|reason|nota|observ|numero|num|poliza|aseguradora|compania)/i.test(
+          lower
+        )
+      ) {
+        continue;
+      }
+      if (!/(venc|expir|vigen|expiry|fecha|date|due|valid|vence)/i.test(lower)) {
+        continue;
+      }
+      const norm = normalizeDateForInput(val);
+      if (norm) return norm;
+    }
+  }
+  return '';
+}
+
 /**
  * Reads Placa, Marca, Modelo, Color, Vencimiento SOAT and Vencimiento Tecnomecánica
- * looking first in vehiculos_documentos (vehicle / vehicle.rawRow) and falling back
- * directly to the columns in usuarios (user / user.raw_usuario).
+ * using the first non-null value found across vehiculos_documentos and usuarios.
  */
 function extractPreloadedVehicleFields(
   vehicle: DriverVehicleRecord,
@@ -345,8 +372,16 @@ function extractPreloadedVehicleFields(
     !vehicle.id.startsWith('storage_')
       ? vehicle.rawRow
       : null;
+  const extraDocRows = (user.raw_vehiculo_docs || []).filter(
+    (r) => r && r !== docRow
+  );
   const userRow = user.raw_usuario || null;
-  const rows = [docRow, userRow];
+  const rows = [
+    docRow,
+    ...extraDocRows,
+    user.raw_vehiculo_doc || null,
+    userRow,
+  ];
 
   const vehiclePlacaClean =
     vehicle.placa && vehicle.placa !== 'Sin placa' ? vehicle.placa.trim() : '';
@@ -357,66 +392,92 @@ function extractPreloadedVehicleFields(
 
   const placa = (
     vehiclePlacaClean ||
-    pickFirstStringFromRows([docRow], ['placa', 'plate', 'vehiculo_placa', 'placa_vehiculo', 'numero_placa', 'license_plate', 'matricula']) ||
-    userPlacaClean ||
-    pickFirstStringFromRows([userRow], ['placa', 'plate', 'vehiculo_placa', 'placa_vehiculo', 'numero_placa', 'license_plate', 'matricula'])
+    pickFirstStringFromRows(rows, ['placa', 'plate', 'vehiculo_placa', 'placa_vehiculo', 'numero_placa', 'license_plate', 'matricula']) ||
+    userPlacaClean
   ).toUpperCase();
 
   const marca =
     (vehicle.marca || '').trim() ||
-    pickFirstStringFromRows([docRow], ['marca', 'vehiculo_marca', 'marca_vehiculo', 'vehicle_make', 'brand', 'make']) ||
-    (user.vehiculo_marca || '').trim() ||
-    pickFirstStringFromRows([userRow], ['marca', 'vehiculo_marca', 'marca_vehiculo', 'vehicle_make', 'brand', 'make']);
+    pickFirstStringFromRows(rows, ['marca', 'vehiculo_marca', 'marca_vehiculo', 'vehicle_make', 'brand', 'make']) ||
+    (user.vehiculo_marca || '').trim();
 
   const modelo =
     (vehicle.modelo || '').trim() ||
-    pickFirstStringFromRows([docRow], ['modelo', 'vehiculo_modelo', 'modelo_vehiculo', 'vehicle_model', 'model', 'linea']) ||
-    (user.vehiculo_modelo || '').trim() ||
-    pickFirstStringFromRows([userRow], ['modelo', 'vehiculo_modelo', 'modelo_vehiculo', 'vehicle_model', 'model', 'linea']);
+    pickFirstStringFromRows(rows, ['modelo', 'vehiculo_modelo', 'modelo_vehiculo', 'vehicle_model', 'model', 'linea']) ||
+    (user.vehiculo_modelo || '').trim();
 
   const color =
     (vehicle.color || '').trim() ||
-    pickFirstStringFromRows([docRow], ['color', 'vehiculo_color', 'color_vehiculo', 'vehicle_color']) ||
-    (user.vehiculo_color || '').trim() ||
-    pickFirstStringFromRows([userRow], ['color', 'vehiculo_color', 'color_vehiculo', 'vehicle_color']);
+    pickFirstStringFromRows(rows, ['color', 'vehiculo_color', 'color_vehiculo', 'vehicle_color']) ||
+    (user.vehiculo_color || '').trim();
+
+  const soatKeys = [
+    'soat_vencimiento',
+    'fecha_vencimiento_soat',
+    'vencimiento_soat',
+    'soat_fecha_vencimiento',
+    'soat_vigencia',
+    'vigencia_soat',
+    'fecha_soat',
+    'soat_expiracion',
+    'soat_expiry',
+    'soat_expiry_date',
+    'soat_expiration',
+    'soat_expiration_date',
+    'soat_exp',
+    'fecha_expiracion_soat',
+    'expiracion_soat',
+    'soat_valid_until',
+    'soat_due_date',
+    'soat_vence',
+  ];
+
+  const tecnoKeys = [
+    'tecnomecanica_vencimiento',
+    'tecno_vencimiento',
+    'vencimiento_tecnomecanica',
+    'fecha_vencimiento_tecnomecanica',
+    'tecnomecanica_fecha_vencimiento',
+    'tecnomecanica_vigencia',
+    'vigencia_tecnomecanica',
+    'fecha_tecnomecanica',
+    'tecnomecanica_expiracion',
+    'tecnomecanica_expiry',
+    'tecnomecanica_expiry_date',
+    'tecnomecanica_expiration',
+    'tecnomecanica_expiration_date',
+    'tecnomecanica_vence',
+    'rtm_vencimiento',
+    'fecha_vencimiento_rtm',
+    'vencimiento_rtm',
+    'rtm_fecha_vencimiento',
+    'rtm_expiry',
+    'rtm_expiry_date',
+    'vencimiento_tecno',
+    'tecno_expiry',
+    'tecno_expiry_date',
+    'tecno_expiration',
+    'tecno_exp',
+    'tecno_expiracion',
+    'fecha_expiracion_tecno',
+    'tecno_vigencia',
+    'vigencia_tecno',
+    'fecha_tecno',
+    'tecno_fecha_vencimiento',
+    'tecno_vence',
+  ];
 
   const soatRaw =
     vehicle.soat_vencimiento ||
-    pickFirstStringFromRows(rows, [
-      'soat_vencimiento',
-      'fecha_vencimiento_soat',
-      'vencimiento_soat',
-      'soat_fecha_vencimiento',
-      'soat_vigencia',
-      'vigencia_soat',
-      'fecha_soat',
-      'soat_expiracion',
-      'soat_expiry',
-      'soat_vence',
-    ]) ||
+    pickFirstStringFromRows(rows, soatKeys) ||
+    pickFirstDateByRegex(rows, /soat/i) ||
     user.soat_vencimiento ||
     '';
 
   const tecnoRaw =
     vehicle.tecnomecanica_vencimiento ||
-    pickFirstStringFromRows(rows, [
-      'tecnomecanica_vencimiento',
-      'tecno_vencimiento',
-      'vencimiento_tecnomecanica',
-      'fecha_vencimiento_tecnomecanica',
-      'tecnomecanica_fecha_vencimiento',
-      'tecnomecanica_vigencia',
-      'vigencia_tecnomecanica',
-      'fecha_tecnomecanica',
-      'tecnomecanica_expiracion',
-      'tecnomecanica_expiry',
-      'tecnomecanica_vence',
-      'rtm_vencimiento',
-      'fecha_vencimiento_rtm',
-      'vencimiento_rtm',
-      'rtm_fecha_vencimiento',
-      'vencimiento_tecno',
-    ]) ||
+    pickFirstStringFromRows(rows, tecnoKeys) ||
+    pickFirstDateByRegex(rows, /(tecno|rtm|revision_tecnico)/i) ||
     user.tecnomecanica_vencimiento ||
     '';
 
@@ -632,7 +693,7 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
     setLightboxCard(null);
   }, [user.id]);
 
-  // Sync editable header & expiry inputs from vehiculos_documentos first, falling back to usuarios
+  // Sync editable header & expiry inputs from vehiculos_documentos and usuarios
   useEffect(() => {
     setLicenseExpiryInput(user.licencia_vencimiento || '');
     const initialSoat: Record<string, string> = {};
@@ -644,7 +705,34 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
     });
     setSoatExpiryByVehicle(initialSoat);
     setVehicleHeaderData(initialHeaders);
-  }, [user.id, user.vehiculos_registrados, user.raw_usuario, user.licencia_vencimiento, user.soat_vencimiento, user.tecnomecanica_vencimiento]);
+  }, [
+    user.id,
+    user.vehiculos_registrados,
+    user.raw_usuario,
+    user.raw_vehiculo_docs,
+    user.licencia_vencimiento,
+    user.soat_vencimiento,
+    user.tecnomecanica_vencimiento,
+  ]);
+
+  // Always refresh live vehicle fields & expiry dates from BOTH usuarios and vehiculos_documentos on open
+  useEffect(() => {
+    let active = true;
+    void fetchFreshUserVehicleData(user)
+      .then((fresh) => {
+        if (!active) return;
+        if (onUserPatched) {
+          onUserPatched(user.id, fresh.updatedUserPatch);
+        }
+      })
+      .catch(() => {
+        // Keep cached data silently on transient errors
+      });
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user.id]);
 
   // Probe Storage subfolders (`{userId}/moto/`, `{userId}/carro/`, `{userId}/taxi/`) strictly without cross-leaking into Moto!
   // Only allow root fallback on a category if there is a REAL vehiculos_documentos row for that exact category.
@@ -750,21 +838,22 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
           filterValue: user.id,
           categoria: activeVehicleCategory,
           tipoLabel: formatVehicleCategoryLabel(activeVehicleCategory),
-          placa: 'Sin placa',
-          marca: '',
-          modelo: '',
-          color: '',
-          anio: '',
+          placa: user.vehiculo_placa || 'Sin placa',
+          marca: user.vehiculo_marca || '',
+          modelo: user.vehiculo_modelo || '',
+          color: user.vehiculo_color || '',
+          anio: user.vehiculo_anio || '',
           estado_verificacion: user.estado_verificacion,
           motivo_rechazo: user.motivo_rechazo,
           placa_url: activeCategoryStorage.placa?.url || null,
           tarjeta_propiedad_url: activeCategoryStorage.tarjeta_propiedad?.url || null,
           soat_url: activeCategoryStorage.soat?.url || null,
           soat_vencimiento: user.soat_vencimiento || null,
+          tecnomecanica_vencimiento: user.tecnomecanica_vencimiento || null,
           licencia_url: user.licencia_url,
           vehiculo_url: null,
           documentos: [],
-          rawRow: {},
+          rawRow: user.raw_usuario || {},
         } satisfies DriverVehicleRecord,
       ];
     }
@@ -1155,12 +1244,23 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
           : null,
         categoria: vehicle.categoria,
       });
+      const nextPatchedUser: MoxiUser = { ...user, ...res.updatedUserPatch };
       if (onUserPatched) {
         onUserPatched(user.id, res.updatedUserPatch);
       }
+      const nextHeaders: Record<string, VehicleHeaderFormState> = {};
+      const nextSoat: Record<string, string> = {};
+      (nextPatchedUser.vehiculos_registrados || []).forEach((v) => {
+        const preloaded = extractPreloadedVehicleFields(v, nextPatchedUser);
+        nextHeaders[v.id] = preloaded;
+        nextSoat[v.id] = preloaded.soat_vencimiento;
+      });
+      setVehicleHeaderData(nextHeaders);
+      setSoatExpiryByVehicle(nextSoat);
+
       const successText =
         res.updatedTables.length > 0
-          ? `Datos del vehículo guardados correctamente (${res.updatedTables.join(' y ')}).`
+          ? `Datos del vehículo guardados y verificados (${res.updatedTables.join(' y ')}).`
           : 'Datos del vehículo guardados correctamente.';
       const targetKey = res.createdVehicleRow?.id || vehicle.id;
       setHeaderFeedbackByVehicle((prev) => ({

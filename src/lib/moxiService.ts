@@ -1341,8 +1341,40 @@ const SOAT_EXPIRY_COLUMN_CANDIDATES = [
   'fecha_soat',
   'soat_expiracion',
   'soat_expiry',
+  'soat_expiry_date',
+  'soat_expiration',
+  'soat_expiration_date',
+  'soat_exp',
+  'fecha_expiracion_soat',
+  'expiracion_soat',
+  'soat_valid_until',
+  'soat_due_date',
   'soat_vence',
 ];
+
+function extractDateByRegex(
+  row: RawRow,
+  topicRegex: RegExp
+): string | null {
+  for (const [col, val] of Object.entries(row)) {
+    if (val === undefined || val === null) continue;
+    const lower = col.toLowerCase();
+    if (!topicRegex.test(lower)) continue;
+    if (
+      /(url|path|foto|photo|img|image|file|bucket|mime|nombre|name|estado|status|motivo|razon|reason|nota|observ|numero|num|poliza|aseguradora|compania)/i.test(
+        lower
+      )
+    ) {
+      continue;
+    }
+    if (!/(venc|expir|vigen|expiry|fecha|date|due|valid|vence)/i.test(lower)) {
+      continue;
+    }
+    const normalized = normalizeDateInputValue(val);
+    if (normalized) return normalized;
+  }
+  return null;
+}
 
 function extractSoatExpiryDate(row: RawRow): string | null {
   for (const col of SOAT_EXPIRY_COLUMN_CANDIDATES) {
@@ -1351,7 +1383,7 @@ function extractSoatExpiryDate(row: RawRow): string | null {
       if (normalized) return normalized;
     }
   }
-  return null;
+  return extractDateByRegex(row, /soat/i);
 }
 
 export const TECNOMECANICA_EXPIRY_COLUMN_CANDIDATES = [
@@ -1364,13 +1396,29 @@ export const TECNOMECANICA_EXPIRY_COLUMN_CANDIDATES = [
   'fecha_tecnomecanica',
   'tecnomecanica_expiracion',
   'tecnomecanica_expiry',
+  'tecnomecanica_expiry_date',
+  'tecnomecanica_expiration',
+  'tecnomecanica_expiration_date',
   'tecnomecanica_vence',
   'rtm_vencimiento',
   'fecha_vencimiento_rtm',
   'vencimiento_rtm',
   'rtm_fecha_vencimiento',
+  'rtm_expiry',
+  'rtm_expiry_date',
   'tecno_vencimiento',
   'vencimiento_tecno',
+  'tecno_expiry',
+  'tecno_expiry_date',
+  'tecno_expiration',
+  'tecno_exp',
+  'tecno_expiracion',
+  'fecha_expiracion_tecno',
+  'tecno_vigencia',
+  'vigencia_tecno',
+  'fecha_tecno',
+  'tecno_fecha_vencimiento',
+  'tecno_vence',
 ];
 
 export function extractTecnomecanicaExpiryDate(row: RawRow): string | null {
@@ -1380,7 +1428,7 @@ export function extractTecnomecanicaExpiryDate(row: RawRow): string | null {
       if (normalized) return normalized;
     }
   }
-  return null;
+  return extractDateByRegex(row, /(tecno|rtm|revision_tecnico)/i);
 }
 
 const CEDULA_NUMBER_COLUMN_CANDIDATES = [
@@ -2630,24 +2678,40 @@ export async function fetchAllUsers(): Promise<{
           vehicleRowId: entry.rowId,
         }));
 
+        const mergedPlaca =
+          docNormalized.vehiculo_placa && docNormalized.vehiculo_placa !== 'Sin placa'
+            ? docNormalized.vehiculo_placa
+            : user.vehiculo_placa && user.vehiculo_placa !== 'Sin placa'
+            ? user.vehiculo_placa
+            : 'Sin placa';
+        const mergedMarca = docNormalized.vehiculo_marca || user.vehiculo_marca || '';
+        const mergedModelo = docNormalized.vehiculo_modelo || user.vehiculo_modelo || '';
+        const mergedColor = docNormalized.vehiculo_color || user.vehiculo_color || '';
+        const mergedSoat =
+          docNormalized.soat_vencimiento || user.soat_vencimiento || null;
+        const mergedTecno =
+          docNormalized.tecnomecanica_vencimiento ||
+          user.tecnomecanica_vencimiento ||
+          null;
+
         vehicleRecords.push({
           id: entry.rowId,
           filterColumn: entry.filterColumn,
           filterValue: entry.filterValue,
           categoria: vehicleCategory,
           tipoLabel: formatVehicleCategoryLabel(vehicleCategory),
-          placa: docNormalized.vehiculo_placa || 'Sin placa',
-          marca: docNormalized.vehiculo_marca,
-          modelo: docNormalized.vehiculo_modelo,
-          color: docNormalized.vehiculo_color,
-          anio: docNormalized.vehiculo_anio,
+          placa: mergedPlaca,
+          marca: mergedMarca,
+          modelo: mergedModelo,
+          color: mergedColor,
+          anio: docNormalized.vehiculo_anio || user.vehiculo_anio || '',
           estado_verificacion: docNormalized.estado_verificacion,
           motivo_rechazo: docNormalized.motivo_rechazo,
           placa_url: rowPlatePhoto,
           tarjeta_propiedad_url: docNormalized.tarjeta_propiedad_url,
           soat_url: docNormalized.soat_url,
-          soat_vencimiento: docNormalized.soat_vencimiento ?? null,
-          tecnomecanica_vencimiento: docNormalized.tecnomecanica_vencimiento ?? null,
+          soat_vencimiento: mergedSoat,
+          tecnomecanica_vencimiento: mergedTecno,
           licencia_url: docNormalized.licencia_url ?? user.licencia_url ?? null,
           vehiculo_url: docNormalized.vehiculo_url,
           documentos: vehicleOnlyDocs,
@@ -4446,7 +4510,7 @@ async function insertVehicleDocRowResilient(
   };
 
   if (knownKeys.length > 0) {
-    const matched = pickExistingColumnPatch(
+    const matched = pickAllExistingColumnPatch(
       knownKeys.reduce<RawRow>((acc, k) => {
         acc[k] = null;
         return acc;
@@ -4469,8 +4533,10 @@ async function insertVehicleDocRowResilient(
     if (v !== undefined) working[k] = v;
   }
 
+  const maxAttempts = Math.max(Object.keys(working).length + 6, 16);
+
   // Retry loop removing any unknown column reported by PostgREST/Postgres
-  for (let attempt = 0; attempt < 8; attempt++) {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
       const { data, error } = await withTimeout(
         supabase.from(VEHICLE_DOCS_TABLE).insert([working]).select().single(),
@@ -4487,55 +4553,30 @@ async function insertVehicleDocRowResilient(
       if (isMissingColumnError(error)) {
         const missingCol = extractMissingColumnName(error);
         if (missingCol && missingCol in working) {
-          // If the missing column was usuario_id, try fallback user_id
-          if (missingCol === 'usuario_id' && !('user_id' in working)) {
-            delete working[missingCol];
-            working.user_id = user.id;
-            continue;
-          }
-          // If missing tecnomecanica_vencimiento, try tecno_vencimiento
-          if (missingCol === 'tecnomecanica_vencimiento' && !('tecno_vencimiento' in working)) {
-            const val = working[missingCol];
-            delete working[missingCol];
-            working.tecno_vencimiento = val;
-            continue;
-          }
-          // If missing tecno_vencimiento, try tecnomecanica_vencimiento
-          if (missingCol === 'tecno_vencimiento' && !('tecnomecanica_vencimiento' in working)) {
-            const val = working[missingCol];
-            delete working[missingCol];
-            working.tecnomecanica_vencimiento = val;
-            continue;
-          }
-          // If missing vehiculo_placa, try placa
-          if (missingCol === 'vehiculo_placa' && !('placa' in working)) {
-            const val = working[missingCol];
-            delete working[missingCol];
-            working.placa = val;
-            continue;
-          }
-          // If missing vehiculo_color, try color
-          if (missingCol === 'vehiculo_color' && !('color' in working)) {
-            const val = working[missingCol];
-            delete working[missingCol];
-            working.color = val;
-            continue;
-          }
-          // If missing vehiculo_marca, try marca
-          if (missingCol === 'vehiculo_marca' && !('marca' in working)) {
-            const val = working[missingCol];
-            delete working[missingCol];
-            working.marca = val;
-            continue;
-          }
-          // If missing vehiculo_modelo, try modelo
-          if (missingCol === 'vehiculo_modelo' && !('modelo' in working)) {
-            const val = working[missingCol];
-            delete working[missingCol];
-            working.modelo = val;
-            continue;
-          }
+          const val = working[missingCol];
+          // Fallback swap maps for common schema aliases
+          const swapMap: Record<string, string[]> = {
+            usuario_id: ['user_id', 'conductor_id', 'owner_id'],
+            tecnomecanica_vencimiento: ['tecno_vencimiento', 'vencimiento_tecno', 'tecno_expiry'],
+            tecno_vencimiento: ['tecnomecanica_vencimiento', 'vencimiento_tecno', 'tecno_expiry'],
+            soat_vencimiento: ['vencimiento_soat', 'soat_expiry', 'fecha_vencimiento_soat'],
+            vehiculo_placa: ['placa', 'plate'],
+            placa: ['vehiculo_placa', 'plate'],
+            vehiculo_color: ['color'],
+            color: ['vehiculo_color'],
+            vehiculo_marca: ['marca'],
+            marca: ['vehiculo_marca'],
+            vehiculo_modelo: ['modelo'],
+            modelo: ['vehiculo_modelo'],
+          };
+          const fallbacks = swapMap[missingCol];
           delete working[missingCol];
+          if (fallbacks) {
+            const nextCol = fallbacks.find((c) => !(c in working));
+            if (nextCol) {
+              working[nextCol] = missingCol === 'usuario_id' ? user.id : val;
+            }
+          }
           continue;
         }
       }
@@ -4555,6 +4596,306 @@ async function insertVehicleDocRowResilient(
  * in the vehicle header, persisting to BOTH usuarios and vehiculos_documentos
  * (inserting a new row linked with usuario_id if none existed yet).
  */
+/**
+ * Queries both usuarios and vehiculos_documentos directly from Supabase for a
+ * single user so placa, marca, modelo, color, SOAT and Tecnomecánica dates
+ * always reflect the latest non-null values persisted in either table.
+ */
+async function fetchVehicleDocRowsForUser(
+  userId: string,
+  preferredFk?: string | null
+): Promise<Array<{ rowId: string; filterColumn: string; filterValue: string; rawRow: RawRow }>> {
+  const supabase = getSupabaseClient();
+  const fkCandidates = Array.from(
+    new Set(
+      [
+        preferredFk,
+        'usuario_id',
+        'user_id',
+        'conductor_id',
+        'owner_id',
+        'propietario_id',
+        'driver_id',
+      ].filter((c): c is string => Boolean(c))
+    )
+  );
+
+  for (const fkCol of fkCandidates) {
+    try {
+      const { data, error } = await withTimeout(
+        supabase.from(VEHICLE_DOCS_TABLE).select('*').eq(fkCol, userId),
+        8000,
+        `Lectura de ${VEHICLE_DOCS_TABLE}`
+      );
+      if (error) {
+        if (isTableNotFoundError(error)) return [];
+        if (isMissingColumnError(error)) continue;
+        return [];
+      }
+      const rows = Array.isArray(data) ? (data as RawRow[]) : [];
+      return rows
+        .filter((r) => String(r[fkCol] ?? '').trim() === String(userId).trim())
+        .map((rawRow, idx) => ({
+          rowId: getVehicleRowUniqueId(rawRow, idx),
+          filterColumn: fkCol,
+          filterValue: userId,
+          rawRow,
+        }));
+    } catch {
+      continue;
+    }
+  }
+  return [];
+}
+
+export async function fetchFreshUserVehicleData(
+  user: MoxiUser
+): Promise<{
+  updatedUserPatch: Partial<MoxiUser>;
+  rawUsuario: RawRow;
+  docRows: RawRow[];
+}> {
+  const supabase = getSupabaseClient();
+  const ref = userRefMap.get(user.id);
+  const idCol = ref?.idColumn || user.id_column || 'id';
+  const idVal = ref?.idValue || user.id;
+
+  let freshUsuario: RawRow = { ...(ref?.rawRow || user.raw_usuario || {}) };
+  try {
+    const { data, error } = await withTimeout(
+      supabase.from(USERS_TABLE).select('*').eq(idCol, idVal).maybeSingle(),
+      8000,
+      `Lectura fresca de ${USERS_TABLE}`
+    );
+    if (!error && data && typeof data === 'object') {
+      freshUsuario = data as RawRow;
+      if (ref) {
+        ref.rawRow = freshUsuario;
+      } else {
+        userRefMap.set(user.id, {
+          idColumn: idCol,
+          idValue: idVal,
+          rawRow: freshUsuario,
+        });
+      }
+    }
+  } catch {
+    // Keep cached usuarios row on transient failure
+  }
+
+  const freshDocRefs = await fetchVehicleDocRowsForUser(
+    user.id,
+    user.vehiculo_doc_filter_column
+  );
+  if (freshDocRefs.length > 0) {
+    vehicleDocRefMap.set(user.id, freshDocRefs);
+  }
+  const effectiveDocRefs =
+    freshDocRefs.length > 0 ? freshDocRefs : vehicleDocRefMap.get(user.id) || [];
+
+  const uNorm = normalizeMoxiUser(freshUsuario, USERS_TABLE);
+  const firstDocNorm = effectiveDocRefs[0]
+    ? normalizeMoxiUser(effectiveDocRefs[0].rawRow, VEHICLE_DOCS_TABLE)
+    : null;
+
+  const pickNonEmptyPlate = (...vals: Array<string | undefined | null>): string => {
+    for (const v of vals) {
+      const t = (v || '').trim();
+      if (t && t.toLowerCase() !== 'sin placa') return t;
+    }
+    return 'Sin placa';
+  };
+
+  const unifiedPlaca = pickNonEmptyPlate(
+    firstDocNorm?.vehiculo_placa,
+    uNorm.vehiculo_placa,
+    user.vehiculo_placa
+  );
+  const unifiedMarca =
+    firstDocNorm?.vehiculo_marca || uNorm.vehiculo_marca || user.vehiculo_marca || '';
+  const unifiedModelo =
+    firstDocNorm?.vehiculo_modelo || uNorm.vehiculo_modelo || user.vehiculo_modelo || '';
+  const unifiedColor =
+    firstDocNorm?.vehiculo_color || uNorm.vehiculo_color || user.vehiculo_color || '';
+  const unifiedSoat =
+    extractSoatExpiryDate(effectiveDocRefs[0]?.rawRow || {}) ||
+    extractSoatExpiryDate(freshUsuario) ||
+    effectiveDocRefs
+      .map((d) => extractSoatExpiryDate(d.rawRow))
+      .find((d): d is string => Boolean(d)) ||
+    null;
+  const unifiedTecno =
+    extractTecnomecanicaExpiryDate(effectiveDocRefs[0]?.rawRow || {}) ||
+    extractTecnomecanicaExpiryDate(freshUsuario) ||
+    effectiveDocRefs
+      .map((d) => extractTecnomecanicaExpiryDate(d.rawRow))
+      .find((d): d is string => Boolean(d)) ||
+    null;
+
+  const existingVehicles = user.vehiculos_registrados || [];
+  let nextVehicles: DriverVehicleRecord[] = [];
+
+  if (effectiveDocRefs.length > 0) {
+    nextVehicles = effectiveDocRefs.map((dRef) => {
+      const docNorm = normalizeMoxiUser(dRef.rawRow, VEHICLE_DOCS_TABLE);
+      const exactMatch = existingVehicles.find((v) => v.id === dRef.rowId);
+      const syntheticMatch =
+        exactMatch ||
+        existingVehicles.find(
+          (v) =>
+            v.id.startsWith('usuarios_') ||
+            v.id.startsWith('storage_')
+        );
+      const existingMatch = exactMatch || (effectiveDocRefs.length === 1 ? syntheticMatch : undefined);
+      const cat = detectVehicleCategoryFromRow(
+        dRef.rawRow,
+        docNorm.vehiculo_placa || unifiedPlaca,
+        [
+          docNorm.placa_url,
+          docNorm.tarjeta_propiedad_url,
+          docNorm.soat_url,
+          docNorm.vehiculo_url,
+        ]
+      );
+      return {
+        id: dRef.rowId,
+        filterColumn: dRef.filterColumn,
+        filterValue: dRef.filterValue,
+        categoria: cat,
+        tipoLabel: formatVehicleCategoryLabel(cat),
+        placa: pickNonEmptyPlate(docNorm.vehiculo_placa, uNorm.vehiculo_placa, existingMatch?.placa),
+        marca: docNorm.vehiculo_marca || uNorm.vehiculo_marca || existingMatch?.marca || '',
+        modelo: docNorm.vehiculo_modelo || uNorm.vehiculo_modelo || existingMatch?.modelo || '',
+        color: docNorm.vehiculo_color || uNorm.vehiculo_color || existingMatch?.color || '',
+        anio: docNorm.vehiculo_anio || uNorm.vehiculo_anio || existingMatch?.anio || '',
+        estado_verificacion: existingMatch?.estado_verificacion || docNorm.estado_verificacion,
+        motivo_rechazo: existingMatch?.motivo_rechazo ?? docNorm.motivo_rechazo,
+        placa_url: docNorm.placa_url || existingMatch?.placa_url || null,
+        tarjeta_propiedad_url:
+          docNorm.tarjeta_propiedad_url || existingMatch?.tarjeta_propiedad_url || null,
+        soat_url: docNorm.soat_url || existingMatch?.soat_url || null,
+        soat_vencimiento:
+          extractSoatExpiryDate(dRef.rawRow) ||
+          extractSoatExpiryDate(freshUsuario) ||
+          null,
+        tecnomecanica_vencimiento:
+          extractTecnomecanicaExpiryDate(dRef.rawRow) ||
+          extractTecnomecanicaExpiryDate(freshUsuario) ||
+          null,
+        licencia_url:
+          docNorm.licencia_url || uNorm.licencia_url || existingMatch?.licencia_url || null,
+        vehiculo_url: docNorm.vehiculo_url || existingMatch?.vehiculo_url || null,
+        documentos: existingMatch?.documentos || docNorm.documentos_galeria || [],
+        rawRow: dRef.rawRow,
+      };
+    });
+  } else if (existingVehicles.length > 0) {
+    nextVehicles = existingVehicles.map((v) => ({
+      ...v,
+      placa: pickNonEmptyPlate(uNorm.vehiculo_placa, v.placa),
+      marca: uNorm.vehiculo_marca || v.marca || '',
+      modelo: uNorm.vehiculo_modelo || v.modelo || '',
+      color: uNorm.vehiculo_color || v.color || '',
+      soat_vencimiento: extractSoatExpiryDate(freshUsuario) || null,
+      tecnomecanica_vencimiento: extractTecnomecanicaExpiryDate(freshUsuario) || null,
+      rawRow: freshUsuario,
+    }));
+  } else if (
+    unifiedPlaca !== 'Sin placa' ||
+    unifiedSoat ||
+    unifiedTecno ||
+    unifiedMarca ||
+    unifiedModelo ||
+    user.placa_url ||
+    user.tarjeta_propiedad_url ||
+    user.soat_url ||
+    user.vehiculo_url
+  ) {
+    const fallbackCat = detectVehicleCategoryFromRow(freshUsuario, unifiedPlaca, [
+      user.placa_url,
+      user.tarjeta_propiedad_url,
+      user.soat_url,
+      user.vehiculo_url,
+    ]);
+    nextVehicles = [
+      {
+        id: `usuarios_${user.id}`,
+        filterColumn: idCol,
+        filterValue: idVal,
+        categoria: fallbackCat,
+        tipoLabel: formatVehicleCategoryLabel(fallbackCat),
+        placa: unifiedPlaca,
+        marca: unifiedMarca,
+        modelo: unifiedModelo,
+        color: unifiedColor,
+        anio: uNorm.vehiculo_anio || user.vehiculo_anio || '',
+        estado_verificacion: uNorm.estado_verificacion || user.estado_verificacion,
+        motivo_rechazo: uNorm.motivo_rechazo ?? user.motivo_rechazo,
+        placa_url: uNorm.placa_url || user.placa_url || null,
+        tarjeta_propiedad_url:
+          uNorm.tarjeta_propiedad_url || user.tarjeta_propiedad_url || null,
+        soat_url: uNorm.soat_url || user.soat_url || null,
+        soat_vencimiento: unifiedSoat,
+        tecnomecanica_vencimiento: unifiedTecno,
+        licencia_url: uNorm.licencia_url || user.licencia_url || null,
+        vehiculo_url: uNorm.vehiculo_url || user.vehiculo_url || null,
+        documentos: [],
+        rawRow: freshUsuario,
+      },
+    ];
+  }
+
+  const nextPlacas = new Set<string>(user.placas_registradas || []);
+  nextVehicles.forEach((v) => {
+    if (v.placa && v.placa !== 'Sin placa') nextPlacas.add(v.placa);
+  });
+
+  return {
+    rawUsuario: freshUsuario,
+    docRows: effectiveDocRefs.map((d) => d.rawRow),
+    updatedUserPatch: {
+      vehiculo_placa: unifiedPlaca,
+      vehiculo_marca: unifiedMarca,
+      vehiculo_modelo: unifiedModelo,
+      vehiculo_color: unifiedColor,
+      soat_vencimiento: unifiedSoat,
+      tecnomecanica_vencimiento: unifiedTecno,
+      licencia_vencimiento:
+        uNorm.licencia_vencimiento ||
+        firstDocNorm?.licencia_vencimiento ||
+        user.licencia_vencimiento ||
+        null,
+      has_vehiculo_doc: effectiveDocRefs.length > 0 || user.has_vehiculo_doc,
+      raw_usuario: freshUsuario,
+      raw_vehiculo_doc: effectiveDocRefs[0]?.rawRow || user.raw_vehiculo_doc || null,
+      raw_vehiculo_docs: effectiveDocRefs.map((d) => d.rawRow),
+      vehiculos_registrados: nextVehicles,
+      placas_registradas: Array.from(nextPlacas),
+    },
+  };
+}
+
+function buildAllVehiclePatchForRow(
+  rawRow: RawRow,
+  fieldGroups: Array<{ candidates: string[]; value: unknown; fallbacks: string[] }>
+): RawRow {
+  const keys = Object.keys(rawRow);
+  const patch: RawRow = pickAllExistingColumnPatch(rawRow, fieldGroups);
+
+  // If a field had ZERO matching keys in the cached row, also attempt its canonical
+  // column aliases so applyResilientRowUpdate persists whichever column exists in Supabase.
+  for (const group of fieldGroups) {
+    if (group.value === undefined) continue;
+    const alreadyMatched = group.candidates.some((c) => keys.includes(c));
+    if (!alreadyMatched) {
+      for (const fb of group.fallbacks) {
+        patch[fb] = group.value;
+      }
+    }
+  }
+  return patch;
+}
+
 export async function updateVehicleHeaderDetails(
   user: MoxiUser,
   vehicleRowId: string | undefined,
@@ -4589,7 +4930,8 @@ export async function updateVehicleHeaderDetails(
       : undefined;
   const cleanTecno: string | null | undefined =
     details.tecnomecanica_vencimiento !== undefined
-      ? details.tecnomecanica_vencimiento && String(details.tecnomecanica_vencimiento).trim() !== ''
+      ? details.tecnomecanica_vencimiento &&
+        String(details.tecnomecanica_vencimiento).trim() !== ''
         ? normalizeDateInputValue(details.tecnomecanica_vencimiento)
         : null
       : undefined;
@@ -4598,7 +4940,8 @@ export async function updateVehicleHeaderDetails(
   const idCol = ref?.idColumn || user.id_column || 'id';
   const idVal = ref?.idValue || user.id;
   const rawUsuario = ref?.rawRow || user.raw_usuario || {};
-  const allDocRefs = vehicleDocRefMap.get(user.id) || [];
+  let allDocRefs = vehicleDocRefMap.get(user.id) || [];
+
   const isSyntheticId =
     !vehicleRowId ||
     vehicleRowId.startsWith('usuarios_') ||
@@ -4610,15 +4953,36 @@ export async function updateVehicleHeaderDetails(
   );
   const targetCategoria: VehicleCategory =
     details.categoria || existingTargetVehicleForScope?.categoria || 'moto';
-  const scopedDocRefs = !isSyntheticId
+
+  // If cache has no rows for this user, verify directly in Supabase before inserting
+  if (allDocRefs.length === 0) {
+    const liveDocRefs = await fetchVehicleDocRowsForUser(
+      user.id,
+      user.vehiculo_doc_filter_column
+    );
+    if (liveDocRefs.length > 0) {
+      allDocRefs = liveDocRefs;
+      vehicleDocRefMap.set(user.id, liveDocRefs);
+    }
+  }
+
+  let scopedDocRefs = !isSyntheticId
     ? allDocRefs.filter((r) => r.rowId === vehicleRowId)
     : allDocRefs.filter(
         (r) => detectVehicleCategoryFromRow(r.rawRow) === targetCategoria
       );
+  if (scopedDocRefs.length === 0 && allDocRefs.length === 1) {
+    scopedDocRefs = [allDocRefs[0]];
+  }
+
   const updatedTables: string[] = [];
   let persisted = false;
 
-  const fieldGroups: Array<{ candidates: string[]; value: unknown }> = [];
+  const fieldGroups: Array<{
+    candidates: string[];
+    value: unknown;
+    fallbacks: string[];
+  }> = [];
   if (cleanPlaca !== undefined) {
     fieldGroups.push({
       candidates: [
@@ -4630,6 +4994,7 @@ export async function updateVehicleHeaderDetails(
         'license_plate',
       ],
       value: cleanPlaca,
+      fallbacks: ['placa', 'vehiculo_placa'],
     });
   }
   if (cleanMarca !== undefined) {
@@ -4643,6 +5008,7 @@ export async function updateVehicleHeaderDetails(
         'make',
       ],
       value: cleanMarca,
+      fallbacks: ['marca', 'vehiculo_marca'],
     });
   }
   if (cleanModelo !== undefined) {
@@ -4656,24 +5022,33 @@ export async function updateVehicleHeaderDetails(
         'linea',
       ],
       value: cleanModelo,
+      fallbacks: ['modelo', 'vehiculo_modelo'],
     });
   }
   if (cleanColor !== undefined) {
     fieldGroups.push({
       candidates: ['color', 'vehiculo_color', 'color_vehiculo', 'vehicle_color'],
       value: cleanColor,
+      fallbacks: ['color', 'vehiculo_color'],
     });
   }
   if (cleanSoat !== undefined) {
     fieldGroups.push({
       candidates: SOAT_EXPIRY_COLUMN_CANDIDATES,
       value: cleanSoat,
+      fallbacks: ['soat_vencimiento', 'soat_expiry', 'vencimiento_soat'],
     });
   }
   if (cleanTecno !== undefined) {
     fieldGroups.push({
       candidates: TECNOMECANICA_EXPIRY_COLUMN_CANDIDATES,
       value: cleanTecno,
+      fallbacks: [
+        'tecno_vencimiento',
+        'tecnomecanica_vencimiento',
+        'tecno_expiry',
+        'vencimiento_tecno',
+      ],
     });
   }
 
@@ -4683,25 +5058,23 @@ export async function updateVehicleHeaderDetails(
   // 1. Update existing vehiculos_documentos row(s), or INSERT a new one linked by usuario_id
   if (scopedDocRefs.length > 0) {
     for (const docRef of scopedDocRefs) {
-      const patch = pickExistingColumnPatch(docRef.rawRow, fieldGroups);
-      if (Object.keys(patch).length > 0) {
+      const docPatch = buildAllVehiclePatchForRow(docRef.rawRow, fieldGroups);
+      if (Object.keys(docPatch).length > 0) {
         const rowIdCol =
           docRef.rawRow.id !== undefined && docRef.rawRow.id !== null
             ? 'id'
             : docRef.filterColumn;
         const rowIdVal =
           rowIdCol === 'id' ? String(docRef.rawRow.id) : docRef.filterValue;
-        const ok = await applySafeRowUpdate(
+        const res = await applyResilientRowUpdate(
           VEHICLE_DOCS_TABLE,
           rowIdCol,
           rowIdVal,
-          docRef.rawRow,
-          fieldGroups,
-          patch,
+          docPatch,
           `Actualización de datos de vehículo en ${VEHICLE_DOCS_TABLE}`
         );
-        if (ok) {
-          Object.assign(docRef.rawRow, patch);
+        if (res.ok) {
+          Object.assign(docRef.rawRow, res.appliedPatch);
           if (!updatedTables.includes(VEHICLE_DOCS_TABLE)) {
             updatedTables.push(VEHICLE_DOCS_TABLE);
           }
@@ -4710,16 +5083,25 @@ export async function updateVehicleHeaderDetails(
       }
     }
   } else {
-    const existingTargetVehicle = (user.vehiculos_registrados || []).find(
-      (v) => v.id === vehicleRowId
+    createdRawRow = await insertVehicleDocRowResilient(
+      user,
+      fieldGroups,
+      targetCategoria
     );
-    const targetCat: VehicleCategory =
-      details.categoria || existingTargetVehicle?.categoria || 'moto';
-    createdRawRow = await insertVehicleDocRowResilient(user, fieldGroups, targetCat);
     if (createdRawRow) {
       const fkCol =
-        ['usuario_id', 'user_id', 'conductor_id', 'owner_id', 'propietario_id', 'driver_id'].find(
-          (c) => createdRawRow && createdRawRow[c] !== undefined && createdRawRow[c] !== null
+        [
+          'usuario_id',
+          'user_id',
+          'conductor_id',
+          'owner_id',
+          'propietario_id',
+          'driver_id',
+        ].find(
+          (c) =>
+            createdRawRow &&
+            createdRawRow[c] !== undefined &&
+            createdRawRow[c] !== null
         ) || 'usuario_id';
       createdRowId = getVehicleRowUniqueId(createdRawRow, allDocRefs.length);
       const nextRefs = [
@@ -4739,117 +5121,41 @@ export async function updateVehicleHeaderDetails(
     }
   }
 
-  // 2. Always persist changes to usuarios table as well
-  const userPatch = pickExistingColumnPatch(rawUsuario, fieldGroups);
+  // 2. Always persist all 6 fields to usuarios table as well
+  const userPatch = buildAllVehiclePatchForRow(rawUsuario, fieldGroups);
+  let appliedUserPatch: RawRow = {};
   if (Object.keys(userPatch).length > 0) {
-    const ok = await applySafeRowUpdate(
+    const res = await applyResilientRowUpdate(
       USERS_TABLE,
       idCol,
       idVal,
-      rawUsuario,
-      fieldGroups,
       userPatch,
       `Actualización de datos de vehículo en ${USERS_TABLE}`
     );
-    if (ok) {
-      if (ref?.rawRow) Object.assign(ref.rawRow, userPatch);
+    if (res.ok) {
+      appliedUserPatch = res.appliedPatch;
+      if (ref?.rawRow) Object.assign(ref.rawRow, res.appliedPatch);
       if (!updatedTables.includes(USERS_TABLE)) updatedTables.push(USERS_TABLE);
       persisted = true;
     }
   }
 
-  const nextRawUsuario: RawRow = { ...rawUsuario, ...userPatch };
-  const existingVehicles = user.vehiculos_registrados || [];
-  let createdVehicleRecord: DriverVehicleRecord | undefined;
+  // 3. Re-read both tables immediately from Supabase so the UI verifies what was persisted
+  const fresh = await fetchFreshUserVehicleData({
+    ...user,
+    raw_usuario: { ...rawUsuario, ...appliedUserPatch },
+  });
 
-  let nextVehicles: DriverVehicleRecord[];
-  if (existingVehicles.length > 0) {
-    nextVehicles = existingVehicles.map((v) => {
-      if (vehicleRowId && v.id !== vehicleRowId) return v;
-      const updatedRecord: DriverVehicleRecord = {
-        ...v,
-        ...(createdRowId ? { id: createdRowId } : {}),
-        ...(cleanPlaca !== undefined ? { placa: cleanPlaca || 'Sin placa' } : {}),
-        ...(cleanMarca !== undefined ? { marca: cleanMarca } : {}),
-        ...(cleanModelo !== undefined ? { modelo: cleanModelo } : {}),
-        ...(cleanColor !== undefined ? { color: cleanColor } : {}),
-        ...(cleanSoat !== undefined ? { soat_vencimiento: cleanSoat } : {}),
-        ...(cleanTecno !== undefined
-          ? { tecnomecanica_vencimiento: cleanTecno }
-          : {}),
-        ...(createdRawRow ? { rawRow: createdRawRow } : {}),
-      };
-      if (createdRowId) {
-        createdVehicleRecord = updatedRecord;
-      }
-      return updatedRecord;
-    });
-  } else {
-    const targetCat: VehicleCategory = details.categoria || 'moto';
-    const newId = createdRowId || `usuarios_${user.id}`;
-    createdVehicleRecord = {
-      id: newId,
-      filterColumn: user.vehiculo_doc_filter_column || 'usuario_id',
-      filterValue: user.id,
-      categoria: targetCat,
-      tipoLabel: formatVehicleCategoryLabel(targetCat),
-      placa: cleanPlaca || user.vehiculo_placa || 'Sin placa',
-      marca: cleanMarca ?? user.vehiculo_marca ?? '',
-      modelo: cleanModelo ?? user.vehiculo_modelo ?? '',
-      color: cleanColor ?? user.vehiculo_color ?? '',
-      anio: user.vehiculo_anio || '',
-      estado_verificacion: user.estado_verificacion,
-      motivo_rechazo: user.motivo_rechazo,
-      placa_url: user.placa_url,
-      tarjeta_propiedad_url: user.tarjeta_propiedad_url,
-      soat_url: user.soat_url,
-      soat_vencimiento: cleanSoat ?? user.soat_vencimiento ?? null,
-      tecnomecanica_vencimiento: cleanTecno ?? user.tecnomecanica_vencimiento ?? null,
-      licencia_url: user.licencia_url,
-      vehiculo_url: user.vehiculo_url,
-      documentos: [],
-      rawRow: createdRawRow || nextRawUsuario,
-    };
-    nextVehicles = [createdVehicleRecord];
-  }
-
-  const nextPlacasSet = new Set(user.placas_registradas || []);
-  if (cleanPlaca && cleanPlaca !== 'Sin placa') {
-    nextPlacasSet.add(cleanPlaca);
-  }
-
-  const nextRawDocs = createdRawRow
-    ? [...(user.raw_vehiculo_docs || []), createdRawRow]
-    : (vehicleDocRefMap.get(user.id) || []).map((r) => r.rawRow);
+  const nextVehicles = fresh.updatedUserPatch.vehiculos_registrados || user.vehiculos_registrados || [];
+  const createdVehicleRecord = createdRowId
+    ? nextVehicles.find((v) => v.id === createdRowId)
+    : undefined;
 
   return {
     updatedTables,
     persisted,
     createdVehicleRow: createdVehicleRecord,
-    updatedUserPatch: {
-      ...(cleanPlaca !== undefined
-        ? { vehiculo_placa: cleanPlaca || 'Sin placa' }
-        : {}),
-      ...(cleanMarca !== undefined ? { vehiculo_marca: cleanMarca } : {}),
-      ...(cleanModelo !== undefined ? { vehiculo_modelo: cleanModelo } : {}),
-      ...(cleanColor !== undefined ? { vehiculo_color: cleanColor } : {}),
-      ...(cleanSoat !== undefined ? { soat_vencimiento: cleanSoat } : {}),
-      ...(cleanTecno !== undefined
-        ? { tecnomecanica_vencimiento: cleanTecno }
-        : {}),
-      ...(createdRawRow
-        ? {
-            has_vehiculo_doc: true,
-            raw_vehiculo_doc: user.raw_vehiculo_doc || createdRawRow,
-            raw_vehiculo_docs: nextRawDocs,
-          }
-        : nextRawDocs.length > 0
-        ? { raw_vehiculo_docs: nextRawDocs }
-        : {}),
-      raw_usuario: nextRawUsuario,
-      vehiculos_registrados: nextVehicles,
-      placas_registradas: Array.from(nextPlacasSet),
-    },
+    updatedUserPatch: fresh.updatedUserPatch,
   };
 }
 
