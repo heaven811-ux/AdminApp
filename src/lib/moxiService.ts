@@ -3232,7 +3232,7 @@ export async function approveDriverAccount(driverId: string): Promise<void> {
     },
     {
       candidates: ['motivo_rechazo', 'rejection_reason', 'razon_rechazo'],
-      value: null,
+      value: '',
     },
   ];
 
@@ -3245,7 +3245,7 @@ export async function approveDriverAccount(driverId: string): Promise<void> {
       idVal,
       rawRow,
       statusGroups,
-      { estado_verificacion: 'aprobado', motivo_rechazo: null },
+      { estado_verificacion: 'aprobado', motivo_rechazo: '' },
       `Aprobación en ${USERS_TABLE}`
     );
   }
@@ -3258,7 +3258,7 @@ export async function approveDriverAccount(driverId: string): Promise<void> {
       docRef.filterValue,
       docRef.rawRow,
       statusGroups,
-      { estado_verificacion: 'aprobado', motivo_rechazo: null },
+      { estado_verificacion: 'aprobado', motivo_rechazo: '' },
       `Aprobación en ${VEHICLE_DOCS_TABLE}`
     );
   }
@@ -3455,7 +3455,7 @@ export async function saveUserAndDocsChanges(
     },
     {
       candidates: ['motivo_rechazo', 'rejection_reason', 'razon_rechazo', 'observaciones'],
-      value: payload.motivo_rechazo,
+      value: payload.motivo_rechazo ?? '',
     },
     {
       candidates: ['vehiculo_marca', 'marca_vehiculo', 'vehicle_make', 'marca', 'brand'],
@@ -4262,7 +4262,9 @@ async function insertVehicleDocRowResilient(
         return data as RawRow;
       }
       if (!error) return null;
-      if (isTableNotFoundError(error)) return null;
+      if (isTableNotFoundError(error)) {
+        throw new Error(formatPostgrestError(VEHICLE_DOCS_TABLE, error));
+      }
       if (isMissingColumnError(error)) {
         const missingCol = extractMissingColumnName(error);
         if (missingCol && missingCol in working) {
@@ -4277,6 +4279,13 @@ async function insertVehicleDocRowResilient(
             const val = working[missingCol];
             delete working[missingCol];
             working.tecno_vencimiento = val;
+            continue;
+          }
+          // If missing tecno_vencimiento, try tecnomecanica_vencimiento
+          if (missingCol === 'tecno_vencimiento' && !('tecnomecanica_vencimiento' in working)) {
+            const val = working[missingCol];
+            delete working[missingCol];
+            working.tecnomecanica_vencimiento = val;
             continue;
           }
           // If missing vehiculo_placa, try placa
@@ -4311,14 +4320,15 @@ async function insertVehicleDocRowResilient(
           continue;
         }
       }
-      console.error('[Moxi Supabase Insert Error]', formatPostgrestError(VEHICLE_DOCS_TABLE, error));
-      return null;
+      throw new Error(formatPostgrestError(VEHICLE_DOCS_TABLE, error));
     } catch (err) {
-      console.error('[Moxi Insert Exception]', err);
-      return null;
+      if (err instanceof Error) throw err;
+      throw new Error('Error desconocido al insertar en vehiculos_documentos.');
     }
   }
-  return null;
+  throw new Error(
+    `No se pudo crear la fila en "${VEHICLE_DOCS_TABLE}" después de ajustar columnas.`
+  );
 }
 
 /**
@@ -4352,13 +4362,17 @@ export async function updateVehicleHeaderDetails(
     details.modelo !== undefined ? details.modelo.trim() : undefined;
   const cleanColor =
     details.color !== undefined ? details.color.trim() : undefined;
-  const cleanSoat =
+  const cleanSoat: string | null | undefined =
     details.soat_vencimiento !== undefined
-      ? normalizeDateInputValue(details.soat_vencimiento)
+      ? details.soat_vencimiento && String(details.soat_vencimiento).trim() !== ''
+        ? normalizeDateInputValue(details.soat_vencimiento)
+        : null
       : undefined;
-  const cleanTecno =
+  const cleanTecno: string | null | undefined =
     details.tecnomecanica_vencimiento !== undefined
-      ? normalizeDateInputValue(details.tecnomecanica_vencimiento)
+      ? details.tecnomecanica_vencimiento && String(details.tecnomecanica_vencimiento).trim() !== ''
+        ? normalizeDateInputValue(details.tecnomecanica_vencimiento)
+        : null
       : undefined;
 
   const ref = userRefMap.get(user.id);
@@ -4372,9 +4386,16 @@ export async function updateVehicleHeaderDetails(
     vehicleRowId.startsWith('storage_') ||
     vehicleRowId.startsWith('empty_') ||
     vehicleRowId.startsWith('temp_');
+  const existingTargetVehicleForScope = (user.vehiculos_registrados || []).find(
+    (v) => v.id === vehicleRowId
+  );
+  const targetCategoria: VehicleCategory =
+    details.categoria || existingTargetVehicleForScope?.categoria || 'moto';
   const scopedDocRefs = !isSyntheticId
     ? allDocRefs.filter((r) => r.rowId === vehicleRowId)
-    : allDocRefs;
+    : allDocRefs.filter(
+        (r) => detectVehicleCategoryFromRow(r.rawRow) === targetCategoria
+      );
   const updatedTables: string[] = [];
   let persisted = false;
 
@@ -4714,7 +4735,7 @@ export async function toggleUserModalityStatus(
     },
     {
       candidates: ['motivo_rechazo', 'rejection_reason'],
-      value: enabled ? null : 'Modalidad deshabilitada por administración',
+      value: enabled ? '' : 'Modalidad deshabilitada por administración',
     },
   ];
 
@@ -4992,7 +5013,9 @@ export async function setUserVerificationStatus(
           'razon_rechazo',
           'observaciones',
         ],
-        value: isRejected ? (options?.reason || '').trim() || 'Rechazado por administración' : null,
+        value: isRejected
+          ? (options?.reason || '').trim() || 'Rechazado por administración'
+          : '',
       },
     ];
 

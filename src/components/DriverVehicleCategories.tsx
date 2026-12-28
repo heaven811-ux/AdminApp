@@ -607,6 +607,9 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
     Record<string, VehicleHeaderFormState>
   >({});
   const [savingHeaderVehicleId, setSavingHeaderVehicleId] = useState<string | null>(null);
+  const [headerFeedbackByVehicle, setHeaderFeedbackByVehicle] = useState<
+    Record<string, { type: 'success' | 'error'; text: string }>
+  >({});
 
   const [lightboxCard, setLightboxCard] = useState<VehicleCardItem | null>(null);
   const [zoom, setZoom] = useState(1);
@@ -625,6 +628,7 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
     setCardRejectOpenId(null);
     setCardRejectReason('');
     setFeedback(null);
+    setHeaderFeedbackByVehicle({});
     setLightboxCard(null);
   }, [user.id]);
 
@@ -1132,34 +1136,54 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
       vehicleHeaderData[vehicle.id] || extractPreloadedVehicleFields(vehicle, user);
     setSavingHeaderVehicleId(vehicle.id);
     setFeedback(null);
+    setHeaderFeedbackByVehicle((prev) => {
+      const next = { ...prev };
+      delete next[vehicle.id];
+      return next;
+    });
     try {
       const res = await updateVehicleHeaderDetails(user, vehicle.id, {
         placa: current.placa,
         marca: current.marca,
         modelo: current.modelo,
         color: current.color,
-        soat_vencimiento: current.soat_vencimiento || null,
-        tecnomecanica_vencimiento: current.tecnomecanica_vencimiento || null,
+        soat_vencimiento: current.soat_vencimiento?.trim()
+          ? current.soat_vencimiento.trim()
+          : null,
+        tecnomecanica_vencimiento: current.tecnomecanica_vencimiento?.trim()
+          ? current.tecnomecanica_vencimiento.trim()
+          : null,
         categoria: vehicle.categoria,
       });
       if (onUserPatched) {
         onUserPatched(user.id, res.updatedUserPatch);
       }
+      const successText =
+        res.updatedTables.length > 0
+          ? `Datos del vehículo guardados correctamente (${res.updatedTables.join(' y ')}).`
+          : 'Datos del vehículo guardados correctamente.';
+      const targetKey = res.createdVehicleRow?.id || vehicle.id;
+      setHeaderFeedbackByVehicle((prev) => ({
+        ...prev,
+        [vehicle.id]: { type: 'success', text: successText },
+        [targetKey]: { type: 'success', text: successText },
+      }));
       setFeedback({
         type: 'success',
-        text: `Datos del vehículo (${current.placa || 'sin placa'}) guardados en ${
-          res.updatedTables.length > 0
-            ? res.updatedTables.join(' y ')
-            : 'usuarios y vehiculos_documentos'
-        } correctamente.`,
+        text: successText,
       });
     } catch (err) {
+      const errorText =
+        err instanceof Error
+          ? err.message
+          : 'No se pudieron guardar los datos del vehículo.';
+      setHeaderFeedbackByVehicle((prev) => ({
+        ...prev,
+        [vehicle.id]: { type: 'error', text: errorText },
+      }));
       setFeedback({
         type: 'error',
-        text:
-          err instanceof Error
-            ? err.message
-            : 'No se pudieron guardar los datos del vehículo.',
+        text: errorText,
       });
     } finally {
       setSavingHeaderVehicleId(null);
@@ -1870,25 +1894,62 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
                           </div>
                         </div>
 
-                        <div className="flex justify-end pt-1">
-                          <button
-                            type="button"
-                            disabled={savingHeaderVehicleId === vehicle.id}
-                            onClick={() => void handleSaveVehicleHeader(vehicle)}
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-[#FACC15] px-4 py-2 text-xs font-semibold text-[#0B1120] transition hover:bg-[#FDE047] disabled:opacity-50 cursor-pointer shadow"
-                          >
-                            {savingHeaderVehicleId === vehicle.id ? (
-                              <>
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                Guardando datos...
-                              </>
-                            ) : (
-                              <>
-                                <Save className="h-3.5 w-3.5" />
-                                Guardar datos del vehículo
-                              </>
-                            )}
-                          </button>
+                        <div className="flex flex-col gap-2.5 pt-1">
+                          {headerFeedbackByVehicle[vehicle.id] && (
+                            <div
+                              role="alert"
+                              className={`flex items-center justify-between gap-2 rounded-lg border px-3.5 py-2 text-xs font-medium ${
+                                headerFeedbackByVehicle[vehicle.id].type === 'success'
+                                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
+                                  : 'border-red-500/40 bg-red-500/15 text-red-200'
+                              }`}
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                {headerFeedbackByVehicle[vehicle.id].type === 'success' ? (
+                                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                                ) : (
+                                  <XCircle className="h-4 w-4 shrink-0 text-red-400" />
+                                )}
+                                <span className="break-words">
+                                  {headerFeedbackByVehicle[vehicle.id].text}
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setHeaderFeedbackByVehicle((prev) => {
+                                    const next = { ...prev };
+                                    delete next[vehicle.id];
+                                    return next;
+                                  })
+                                }
+                                className="shrink-0 underline opacity-75 hover:opacity-100 cursor-pointer"
+                              >
+                                Cerrar
+                              </button>
+                            </div>
+                          )}
+
+                          <div className="flex justify-end">
+                            <button
+                              type="button"
+                              disabled={savingHeaderVehicleId === vehicle.id}
+                              onClick={() => void handleSaveVehicleHeader(vehicle)}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-[#FACC15] px-4 py-2 text-xs font-semibold text-[#0B1120] transition hover:bg-[#FDE047] disabled:opacity-50 cursor-pointer shadow"
+                            >
+                              {savingHeaderVehicleId === vehicle.id ? (
+                                <>
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  Guardando datos...
+                                </>
+                              ) : (
+                                <>
+                                  <Save className="h-3.5 w-3.5" />
+                                  Guardar datos del vehículo
+                                </>
+                              )}
+                            </button>
+                          </div>
                         </div>
                       </div>
                     </div>
