@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { CheckCircle2, Loader2, Save, X } from 'lucide-react';
+import { isProtectedSuperAdminAccount } from '../lib/moxiService';
 import type {
   MoxiUser,
   UserDetailsUpdatePayload,
@@ -9,6 +10,7 @@ import type {
 
 interface UserDetailEditorProps {
   user: MoxiUser;
+  currentUser?: MoxiUser | null;
   saving: boolean;
   onSave: (payload: UserDetailsUpdatePayload) => Promise<void>;
   onCancel: () => void;
@@ -16,10 +18,14 @@ interface UserDetailEditorProps {
 
 export const UserDetailEditor: React.FC<UserDetailEditorProps> = ({
   user,
+  currentUser = null,
   saving,
   onSave,
   onCancel,
 }) => {
+  const isTargetSuperAdmin = isProtectedSuperAdminAccount(user);
+  const isSelf = Boolean(currentUser && currentUser.id === user.id);
+  const canToggleBlock = !isTargetSuperAdmin || isSelf;
   const [nombre, setNombre] = useState(user.nombre);
   const [email, setEmail] = useState(user.email);
   const [telefono, setTelefono] = useState(
@@ -229,11 +235,14 @@ export const UserDetailEditor: React.FC<UserDetailEditorProps> = ({
             />
           </label>
           <label className="space-y-1 text-xs">
-            <span className="text-[#CBD5E1]">Rol</span>
+            <span className="text-[#CBD5E1]">
+              Rol{isTargetSuperAdmin ? ' (Blindado)' : ''}
+            </span>
             <select
-              value={rol}
+              value={isTargetSuperAdmin ? 'admin' : rol}
+              disabled={isTargetSuperAdmin}
               onChange={(e) => setRol(e.target.value as UserRole)}
-              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 text-sm text-white outline-none focus:border-[#FACC15]"
+              className="w-full rounded-lg border border-white/10 bg-[#151E32] px-3 py-2 text-sm text-white outline-none focus:border-[#FACC15] disabled:opacity-60 disabled:cursor-not-allowed"
             >
               <option value="pasajero">Pasajero</option>
               <option value="conductor">Conductor</option>
@@ -321,16 +330,35 @@ export const UserDetailEditor: React.FC<UserDetailEditorProps> = ({
             />
           </label>
 
-          <label className="mt-4 inline-flex items-center gap-2.5 rounded-lg border border-white/10 bg-[#151E32] px-3.5 py-2.5 text-xs font-medium text-white cursor-pointer">
+          <label
+            className={`mt-4 inline-flex items-center gap-2.5 rounded-lg border border-white/10 bg-[#151E32] px-3.5 py-2.5 text-xs font-medium text-white ${
+              canToggleBlock ? 'cursor-pointer' : 'opacity-60 cursor-not-allowed'
+            }`}
+            title={
+              canToggleBlock
+                ? undefined
+                : 'Cuenta Principal Blindada (SUPER_ADMIN): otros usuarios no pueden bloquearla.'
+            }
+          >
             <input
               type="checkbox"
-              checked={bloqueado}
+              checked={canToggleBlock ? bloqueado : false}
+              disabled={!canToggleBlock}
               onChange={(e) => setBloqueado(e.target.checked)}
               className="h-4 w-4 accent-[#FACC15]"
             />
-            Cuenta bloqueada
+            {isTargetSuperAdmin && !isSelf
+              ? 'Blindada (no bloqueable)'
+              : 'Cuenta bloqueada'}
           </label>
         </div>
+        {isTargetSuperAdmin && (
+          <p className="rounded-lg border border-[#FACC15]/30 bg-[#FACC15]/10 px-3 py-2 text-[11px] text-[#FDE047]">
+            Cuenta Principal Blindada (SUPER_ADMIN): el rol Administrador y el
+            bloqueo/eliminación están protegidos, pero sí puedes cambiar el
+            estado operativo de conductor y limpiar la nota de revisión.
+          </p>
+        )}
       </div>
 
       {/* Vehicle Info */}

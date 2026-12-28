@@ -11,6 +11,7 @@ import {
   UserMinus,
 } from 'lucide-react';
 import {
+  isProtectedSuperAdminAccount,
   sendTeamPasswordResetEmail,
   updateTeamMemberRole,
 } from '../lib/moxiService';
@@ -82,6 +83,13 @@ export const TeamManagementModule: React.FC<TeamManagementModuleProps> = ({
   }, [users, searchCandidate]);
 
   const handleRoleChange = async (user: MoxiUser, targetRole: UserRole) => {
+    if (isProtectedSuperAdminAccount(user) && targetRole !== 'admin') {
+      setFeedback({
+        type: 'error',
+        text: 'Cuenta Principal Blindada (SUPER_ADMIN): no se puede quitar el rol de Administrador.',
+      });
+      return;
+    }
     if (user.id === currentUser.id) {
       setFeedback({
         type: 'error',
@@ -251,6 +259,7 @@ export const TeamManagementModule: React.FC<TeamManagementModuleProps> = ({
                 ) : (
                   teamMembers.map((member) => {
                     const isSelf = member.id === currentUser.id;
+                    const isSuperAdmin = isProtectedSuperAdminAccount(member);
                     const isUpdating = updatingId === member.id;
                     const isResetting = resettingId === member.id;
                     const roleColor =
@@ -286,7 +295,12 @@ export const TeamManagementModule: React.FC<TeamManagementModuleProps> = ({
                         </td>
 
                         <td className="px-5 py-3.5 text-right">
-                          {isSelf ? (
+                          {isSuperAdmin ? (
+                            <span className="inline-flex items-center gap-1 rounded-md border border-[#FACC15]/40 bg-[#FACC15]/10 px-2.5 py-1 text-[11px] font-semibold text-[#FACC15]">
+                              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                              Cuenta Principal Blindada (SUPER_ADMIN)
+                            </span>
+                          ) : isSelf ? (
                             <span className="text-xs text-[#64748B]">
                               Sesión activa protegida
                             </span>

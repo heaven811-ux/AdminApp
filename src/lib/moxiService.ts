@@ -151,6 +151,28 @@ export function isPrimaryAdminEmail(email?: string | null): boolean {
   return (email || '').trim().toLowerCase() === PRIMARY_ADMIN_EMAIL;
 }
 
+/**
+ * Identifies the shielded Primary Administrator (SUPER_ADMIN) account.
+ * Protection must ONLY prevent deletion, blocking by others, or removing the
+ * admin role — operational driver status changes MUST remain allowed.
+ */
+export function isProtectedSuperAdminAccount(
+  user?: { email?: string | null; raw_usuario?: RawRow | null } | string | null
+): boolean {
+  if (!user) return false;
+  if (typeof user === 'string') return isPrimaryAdminEmail(user);
+  if (isPrimaryAdminEmail(user.email)) return true;
+  const rawRole = String(
+    user.raw_usuario?.rol ??
+      user.raw_usuario?.role ??
+      user.raw_usuario?.tipo_usuario ??
+      ''
+  )
+    .toLowerCase()
+    .trim();
+  return rawRole === 'super_admin' || rawRole === 'superadmin';
+}
+
 function getSupabasePublicBase(): string {
   const raw = import.meta.env.VITE_SUPABASE_URL;
   return typeof raw === 'string' ? raw.trim().replace(/\/+$/, '') : '';
@@ -3622,6 +3644,18 @@ export async function updateTeamMemberRole(
   const idCol = ref?.idColumn || 'id';
   const idVal = ref?.idValue || userId;
   const rawRow = ref?.rawRow || {};
+  const targetEmail = asString(
+    rawRow.email ?? rawRow.correo ?? rawRow.correo_electronico,
+    ''
+  );
+  if (
+    isProtectedSuperAdminAccount({ email: targetEmail, raw_usuario: rawRow }) &&
+    newRole !== 'admin'
+  ) {
+    throw new Error(
+      'Cuenta Principal Blindada (SUPER_ADMIN): no se puede quitar el rol de Administrador.'
+    );
+  }
 
   await applySafeRowUpdate(
     USERS_TABLE,
@@ -3645,8 +3679,35 @@ export async function updateTeamMemberRole(
  */
 export async function saveUserAndDocsChanges(
   user: MoxiUser,
-  payload: UserDetailsUpdatePayload
+  payload: UserDetailsUpdatePayload,
+  options?: { actor?: MoxiUser | null }
 ): Promise<{ updatedUser: MoxiUser; updatedTables: string[] }> {
+  const isTargetSuperAdmin = isProtectedSuperAdminAccount(user);
+  const isActorSelf = Boolean(options?.actor && options.actor.id === user.id);
+
+  // Shield SUPER_ADMIN ONLY from losing admin role or being blocked by other users.
+  // Operational driver verification status changes remain fully allowed.
+  const effectivePayload: UserDetailsUpdatePayload = {
+    ...payload,
+    rol: isTargetSuperAdmin ? 'admin' : payload.rol,
+    bloqueado: isTargetSuperAdmin && !isActorSelf ? false : payload.bloqueado,
+    motivo_rechazo:
+      payload.estado_verificacion === 'rechazado'
+        ? payload.motivo_rechazo ?? ''
+        : '',
+  };
+
+  if (isTargetSuperAdmin && payload.rol !== 'admin') {
+    throw new Error(
+      'Cuenta Principal Blindada (SUPER_ADMIN): no se puede quitar el rol de Administrador.'
+    );
+  }
+  if (isTargetSuperAdmin && payload.bloqueado && !isActorSelf) {
+    throw new Error(
+      'Cuenta Principal Blindada (SUPER_ADMIN): otros usuarios no pueden bloquear esta cuenta.'
+    );
+  }
+
   const ref = userRefMap.get(user.id);
   const idCol = ref?.idColumn || user.id_column || 'id';
   const idVal = ref?.idValue || user.id;
@@ -3657,7 +3718,7 @@ export async function saveUserAndDocsChanges(
   const userFieldGroups: Array<{ candidates: string[]; value: unknown }> = [
     {
       candidates: ['nombre_completo', 'nombre', 'full_name', 'display_name', 'name', 'username'],
-      value: payload.nombre.trim(),
+      value: effectivePayload.nombre.trim(),
     },
     {
       candidates: ['email', 'correo', 'correo_electronico', 'user_email', 'mail'],
@@ -3716,7 +3777,7 @@ export async function saveUserAndDocsChanges(
     },
     {
       candidates: ['bloqueado', 'is_blocked', 'blocked', 'suspendido', 'is_suspended'],
-      value: payload.bloqueado,
+      value: effectivePayload.bloqueado,
     },
     {
       candidates: [
@@ -3730,15 +3791,15 @@ export async function saveUserAndDocsChanges(
         'estado',
         'status',
       ],
-      value: payload.estado_verificacion,
+      value: effectivePayload.estado_verificacion,
     },
     {
       candidates: ['verificado', 'verified', 'aprobado', 'is_approved', 'documentos_aprobados'],
-      value: payload.estado_verificacion === 'aprobado',
+      value: effectivePayload.estado_verificacion === 'aprobado',
     },
     {
       candidates: ['motivo_rechazo', 'rejection_reason', 'razon_rechazo', 'observaciones'],
-      value: payload.motivo_rechazo ?? '',
+      value: effectivePayload.motivo_rechazo ?? '',
     },
     {
       candidates: ['vehiculo_marca', 'marca_vehiculo', 'vehicle_make', 'marca', 'brand'],
@@ -3835,23 +3896,27 @@ export async function saveUserAndDocsChanges(
     return { [safeCol]: payload.numero_cedula.trim() || null };
   };
 
-  const userPatch = {
-    ...pickExistingColumnPatch(rawUsuario, userFieldGroups),
+  const userPatch: RawRow = {
+    ...pickAllExistingColumnPatch(rawUsuario, userFieldGroups),
     ...pickSafeCedulaPatch(rawUsuario),
+    ...(effectivePayload.estado_verificacion !== 'rechazado'
+      ? { rejection_reason: '' }
+      : {}),
+    ...(effectivePayload.estado_verificacion === 'aprobado'
+      ? buildFullApprovalPhotoPatch(rawUsuario)
+      : {}),
   };
   if (Object.keys(userPatch).length > 0) {
-    const ok = await applySafeRowUpdate(
+    const res = await applyResilientRowUpdate(
       USERS_TABLE,
       idCol,
       idVal,
-      rawUsuario,
-      userFieldGroups,
       userPatch,
       `Actualización de datos en ${USERS_TABLE}`
     );
-    if (ok) {
+    if (res.ok) {
       updatedTables.push(USERS_TABLE);
-      if (ref?.rawRow) Object.assign(ref.rawRow, userPatch);
+      if (ref?.rawRow) Object.assign(ref.rawRow, res.appliedPatch);
     }
   }
 
@@ -5669,6 +5734,11 @@ export async function setUserVerificationStatus(
 export async function deleteUserCompletely(user: MoxiUser): Promise<{
   deletedTables: string[];
 }> {
+  if (isProtectedSuperAdminAccount(user)) {
+    throw new Error(
+      'Cuenta Principal Blindada (SUPER_ADMIN): esta cuenta no puede ser eliminada.'
+    );
+  }
   const supabase = getSupabaseClient();
   const ref = userRefMap.get(user.id);
   const idCol = ref?.idColumn || user.id_column || 'id';

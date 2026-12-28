@@ -3,6 +3,7 @@ import {
   AlertCircle,
   Camera,
   CheckCircle2,
+  Clock,
   Eye,
   Loader2,
   Pencil,
@@ -15,9 +16,9 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
-  approveDriverAccount,
-  rejectDriverAccount,
+  isProtectedSuperAdminAccount,
   saveUserAndDocsChanges,
+  setUserVerificationStatus,
   unblockUserWithResetRating,
 } from '../lib/moxiService';
 import {
@@ -34,10 +35,12 @@ import {
   type MoxiUser,
   type TrustTier,
   type UserDetailsUpdatePayload,
+  type VerificationStatus,
 } from '../types/moxi';
 
 interface ModerationModuleProps {
   users: MoxiUser[];
+  currentUser?: MoxiUser | null;
   loading: boolean;
   onUserUpdated: (userId: string, patch: Partial<MoxiUser>) => void;
 }
@@ -47,6 +50,7 @@ type TierFilter = 'all' | TrustTier;
 
 export const ModerationModule: React.FC<ModerationModuleProps> = ({
   users,
+  currentUser = null,
   loading,
   onUserUpdated,
 }) => {
@@ -58,7 +62,7 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
   const [editModeOpen, setEditModeOpen] = useState(false);
   const [savingEdits, setSavingEdits] = useState(false);
   const [detailActionLoading, setDetailActionLoading] = useState<
-    'approve' | 'reject' | null
+    'approve' | 'pending_allow' | 'pending_block' | 'reject' | null
   >(null);
   const [rejectComposerOpen, setRejectComposerOpen] = useState(false);
   const [rejectionReason, setRejectionReason] = useState('');
@@ -144,31 +148,44 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
     }
   };
 
-  const handleApproveUser = async (user: MoxiUser) => {
+  const handleSetUserStatus = async (
+    user: MoxiUser,
+    nextStatus: VerificationStatus,
+    loadingKey: 'approve' | 'pending_allow' | 'pending_block',
+    statusLabel: string
+  ) => {
     setFeedback(null);
-    setDetailActionLoading('approve');
+    setDetailActionLoading(loadingKey);
     try {
-      await approveDriverAccount(user.id);
-      onUserUpdated(user.id, {
-        estado_verificacion: 'aprobado',
-        motivo_rechazo: null,
-      });
+      const { patch, updatedTables } = await setUserVerificationStatus(
+        user.id,
+        nextStatus,
+        { user }
+      );
+      onUserUpdated(user.id, patch);
       setRejectComposerOpen(false);
       setFeedback({
         type: 'success',
-        text: `${user.nombre} ha sido aprobado correctamente en usuarios y vehiculos_documentos.`,
+        text:
+          updatedTables.length > 0
+            ? `${user.nombre} quedó marcado como ${statusLabel} (${updatedTables.join(' y ')}).`
+            : `${user.nombre} quedó marcado como ${statusLabel}.`,
       });
     } catch (err) {
       setFeedback({
         type: 'error',
         text:
           err instanceof Error
-            ? `No se pudo aprobar a ${user.nombre}: ${err.message}`
-            : 'Error al aprobar cuenta.',
+            ? `No se pudo actualizar el estado de ${user.nombre}: ${err.message}`
+            : 'Error al actualizar estado.',
       });
     } finally {
       setDetailActionLoading(null);
     }
+  };
+
+  const handleApproveUser = async (user: MoxiUser) => {
+    await handleSetUserStatus(user, 'aprobado', 'approve', 'Aprobado completo');
   };
 
   const handleRejectUser = async (user: MoxiUser, reason: string) => {
@@ -183,11 +200,11 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
     setFeedback(null);
     setDetailActionLoading('reject');
     try {
-      await rejectDriverAccount(user.id, reason.trim());
-      onUserUpdated(user.id, {
-        estado_verificacion: 'rechazado',
-        motivo_rechazo: reason.trim(),
+      const { patch } = await setUserVerificationStatus(user.id, 'rechazado', {
+        reason: reason.trim(),
+        user,
       });
+      onUserUpdated(user.id, patch);
       setRejectComposerOpen(false);
       setRejectionReason('');
       setFeedback({
@@ -216,7 +233,8 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
     try {
       const { updatedUser, updatedTables } = await saveUserAndDocsChanges(
         user,
-        payload
+        payload,
+        { actor: currentUser }
       );
       onUserUpdated(user.id, updatedUser);
       setEditModeOpen(false);
@@ -798,19 +816,68 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
                   type="button"
                   onClick={() => void handleApproveUser(selectedUser)}
                   disabled={detailActionLoading !== null}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#FACC15] px-4 py-2 text-xs font-semibold text-[#0B1120] transition hover:bg-[#FDE047] disabled:opacity-50 cursor-pointer"
+                  className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold transition disabled:opacity-50 cursor-pointer ${
+                    selectedUser.estado_verificacion === 'aprobado'
+                      ? 'bg-emerald-500 text-[#0B1120]'
+                      : 'border border-emerald-500/45 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                  }`}
                 >
                   {detailActionLoading === 'approve' ? (
-                    <>
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                      Aprobando...
-                    </>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
-                    <>
-                      <CheckCircle2 className="h-4 w-4" />
-                      Aprobar
-                    </>
+                    <CheckCircle2 className="h-3.5 w-3.5" />
                   )}
+                  Aprobado completo
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleSetUserStatus(
+                      selectedUser,
+                      'pendiente_con_permiso',
+                      'pending_allow',
+                      'Pendiente CON permiso para trabajar'
+                    )
+                  }
+                  disabled={detailActionLoading !== null}
+                  className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold transition disabled:opacity-50 cursor-pointer ${
+                    selectedUser.estado_verificacion === 'pendiente_con_permiso'
+                      ? 'bg-[#FACC15] text-[#0B1120]'
+                      : 'border border-[#FACC15]/45 bg-[#FACC15]/12 text-[#FACC15] hover:bg-[#FACC15]/22'
+                  }`}
+                >
+                  {detailActionLoading === 'pending_allow' ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Clock className="h-3.5 w-3.5" />
+                  )}
+                  Pendiente CON permiso
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleSetUserStatus(
+                      selectedUser,
+                      'pendiente_sin_permiso',
+                      'pending_block',
+                      'Pendiente SIN permiso para trabajar'
+                    )
+                  }
+                  disabled={detailActionLoading !== null}
+                  className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold transition disabled:opacity-50 cursor-pointer ${
+                    selectedUser.estado_verificacion === 'pendiente_sin_permiso'
+                      ? 'bg-orange-500 text-[#0B1120]'
+                      : 'border border-orange-500/45 bg-orange-500/15 text-orange-300 hover:bg-orange-500/25'
+                  }`}
+                >
+                  {detailActionLoading === 'pending_block' ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <AlertCircle className="h-3.5 w-3.5" />
+                  )}
+                  Pendiente SIN permiso
                 </button>
 
                 <button
@@ -826,9 +893,22 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
 
             {/* Modal Body */}
             <div className="flex-1 overflow-y-auto p-6 space-y-5">
+              {isProtectedSuperAdminAccount(selectedUser) && (
+                <div className="flex items-center gap-2 rounded-lg border border-[#FACC15]/35 bg-[#FACC15]/10 px-3.5 py-2 text-xs text-[#FDE047]">
+                  <ShieldCheck className="h-4 w-4 shrink-0 text-[#FACC15]" />
+                  <span>
+                    <strong>Cuenta Principal Blindada (SUPER_ADMIN):</strong>{' '}
+                    protegida contra eliminación, bloqueo externo y cambio de
+                    rol; sí puedes actualizar el estado operativo de conductor y
+                    limpiar la nota de revisión.
+                  </span>
+                </div>
+              )}
+
               {editModeOpen && (
                 <UserDetailEditor
                   user={selectedUser}
+                  currentUser={currentUser}
                   saving={savingEdits}
                   onSave={(payload) => handleSaveEdits(selectedUser, payload)}
                   onCancel={() => setEditModeOpen(false)}
@@ -913,7 +993,12 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
                     handleRejectUser(selectedUser, reason)
                   }
                   onUserPatched={onUserUpdated}
-                  actionLoading={detailActionLoading}
+                  actionLoading={
+                    detailActionLoading === 'approve' ||
+                    detailActionLoading === 'reject'
+                      ? detailActionLoading
+                      : null
+                  }
                   columnsClassName="grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3"
                 />
               </div>

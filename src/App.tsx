@@ -573,6 +573,7 @@ export default function App() {
           {effectiveModule === 'moderation' && (
             <ModerationModule
               users={users}
+              currentUser={currentUser}
               loading={dataLoading}
               onUserUpdated={handleUserUpdated}
             />
@@ -582,6 +583,7 @@ export default function App() {
             <DriverApprovalModule
               users={users}
               loading={dataLoading}
+              currentUser={currentUser}
               currentUserEmail={currentUser.email}
               onDriverUpdated={handleUserUpdated}
               onDriverDeleted={handleUserDeleted}

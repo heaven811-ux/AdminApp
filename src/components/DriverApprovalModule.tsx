@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import {
   deleteUserCompletely,
+  isProtectedSuperAdminAccount,
   saveUserAndDocsChanges,
   sendMoxiNotification,
   setUserVerificationStatus,
@@ -50,6 +51,7 @@ import {
 interface DriverApprovalModuleProps {
   users: MoxiUser[];
   loading: boolean;
+  currentUser?: MoxiUser | null;
   currentUserEmail?: string;
   onDriverUpdated: (driverId: string, patch: Partial<MoxiUser>) => void;
   onDriverDeleted?: (driverId: string) => void;
@@ -61,6 +63,7 @@ type StatusFilter = 'all' | 'pendiente' | 'aprobado' | 'rechazado';
 export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
   users,
   loading,
+  currentUser = null,
   currentUserEmail = 'Centro de Control',
   onDriverUpdated,
   onDriverDeleted,
@@ -79,6 +82,7 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
   const [directMessage, setDirectMessage] = useState('');
   const [sendingMessage, setSendingMessage] = useState(false);
   const [photoStatusResetKey, setPhotoStatusResetKey] = useState(0);
+  const [quickCardLoadingKey, setQuickCardLoadingKey] = useState<string | null>(null);
   const [actionLoading, setActionLoading] = useState<
     | 'approve'
     | 'pending_allow'
@@ -256,6 +260,43 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
     );
   };
 
+  const handleCardQuickStatus = async (
+    driver: MoxiUser,
+    nextStatus: VerificationStatus,
+    successLabel: string
+  ) => {
+    setFeedback(null);
+    setSelectedDriverId(driver.id);
+    setQuickCardLoadingKey(`${driver.id}:${nextStatus}`);
+    try {
+      const { patch, updatedTables } = await setUserVerificationStatus(
+        driver.id,
+        nextStatus,
+        { user: driver }
+      );
+      onDriverUpdated(driver.id, patch);
+      setPhotoStatusResetKey((k) => k + 1);
+      setRejectComposerOpen(false);
+      setFeedback({
+        type: 'success',
+        text:
+          updatedTables.length > 0
+            ? `${driver.nombre} quedó marcado como ${successLabel} (${updatedTables.join(' y ')}).`
+            : `${driver.nombre} quedó marcado como ${successLabel}.`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? `Error al actualizar estado: ${err.message}`
+            : 'No se pudo actualizar el estado del usuario.',
+      });
+    } finally {
+      setQuickCardLoadingKey(null);
+    }
+  };
+
   const executeReject = async (reason: string) => {
     if (!selectedDriver) return;
     if (!reason.trim()) {
@@ -318,6 +359,14 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
 
   const handleConfirmDeleteUser = async () => {
     if (!selectedDriver) return;
+    if (isProtectedSuperAdminAccount(selectedDriver)) {
+      setDeleteModalOpen(false);
+      setFeedback({
+        type: 'error',
+        text: 'Cuenta Principal Blindada (SUPER_ADMIN): esta cuenta no puede ser eliminada.',
+      });
+      return;
+    }
     setFeedback(null);
     setActionLoading('delete');
     try {
@@ -380,7 +429,8 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
     try {
       const { updatedUser, updatedTables } = await saveUserAndDocsChanges(
         selectedDriver,
-        payload
+        payload,
+        { actor: currentUser }
       );
       onDriverUpdated(selectedDriver.id, updatedUser);
       setEditModeOpen(false);
@@ -612,15 +662,27 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
                       )
                     : 0);
 
+                const isCardSuperAdmin = isProtectedSuperAdminAccount(driver);
+
                 return (
-                  <button
+                  <div
                     key={driver.id}
-                    type="button"
+                    role="button"
+                    tabIndex={0}
                     onClick={() => {
                       setSelectedDriverId(driver.id);
                       setRejectComposerOpen(false);
                       setEditModeOpen(false);
                       setRejectionReason('');
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setSelectedDriverId(driver.id);
+                        setRejectComposerOpen(false);
+                        setEditModeOpen(false);
+                        setRejectionReason('');
+                      }
                     }}
                     className={`w-full px-4 py-3.5 text-left transition cursor-pointer ${
                       isSelected ? 'bg-[#FACC15]/10' : 'hover:bg-white/[0.03]'
@@ -638,7 +700,7 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
                     </div>
 
                     {/* Prominent Cedula Number inside list card */}
-                    <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                       <span
                         className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[11px] font-semibold ${
                           driver.numero_cedula
@@ -651,6 +713,13 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
                           ? `CC ${driver.numero_cedula}`
                           : 'Sin cédula'}
                       </span>
+
+                      {isCardSuperAdmin && (
+                        <span className="inline-flex items-center gap-1 rounded border border-[#FACC15]/45 bg-[#FACC15]/12 px-1.5 py-0.5 text-[10px] font-semibold text-[#FACC15]">
+                          <ShieldCheck className="h-3 w-3 shrink-0" />
+                          SUPER_ADMIN
+                        </span>
+                      )}
 
                       {isDriverTab && driver.vehiculo_placa !== 'Sin placa' && (
                         <span className="rounded border border-white/15 bg-[#0B1120] px-1.5 py-0.5 font-mono text-[11px] font-bold text-white uppercase">
@@ -677,7 +746,106 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
                         {photoCount}
                       </span>
                     </div>
-                  </button>
+
+                    {/* Quick manual status buttons — always available on every user card (drivers & passengers), regardless of missing docs */}
+                    <div
+                      className="mt-2.5 grid grid-cols-2 gap-1.5"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <button
+                        type="button"
+                        disabled={quickCardLoadingKey !== null}
+                        onClick={() =>
+                          void handleCardQuickStatus(
+                            driver,
+                            'aprobado',
+                            'Aprobado completo'
+                          )
+                        }
+                        className={`inline-flex items-center justify-center gap-1 rounded-lg px-2 py-1 text-[10px] font-semibold transition cursor-pointer disabled:opacity-50 ${
+                          driver.estado_verificacion === 'aprobado'
+                            ? 'bg-emerald-500 text-[#0B1120]'
+                            : 'border border-emerald-500/40 bg-emerald-500/12 text-emerald-300 hover:bg-emerald-500/25'
+                        }`}
+                      >
+                        {quickCardLoadingKey === `${driver.id}:aprobado` ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <CheckCircle2 className="h-3 w-3 shrink-0" />
+                        )}
+                        <span className="truncate">Aprobado completo</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={quickCardLoadingKey !== null}
+                        onClick={() =>
+                          void handleCardQuickStatus(
+                            driver,
+                            'pendiente_con_permiso',
+                            'Pendiente CON permiso para trabajar'
+                          )
+                        }
+                        className={`inline-flex items-center justify-center gap-1 rounded-lg px-2 py-1 text-[10px] font-semibold transition cursor-pointer disabled:opacity-50 ${
+                          driver.estado_verificacion === 'pendiente_con_permiso'
+                            ? 'bg-[#FACC15] text-[#0B1120]'
+                            : 'border border-[#FACC15]/40 bg-[#FACC15]/10 text-[#FACC15] hover:bg-[#FACC15]/20'
+                        }`}
+                      >
+                        {quickCardLoadingKey ===
+                        `${driver.id}:pendiente_con_permiso` ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Clock className="h-3 w-3 shrink-0" />
+                        )}
+                        <span className="truncate">CON permiso</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={quickCardLoadingKey !== null}
+                        onClick={() =>
+                          void handleCardQuickStatus(
+                            driver,
+                            'pendiente_sin_permiso',
+                            'Pendiente SIN permiso para trabajar'
+                          )
+                        }
+                        className={`inline-flex items-center justify-center gap-1 rounded-lg px-2 py-1 text-[10px] font-semibold transition cursor-pointer disabled:opacity-50 ${
+                          driver.estado_verificacion === 'pendiente_sin_permiso'
+                            ? 'bg-orange-500 text-[#0B1120]'
+                            : 'border border-orange-500/40 bg-orange-500/12 text-orange-300 hover:bg-orange-500/25'
+                        }`}
+                      >
+                        {quickCardLoadingKey ===
+                        `${driver.id}:pendiente_sin_permiso` ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <AlertCircle className="h-3 w-3 shrink-0" />
+                        )}
+                        <span className="truncate">SIN permiso</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={quickCardLoadingKey !== null}
+                        onClick={() => {
+                          setSelectedDriverId(driver.id);
+                          setEditModeOpen(false);
+                          setRejectComposerOpen(true);
+                          setRejectionReason('');
+                        }}
+                        className={`inline-flex items-center justify-center gap-1 rounded-lg px-2 py-1 text-[10px] font-semibold transition cursor-pointer disabled:opacity-50 ${
+                          driver.estado_verificacion === 'rechazado'
+                            ? 'bg-red-500 text-white'
+                            : 'border border-red-500/40 bg-red-500/10 text-red-300 hover:bg-red-500/20'
+                        }`}
+                      >
+                        <XCircle className="h-3 w-3 shrink-0" />
+                        <span className="truncate">Rechazar</span>
+                      </button>
+                    </div>
+                  </div>
                 );
               })
             )}
@@ -720,6 +888,12 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
                         <h3 className="text-xl font-bold text-white">
                           {selectedDriver.nombre}
                         </h3>
+                        {isProtectedSuperAdminAccount(selectedDriver) && (
+                          <span className="inline-flex items-center gap-1 rounded-md border border-[#FACC15]/45 bg-[#FACC15]/15 px-2 py-0.5 text-[11px] font-semibold text-[#FACC15]">
+                            <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                            Cuenta Principal Blindada (SUPER_ADMIN)
+                          </span>
+                        )}
                         <span className="text-xs font-medium text-[#CBD5E1]">
                           · {formatRoleLabel(selectedDriver.rol)}
                         </span>
@@ -998,90 +1172,111 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
                   </button>
                 </form>
 
-                {/* Exact 5 Status & Management Action Buttons */}
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-5">
-                  <button
-                    type="button"
-                    onClick={() => void handleApprove()}
-                    disabled={actionLoading !== null}
-                    className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-2.5 text-xs font-semibold transition cursor-pointer disabled:opacity-50 ${
-                      selectedDriver.estado_verificacion === 'aprobado'
-                        ? 'bg-emerald-500 text-[#0B1120]'
-                        : 'border border-emerald-500/45 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
-                    }`}
-                  >
-                    {actionLoading === 'approve' ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                    )}
-                    <span className="truncate">Aprobado completo</span>
-                  </button>
+                {/* All 4 operational status buttons always enabled (even without 100% docs and for SUPER_ADMIN), plus delete protection */}
+                <div className="space-y-2">
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                    <button
+                      type="button"
+                      onClick={() => void handleApprove()}
+                      disabled={actionLoading !== null}
+                      className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-2.5 text-xs font-semibold transition cursor-pointer disabled:opacity-50 ${
+                        selectedDriver.estado_verificacion === 'aprobado'
+                          ? 'bg-emerald-500 text-[#0B1120]'
+                          : 'border border-emerald-500/45 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                      }`}
+                    >
+                      {actionLoading === 'approve' ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                      )}
+                      <span>Aprobado completo</span>
+                    </button>
 
-                  <button
-                    type="button"
-                    onClick={() => void handlePendingWithPermission()}
-                    disabled={actionLoading !== null}
-                    className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-2.5 text-xs font-semibold transition cursor-pointer disabled:opacity-50 ${
-                      selectedDriver.estado_verificacion ===
-                      'pendiente_con_permiso'
-                        ? 'bg-[#FACC15] text-[#0B1120]'
-                        : 'border border-[#FACC15]/45 bg-[#FACC15]/12 text-[#FACC15] hover:bg-[#FACC15]/22'
-                    }`}
-                  >
-                    {actionLoading === 'pending_allow' ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Clock className="h-3.5 w-3.5 shrink-0" />
-                    )}
-                    <span className="truncate">Pend. CON permiso</span>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => void handlePendingWithPermission()}
+                      disabled={actionLoading !== null}
+                      className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-2.5 text-xs font-semibold transition cursor-pointer disabled:opacity-50 ${
+                        selectedDriver.estado_verificacion ===
+                        'pendiente_con_permiso'
+                          ? 'bg-[#FACC15] text-[#0B1120]'
+                          : 'border border-[#FACC15]/45 bg-[#FACC15]/12 text-[#FACC15] hover:bg-[#FACC15]/22'
+                      }`}
+                    >
+                      {actionLoading === 'pending_allow' ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Clock className="h-3.5 w-3.5 shrink-0" />
+                      )}
+                      <span>Pendiente CON permiso para trabajar</span>
+                    </button>
 
-                  <button
-                    type="button"
-                    onClick={() => void handlePendingWithoutPermission()}
-                    disabled={actionLoading !== null}
-                    className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-2.5 text-xs font-semibold transition cursor-pointer disabled:opacity-50 ${
-                      selectedDriver.estado_verificacion ===
-                      'pendiente_sin_permiso'
-                        ? 'bg-orange-500 text-[#0B1120]'
-                        : 'border border-orange-500/45 bg-orange-500/15 text-orange-300 hover:bg-orange-500/25'
-                    }`}
-                  >
-                    {actionLoading === 'pending_block' ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-                    )}
-                    <span className="truncate">Pend. SIN permiso</span>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => void handlePendingWithoutPermission()}
+                      disabled={actionLoading !== null}
+                      className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-2.5 text-xs font-semibold transition cursor-pointer disabled:opacity-50 ${
+                        selectedDriver.estado_verificacion ===
+                        'pendiente_sin_permiso'
+                          ? 'bg-orange-500 text-[#0B1120]'
+                          : 'border border-orange-500/45 bg-orange-500/15 text-orange-300 hover:bg-orange-500/25'
+                      }`}
+                    >
+                      {actionLoading === 'pending_block' ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                      )}
+                      <span>Pendiente SIN permiso para trabajar</span>
+                    </button>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setRejectComposerOpen((prev) => !prev);
-                      setEditModeOpen(false);
-                    }}
-                    disabled={actionLoading !== null}
-                    className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-2.5 text-xs font-semibold transition cursor-pointer disabled:opacity-50 ${
-                      selectedDriver.estado_verificacion === 'rechazado'
-                        ? 'bg-red-500 text-white'
-                        : 'border border-red-500/45 bg-red-500/12 text-red-300 hover:bg-red-500/22'
-                    }`}
-                  >
-                    <XCircle className="h-3.5 w-3.5 shrink-0" />
-                    <span className="truncate">Rechazar</span>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRejectComposerOpen((prev) => !prev);
+                        setEditModeOpen(false);
+                      }}
+                      disabled={actionLoading !== null}
+                      className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-2.5 text-xs font-semibold transition cursor-pointer disabled:opacity-50 ${
+                        selectedDriver.estado_verificacion === 'rechazado'
+                          ? 'bg-red-500 text-white'
+                          : 'border border-red-500/45 bg-red-500/12 text-red-300 hover:bg-red-500/22'
+                      }`}
+                    >
+                      <XCircle className="h-3.5 w-3.5 shrink-0" />
+                      <span>Rechazar</span>
+                    </button>
+                  </div>
 
-                  <button
-                    type="button"
-                    onClick={() => setDeleteModalOpen(true)}
-                    disabled={actionLoading !== null}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-red-500/50 bg-[#0B1120] px-3 py-2.5 text-xs font-semibold text-red-400 transition hover:bg-red-500/20 hover:text-red-200 disabled:opacity-50 cursor-pointer"
-                  >
-                    <Trash2 className="h-3.5 w-3.5 shrink-0" />
-                    <span className="truncate">Eliminar usuario</span>
-                  </button>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-[11px] text-[#94A3B8]">
+                      {isProtectedSuperAdminAccount(selectedDriver)
+                        ? 'Blindaje activo solo contra eliminación, bloqueo externo o cambio de rol. Puedes gestionar libremente el estado operativo de conductor.'
+                        : 'Puedes aprobar o habilitar este usuario manualmente en cualquier momento aunque le falten documentos.'}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setDeleteModalOpen(true)}
+                      disabled={
+                        actionLoading !== null ||
+                        isProtectedSuperAdminAccount(selectedDriver)
+                      }
+                      title={
+                        isProtectedSuperAdminAccount(selectedDriver)
+                          ? 'Cuenta Principal Blindada (SUPER_ADMIN): no se puede eliminar.'
+                          : undefined
+                      }
+                      className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-red-500/50 bg-[#0B1120] px-3 py-2 text-xs font-semibold text-red-400 transition hover:bg-red-500/20 hover:text-red-200 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                      <span>
+                        {isProtectedSuperAdminAccount(selectedDriver)
+                          ? 'Eliminación blindada'
+                          : 'Eliminar usuario'}
+                      </span>
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -1089,6 +1284,7 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
               {editModeOpen && (
                 <UserDetailEditor
                   user={selectedDriver}
+                  currentUser={currentUser}
                   saving={savingEdits}
                   onSave={handleSaveEdits}
                   onCancel={() => setEditModeOpen(false)}
