@@ -78,6 +78,7 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
   const [rejectionReason, setRejectionReason] = useState('');
   const [directMessage, setDirectMessage] = useState('');
   const [sendingMessage, setSendingMessage] = useState(false);
+  const [photoStatusResetKey, setPhotoStatusResetKey] = useState(0);
   const [actionLoading, setActionLoading] = useState<
     | 'approve'
     | 'pending_allow'
@@ -202,9 +203,10 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
       const { patch, updatedTables } = await setUserVerificationStatus(
         selectedDriver.id,
         nextStatus,
-        { reason }
+        { reason, user: selectedDriver }
       );
       onDriverUpdated(selectedDriver.id, patch);
+      setPhotoStatusResetKey((k) => k + 1);
       setRejectComposerOpen(false);
       if (nextStatus === 'rechazado') setRejectionReason('');
       setFeedback({
@@ -1167,6 +1169,7 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
                     : null
                 }
                 columnsClassName="grid-cols-1 gap-5 md:grid-cols-2"
+                statusResetKey={photoStatusResetKey}
               />
             </div>
           )}

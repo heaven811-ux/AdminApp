@@ -74,6 +74,7 @@ interface UserDocumentsGalleryProps {
   onUserPatched?: (userId: string, patch: Partial<MoxiUser>) => void;
   actionLoading?: 'approve' | 'reject' | null;
   columnsClassName?: string;
+  statusResetKey?: number;
 }
 
 const CATEGORY_LABELS: Record<DocumentPhotoCategory, string> = {
@@ -588,6 +589,7 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
   onUserPatched,
   actionLoading = null,
   columnsClassName = 'grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3',
+  statusResetKey = 0,
 }) => {
   const [resolvedUrls, setResolvedUrls] = useState<Record<string, string>>({});
   const [signingIds, setSigningIds] = useState<Record<string, boolean>>({});
@@ -662,6 +664,11 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
     setExtraZoom(1);
     setExtraRotation(0);
   }, [user.id, user.licencia_vencimiento]);
+
+  // Clear local per-photo status overrides when the user undergoes a global status update (e.g. Aprobado completo)
+  useEffect(() => {
+    setPhotoStatuses({});
+  }, [statusResetKey, user.estado_verificacion]);
 
   // Always resolve canonical Storage files (profile_live.jpg, cedula_front.jpg,
   // cedula_back.jpg, driver_license.jpg, property_card.jpg, plate_photo.jpg, vehicle_photo.jpg, selfie_with_id.jpg)

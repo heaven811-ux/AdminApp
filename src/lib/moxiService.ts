@@ -3116,6 +3116,213 @@ function pickExistingColumnPatch(
   return patch;
 }
 
+/**
+ * Picks ALL matching column names present in rawRow across every group so that
+ * duplicate schema aliases (e.g. both motivo_rechazo and rejection_reason) are
+ * updated together instead of only updating the first match.
+ */
+function pickAllExistingColumnPatch(
+  rawRow: RawRow,
+  fieldGroups: Array<{ candidates: string[]; value: unknown }>
+): RawRow {
+  const keys = Object.keys(rawRow);
+  const patch: RawRow = {};
+  for (const group of fieldGroups) {
+    if (group.value === undefined) continue;
+    for (const candidate of group.candidates) {
+      if (keys.includes(candidate)) {
+        patch[candidate] = group.value;
+      }
+    }
+  }
+  return patch;
+}
+
+const ALL_CANONICAL_KYC_SLOTS: KycDocumentSlotKey[] = [
+  'avatar',
+  'selfie',
+  'cedula_frente',
+  'cedula_reverso',
+  'licencia_frente',
+  'licencia_reverso',
+  'tarjeta_propiedad',
+  'soat',
+  'placa',
+  'vehiculo',
+];
+
+/**
+ * Builds a patch that marks every existing per-photo/document status column,
+ * JSON status map, and preventive-review flag on a row as approved, while
+ * clearing all per-photo rejection reason columns to ''.
+ */
+function buildFullApprovalPhotoPatch(rawRow: RawRow): RawRow {
+  const keys = Object.keys(rawRow);
+  const patch: RawRow = {};
+  const nowIso = new Date().toISOString();
+
+  // Gather candidate field keys from existing photo-like columns too
+  const fieldKeysFromRow = keys.filter(
+    (k) =>
+      /(^foto_|_url$|_path$)/i.test(k) &&
+      !/(venc|expir|fecha|date|created|updated)/i.test(k)
+  );
+
+  const statusAliasSet = new Set<string>();
+  const reasonAliasSet = new Set<string>();
+  for (const slot of ALL_CANONICAL_KYC_SLOTS) {
+    getSlotStatusAliases(slot, slot).forEach((c) => statusAliasSet.add(c));
+    getSlotReasonAliases(slot, slot).forEach((c) => reasonAliasSet.add(c));
+  }
+  for (const fk of fieldKeysFromRow) {
+    getSlotStatusAliases('otro', fk).forEach((c) => statusAliasSet.add(c));
+    getSlotReasonAliases('otro', fk).forEach((c) => reasonAliasSet.add(c));
+  }
+
+  for (const col of keys) {
+    const lower = col.toLowerCase();
+    const currentVal = rawRow[col];
+
+    // 1. JSON status maps
+    if (JSON_STATUS_COLUMN_CANDIDATES.includes(col)) {
+      const currentObj = parseMaybeJsonObject(currentVal) || {};
+      const existingKeys = Object.keys(currentObj);
+      const usesObjectEntries = Object.values(currentObj).some(
+        (v) => typeof v === 'object' && v !== null && !Array.isArray(v)
+      );
+      const merged: RawRow = {};
+      const allKeys = Array.from(
+        new Set([...existingKeys, ...ALL_CANONICAL_KYC_SLOTS])
+      );
+      for (const k of allKeys) {
+        if (usesObjectEntries) {
+          const prevEntry =
+            typeof currentObj[k] === 'object' &&
+            currentObj[k] !== null &&
+            !Array.isArray(currentObj[k])
+              ? (currentObj[k] as RawRow)
+              : {};
+          merged[k] = {
+            ...prevEntry,
+            estado: 'aprobado',
+            motivo: '',
+            updated_at: nowIso,
+          };
+        } else {
+          merged[k] = 'aprobado';
+        }
+      }
+      patch[col] = merged;
+      continue;
+    }
+
+    // 2. Explicit per-photo rejection reason columns
+    if (reasonAliasSet.has(col)) {
+      patch[col] = '';
+      continue;
+    }
+
+    // 3. Explicit per-photo status / approved booleans
+    if (statusAliasSet.has(col)) {
+      const isBoolCol =
+        /_(aprobado|aprobada|verificado|verificada)$/i.test(lower) ||
+        typeof currentVal === 'boolean';
+      if (isBoolCol) {
+        patch[col] = true;
+      } else {
+        const useUpper =
+          typeof currentVal === 'string' &&
+          currentVal.trim().length > 0 &&
+          currentVal === currentVal.toUpperCase();
+        patch[col] = useUpper ? 'APROBADO' : 'aprobado';
+      }
+      continue;
+    }
+
+    // 4. Preventive photo-review / pending-change flags
+    if (
+      /(cambio_foto_en_revision|foto_en_revision|pending_photo_review|photo_review_pending|foto_pendiente|revision_pendiente|cambio_pendiente|bloqueo_preventivo|preventive_block|en_revision)/i.test(
+        lower
+      ) &&
+      typeof currentVal === 'boolean'
+    ) {
+      patch[col] = false;
+      continue;
+    }
+
+    // 5. Fallback heuristic for any remaining per-document status/approval column
+    const looksLikeDocOrPhoto =
+      /(foto|photo|doc|documento|selfie|avatar|cedula|licencia|pase|soat|tarjeta|placa|vehiculo|moto|carro|taxi|perfil|rostro|dni|matricula|poliza|seguro)/i.test(
+        lower
+      );
+    const looksExcluded =
+      /(url|path|venc|expir|fecha|date|file|mime|size|width|height|motivo|razon|reason|observ|nota)/i.test(
+        lower
+      );
+    if (looksLikeDocOrPhoto && !looksExcluded) {
+      if (typeof currentVal === 'boolean') {
+        if (/(revision|pendiente|pending|rechaz|denied|blocked)/i.test(lower)) {
+          patch[col] = false;
+        } else if (/(aprobad|verific|approved|verified)/i.test(lower)) {
+          patch[col] = true;
+        }
+      } else if (/(estado|status)/i.test(lower) && typeof currentVal === 'string') {
+        const useUpper =
+          currentVal.trim().length > 0 &&
+          currentVal === currentVal.toUpperCase();
+        patch[col] = useUpper ? 'APROBADO' : 'aprobado';
+      }
+    }
+  }
+
+  return patch;
+}
+
+/**
+ * Updates a Supabase row and resiliently strips any column reported missing by
+ * PostgREST/Postgres so explicit safety fields (like rejection_reason: '') can
+ * always be attempted even when absent from the cached row projection.
+ */
+async function applyResilientRowUpdate(
+  table: string,
+  filterCol: string,
+  filterVal: string,
+  initialPatch: RawRow,
+  label: string
+): Promise<{ ok: boolean; appliedPatch: RawRow }> {
+  const working: RawRow = { ...initialPatch };
+  if (Object.keys(working).length === 0) {
+    return { ok: false, appliedPatch: {} };
+  }
+  const supabase = getSupabaseClient();
+  const maxAttempts = Math.min(Object.keys(working).length + 2, 16);
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (Object.keys(working).length === 0) {
+      return { ok: false, appliedPatch: {} };
+    }
+    const { error } = await withTimeout(
+      supabase.from(table).update(working).eq(filterCol, filterVal),
+      10000,
+      label
+    );
+    if (!error) {
+      return { ok: true, appliedPatch: working };
+    }
+    if (isTableNotFoundError(error)) {
+      return { ok: false, appliedPatch: {} };
+    }
+    const missingCol = extractMissingColumnName(error);
+    if (missingCol && missingCol in working) {
+      delete working[missingCol];
+      continue;
+    }
+    throw new Error(formatPostgrestError(table, error));
+  }
+
+  return { ok: false, appliedPatch: {} };
+}
+
 async function applySafeRowUpdate(
   table: string,
   filterCol: string,
@@ -3236,31 +3443,43 @@ export async function approveDriverAccount(driverId: string): Promise<void> {
     },
   ];
 
-  // If usuarios has none of the status columns, don't fail unnecessarily
-  const userPatch = pickExistingColumnPatch(rawRow, statusGroups);
+  // Ensure ALL matching status/boolean/reason columns are updated, including rejection_reason: ''
+  const userPatch: RawRow = {
+    ...pickAllExistingColumnPatch(rawRow, statusGroups),
+    ...buildFullApprovalPhotoPatch(rawRow),
+    rejection_reason: '',
+  };
   if (Object.keys(userPatch).length > 0 || !vehicleDocRefMap.has(driverId)) {
-    await applySafeRowUpdate(
+    const res = await applyResilientRowUpdate(
       USERS_TABLE,
       idCol,
       idVal,
-      rawRow,
-      statusGroups,
-      { estado_verificacion: 'aprobado', motivo_rechazo: '' },
+      userPatch,
       `Aprobación en ${USERS_TABLE}`
     );
+    if (res.ok && ref?.rawRow) {
+      Object.assign(ref.rawRow, res.appliedPatch);
+    }
   }
 
   const docRefs = vehicleDocRefMap.get(driverId) || [];
   for (const docRef of docRefs) {
-    await applySafeRowUpdate(
+    const docPatch: RawRow = {
+      ...pickAllExistingColumnPatch(docRef.rawRow, statusGroups),
+      ...buildFullApprovalPhotoPatch(docRef.rawRow),
+    };
+    const res = await applyResilientRowUpdate(
       VEHICLE_DOCS_TABLE,
       docRef.filterColumn,
       docRef.filterValue,
-      docRef.rawRow,
-      statusGroups,
-      { estado_verificacion: 'aprobado', motivo_rechazo: '' },
+      Object.keys(docPatch).length > 0
+        ? docPatch
+        : { estado_verificacion: 'aprobado', motivo_rechazo: '', rejection_reason: '' },
       `Aprobación en ${VEHICLE_DOCS_TABLE}`
     );
+    if (res.ok) {
+      Object.assign(docRef.rawRow, res.appliedPatch);
+    }
   }
 }
 
@@ -4938,7 +5157,7 @@ export async function sendMoxiNotification(payload: {
 export async function setUserVerificationStatus(
   userId: string,
   status: VerificationStatus,
-  options?: { reason?: string | null }
+  options?: { reason?: string | null; user?: MoxiUser }
 ): Promise<{
   updatedTables: string[];
   patch: Partial<MoxiUser>;
@@ -4946,7 +5165,7 @@ export async function setUserVerificationStatus(
   const ref = userRefMap.get(userId);
   const idCol = ref?.idColumn || 'id';
   const idVal = ref?.idValue || userId;
-  const rawRow = ref?.rawRow || {};
+  const rawRow = ref?.rawRow || options?.user?.raw_usuario || {};
   const docRefs = vehicleDocRefMap.get(userId) || [];
   const updatedTables: string[] = [];
 
@@ -5034,51 +5253,107 @@ export async function setUserVerificationStatus(
     return groups;
   };
 
+  const reasonValue = isRejected
+    ? (options?.reason || '').trim() || 'Rechazado por administración'
+    : '';
+
   const userGroups = buildGroupsForRow(rawRow);
-  const userPatch = pickExistingColumnPatch(rawRow, userGroups);
+  const userPatch: RawRow = {
+    ...pickAllExistingColumnPatch(rawRow, userGroups),
+    ...(isApproved ? buildFullApprovalPhotoPatch(rawRow) : {}),
+    rejection_reason: reasonValue,
+  };
+  if (!Object.keys(userPatch).some((k) => statusCandidates.includes(k))) {
+    userPatch.estado_verificacion = formatStatusForRow(rawRow);
+  }
   if (Object.keys(userPatch).length > 0 || docRefs.length === 0) {
-    const ok = await applySafeRowUpdate(
+    const res = await applyResilientRowUpdate(
       USERS_TABLE,
       idCol,
       idVal,
-      rawRow,
-      userGroups,
-      { estado_verificacion: status },
+      userPatch,
       `Actualización de estado (${status}) en ${USERS_TABLE}`
     );
-    if (ok) {
+    if (res.ok) {
       updatedTables.push(USERS_TABLE);
-      if (ref?.rawRow) Object.assign(ref.rawRow, userPatch);
+      if (ref?.rawRow) Object.assign(ref.rawRow, res.appliedPatch);
     }
   }
 
   for (const docRef of docRefs) {
     const docGroups = buildGroupsForRow(docRef.rawRow);
-    const docPatch = pickExistingColumnPatch(docRef.rawRow, docGroups);
-    const ok = await applySafeRowUpdate(
+    const docPatch: RawRow = {
+      ...pickAllExistingColumnPatch(docRef.rawRow, docGroups),
+      ...(isApproved ? buildFullApprovalPhotoPatch(docRef.rawRow) : {}),
+    };
+    const rowIdCol =
+      docRef.rawRow.id !== undefined && docRef.rawRow.id !== null
+        ? 'id'
+        : docRef.filterColumn;
+    const rowIdVal =
+      rowIdCol === 'id' ? String(docRef.rawRow.id) : docRef.filterValue;
+    const res = await applyResilientRowUpdate(
       VEHICLE_DOCS_TABLE,
-      docRef.filterColumn,
-      docRef.filterValue,
-      docRef.rawRow,
-      docGroups,
-      Object.keys(docPatch).length > 0 ? docPatch : { estado_verificacion: status },
+      rowIdCol,
+      rowIdVal,
+      Object.keys(docPatch).length > 0
+        ? docPatch
+        : {
+            estado_verificacion: formatStatusForRow(docRef.rawRow),
+            motivo_rechazo: reasonValue,
+            rejection_reason: reasonValue,
+          },
       `Actualización de estado (${status}) en ${VEHICLE_DOCS_TABLE}`
     );
-    if (ok) {
+    if (res.ok) {
       if (!updatedTables.includes(VEHICLE_DOCS_TABLE)) {
         updatedTables.push(VEHICLE_DOCS_TABLE);
       }
-      Object.assign(docRef.rawRow, docPatch);
+      Object.assign(docRef.rawRow, res.appliedPatch);
     }
   }
+
+  const nextGalleryPatch =
+    isApproved && options?.user?.documentos_galeria
+      ? {
+          documentos_galeria: options.user.documentos_galeria.map((doc) => ({
+            ...doc,
+            estado: 'aprobado' as DocumentPhotoStatus,
+            motivo_rechazo: null,
+          })),
+        }
+      : {};
+
+  const nextVehiclesPatch =
+    isApproved && options?.user?.vehiculos_registrados
+      ? {
+          vehiculos_registrados: options.user.vehiculos_registrados.map((v) => ({
+            ...v,
+            estado_verificacion: 'aprobado' as VerificationStatus,
+            motivo_rechazo: null,
+            documentos: v.documentos.map((d) => ({
+              ...d,
+              estado: 'aprobado' as DocumentPhotoStatus,
+              motivo_rechazo: null,
+            })),
+          })),
+        }
+      : {};
 
   return {
     updatedTables,
     patch: {
       estado_verificacion: status,
-      motivo_rechazo: isRejected
-        ? (options?.reason || '').trim() || 'Rechazado por administración'
-        : null,
+      motivo_rechazo: reasonValue,
+      ...nextGalleryPatch,
+      ...nextVehiclesPatch,
+      ...(ref?.rawRow ? { raw_usuario: { ...ref.rawRow } } : {}),
+      ...(docRefs.length > 0
+        ? {
+            raw_vehiculo_doc: { ...docRefs[0].rawRow },
+            raw_vehiculo_docs: docRefs.map((d) => ({ ...d.rawRow })),
+          }
+        : {}),
       ...(isApproved || isWithPermission ? { bloqueado: false } : {}),
       ...(isWithoutPermission || isRejected ? { disponible: false } : {}),
     },
