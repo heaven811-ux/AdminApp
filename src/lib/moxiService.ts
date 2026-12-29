@@ -598,9 +598,11 @@ function extractAuthorizedRole(
     isTruthyFlag(row.is_driver) ||
     Boolean(
       row.vehiculo_placa ??
+        row.plate ??
         row.placa ??
         row.license_plate ??
         row.vehiculo_marca ??
+        row.moto_brand ??
         row.licencia_url ??
         row.foto_licencia ??
         row.soat_url ??
@@ -1670,12 +1672,12 @@ function extractCedulaNumber(row: RawRow): string {
 function extractPlateText(row: RawRow): string {
   const candidates = [
     row.active_plate,
+    row.plate,
     row.placa,
     row.vehiculo_placa,
     row.numero_placa,
     row.placa_vehiculo,
     row.license_plate,
-    row.plate,
     row.plate_number,
     row.matricula,
   ];
@@ -2570,9 +2572,10 @@ export async function fetchAllUsers(): Promise<{
       .toUpperCase()
       .replace(/[^A-Z0-9]/g, '');
 
-  // Match vehiculos_documentos rows against ANY possible user identifier,
-  // email match (row.email === user.email), or normalized plate match (row.placa === user.active_plate).
+  // Match vehiculos_documentos rows against driver_uid / usuario_id / any user identifier,
+  // email match (row.email === user.email), or normalized plate match (row.plate / row.placa === user.active_plate).
   const DOC_OWNER_ID_COLS = [
+    'driver_uid',
     'usuario_id',
     'user_id',
     'uid',
@@ -3640,6 +3643,10 @@ export async function approveDriverAccount(driverId: string): Promise<void> {
     const docPatch: RawRow = {
       ...pickAllExistingColumnPatch(docRef.rawRow, statusGroups),
       ...buildFullApprovalPhotoPatch(docRef.rawRow),
+      verification_status: 'APROBADO',
+      rejection_reason: '',
+      documentos_rechazados: [],
+      foto_en_revision: false,
     };
     const res = await applyResilientRowUpdate(
       VEHICLE_DOCS_TABLE,
@@ -3647,7 +3654,12 @@ export async function approveDriverAccount(driverId: string): Promise<void> {
       docRef.filterValue,
       Object.keys(docPatch).length > 0
         ? docPatch
-        : { estado_verificacion: 'aprobado', motivo_rechazo: '', rejection_reason: '' },
+        : {
+            verification_status: 'APROBADO',
+            estado_verificacion: 'aprobado',
+            motivo_rechazo: '',
+            rejection_reason: '',
+          },
       `Aprobación en ${VEHICLE_DOCS_TABLE}`
     );
     if (res.ok) {
@@ -4316,10 +4328,12 @@ export async function updateIndividualDocumentStatus(
       ...tryBuildPatchForRow(docRef.rawRow),
       ...(isPlateApproval
         ? {
+            verification_status: 'APROBADO',
             account_status: 'APROBADO',
             estado_verificacion: 'VERIFICADO',
             rejection_reason: '',
             documentos_rechazados: [],
+            foto_en_revision: false,
           }
         : {}),
     };
@@ -4726,22 +4740,25 @@ async function insertVehicleDocRowResilient(
   const ref = userRefMap.get(user.id);
   const { filterVal: userUid } = resolveUsuarioFilter(user.id, ref, user);
 
-  const fkCandidates = ['usuario_id', 'uid', 'user_id', 'conductor_id', 'owner_id', 'propietario_id', 'driver_id'];
+  const fkCandidates = ['driver_uid', 'usuario_id', 'uid', 'user_id', 'conductor_id', 'owner_id', 'propietario_id', 'driver_id'];
   const fkCol =
     (user.vehiculo_doc_filter_column &&
       (knownKeys.length === 0 || knownKeys.includes(user.vehiculo_doc_filter_column))
       ? user.vehiculo_doc_filter_column
       : null) ||
     fkCandidates.find((c) => knownKeys.includes(c)) ||
-    'usuario_id';
+    'driver_uid';
 
   const typeCandidates = ['tipo_vehiculo', 'vehiculo_tipo', 'categoria', 'categoria_vehiculo', 'vehicle_type', 'tipo'];
   const typeCol = typeCandidates.find((c) => knownKeys.includes(c)) || 'tipo_vehiculo';
 
   const payload: RawRow = {
-    [fkCol]: fkCol === 'uid' ? userUid : user.id,
+    [fkCol]: fkCol === 'driver_uid' || fkCol === 'uid' ? userUid : user.id,
     [typeCol]: categoria,
   };
+  if (knownKeys.includes('driver_uid') && fkCol !== 'driver_uid') {
+    payload.driver_uid = userUid;
+  }
   if (knownKeys.includes('uid') && fkCol !== 'uid') {
     payload.uid = userUid;
   }
@@ -4758,7 +4775,7 @@ async function insertVehicleDocRowResilient(
   } else {
     for (const group of fieldGroups) {
       if (group.value === undefined) continue;
-      // Prefer standard Colombian schema names for vehiculos_documentos
+      // Prefer standard schema names for vehiculos_documentos
       const col = group.candidates[0];
       if (col) payload[col] = group.value;
     }
@@ -4793,14 +4810,16 @@ async function insertVehicleDocRowResilient(
           const val = working[missingCol];
           // Fallback swap maps for common schema aliases
           const swapMap: Record<string, string[]> = {
-            usuario_id: ['uid', 'user_id', 'conductor_id', 'owner_id'],
-            uid: ['usuario_id', 'user_id', 'conductor_id'],
+            driver_uid: ['usuario_id', 'uid', 'user_id', 'conductor_id', 'owner_id'],
+            usuario_id: ['driver_uid', 'uid', 'user_id', 'conductor_id', 'owner_id'],
+            uid: ['driver_uid', 'usuario_id', 'user_id', 'conductor_id'],
             tecnomecanica_vencimiento: ['tecno_vencimiento', 'vencimiento_tecno', 'tecno_expiry'],
             tecno_vencimiento: ['tecnomecanica_vencimiento', 'vencimiento_tecno', 'tecno_expiry'],
             soat_vencimiento: ['vencimiento_soat', 'soat_expiry', 'fecha_vencimiento_soat'],
             licencia_vencimiento: ['vencimiento_licencia', 'license_expiry', 'fecha_vencimiento_licencia'],
-            vehiculo_placa: ['placa', 'plate'],
-            placa: ['vehiculo_placa', 'plate'],
+            vehiculo_placa: ['plate', 'placa'],
+            placa: ['plate', 'vehiculo_placa'],
+            plate: ['placa', 'vehiculo_placa'],
             vehiculo_color: ['color', 'moto_color'],
             color: ['moto_color', 'vehiculo_color'],
             moto_color: ['color', 'vehiculo_color'],
@@ -4817,8 +4836,8 @@ async function insertVehicleDocRowResilient(
             const nextCol = fallbacks.find((c) => !(c in working));
             if (nextCol) {
               working[nextCol] =
-                missingCol === 'usuario_id' || missingCol === 'uid'
-                  ? nextCol === 'uid'
+                missingCol === 'driver_uid' || missingCol === 'usuario_id' || missingCol === 'uid'
+                  ? nextCol === 'driver_uid' || nextCol === 'uid'
                     ? userUid
                     : user.id
                   : val;
@@ -4882,6 +4901,7 @@ async function fetchVehicleDocRowsForUser(
     new Set(
       [
         preferredFk,
+        'driver_uid',
         'usuario_id',
         'user_id',
         'uid',
@@ -5452,15 +5472,15 @@ export async function updateVehicleHeaderDetails(
   if (cleanPlaca !== undefined) {
     docFieldGroups.push({
       candidates: [
-        'placa',
         'plate',
+        'placa',
         'vehiculo_placa',
         'placa_vehiculo',
         'numero_placa',
         'license_plate',
       ],
       value: cleanPlaca,
-      fallbacks: ['placa'],
+      fallbacks: ['plate', 'placa'],
     });
     userFieldGroups.push({
       candidates: [
@@ -5593,7 +5613,7 @@ export async function updateVehicleHeaderDetails(
     for (const docRef of scopedDocRefs) {
       const docPatch: RawRow = {
         ...buildAllVehiclePatchForRow(docRef.rawRow, docFieldGroups),
-        ...(cleanPlaca !== undefined ? { placa: cleanPlaca } : {}),
+        ...(cleanPlaca !== undefined ? { plate: cleanPlaca, placa: cleanPlaca } : {}),
         ...(cleanMarca !== undefined ? { marca: cleanMarca, moto_brand: cleanMarca } : {}),
         ...(cleanModelo !== undefined ? { modelo: cleanModelo, moto_model: cleanModelo } : {}),
         ...(cleanColor !== undefined ? { color: cleanColor, moto_color: cleanColor } : {}),
@@ -5633,6 +5653,7 @@ export async function updateVehicleHeaderDetails(
     if (createdRawRow) {
       const fkCol =
         [
+          'driver_uid',
           'usuario_id',
           'uid',
           'user_id',
@@ -5645,14 +5666,14 @@ export async function updateVehicleHeaderDetails(
             createdRawRow &&
             createdRawRow[c] !== undefined &&
             createdRawRow[c] !== null
-        ) || 'usuario_id';
+        ) || 'driver_uid';
       createdRowId = getVehicleRowUniqueId(createdRawRow, allDocRefs.length);
       const nextRefs = [
         ...allDocRefs,
         {
           rowId: createdRowId,
           filterColumn: fkCol,
-          filterValue: fkCol === 'uid' ? userUid : user.id,
+          filterValue: fkCol === 'driver_uid' || fkCol === 'uid' ? userUid : user.id,
           rawRow: createdRawRow,
         },
       ];
@@ -5798,14 +5819,14 @@ export async function toggleUserModalityStatus(
   const docGroups: Array<{ candidates: string[]; value: unknown }> = [
     {
       candidates: [
-        'estado_verificacion',
         'verification_status',
+        'estado_verificacion',
         'estado_aprobacion',
         'estado_documentos',
         'estado',
         'status',
       ],
-      value: nextVehicleStatus,
+      value: enabled ? 'APROBADO' : 'RECHAZADO',
     },
     {
       candidates: ['aprobado', 'verificado', 'verified', 'habilitado', 'activo', 'is_approved'],
@@ -5818,7 +5839,7 @@ export async function toggleUserModalityStatus(
   ];
 
   for (const docRef of matchingDocRefs) {
-    const patch = pickExistingColumnPatch(docRef.rawRow, docGroups);
+    const patch = pickAllExistingColumnPatch(docRef.rawRow, docGroups);
     const rowIdCol =
       docRef.rawRow.id !== undefined && docRef.rawRow.id !== null
         ? 'id'
@@ -5831,7 +5852,9 @@ export async function toggleUserModalityStatus(
       rowIdVal,
       docRef.rawRow,
       docGroups,
-      Object.keys(patch).length > 0 ? patch : { estado_verificacion: nextVehicleStatus },
+      Object.keys(patch).length > 0
+        ? patch
+        : { verification_status: enabled ? 'APROBADO' : 'RECHAZADO' },
       `Actualización modalidad ${modality} en ${VEHICLE_DOCS_TABLE}`
     );
     if (ok) {
@@ -6038,9 +6061,11 @@ export async function setUserVerificationStatus(
         allUserIds: [
           userId,
           idVal,
+          asString(rawRow.uid, ''),
           asString(rawRow.id, ''),
           asString(rawRow.user_id, ''),
           asString(rawRow.usuario_id, ''),
+          asString(rawRow.driver_uid, ''),
         ],
         email: options?.user?.email,
         plate: options?.user?.vehiculo_placa,
@@ -6099,8 +6124,12 @@ export async function setUserVerificationStatus(
     : status.toUpperCase();
 
   const buildGroupsForRow = (
-    _row: RawRow
+    forTable: 'usuarios' | 'vehiculos_documentos' = 'usuarios'
   ): Array<{ candidates: string[]; value: unknown }> => {
+    const verificationStatusVal =
+      forTable === 'vehiculos_documentos' && isApproved
+        ? 'APROBADO'
+        : exactVerificationStatus;
     const groups: Array<{ candidates: string[]; value: unknown }> = [
       {
         candidates: ['account_status'],
@@ -6108,8 +6137,8 @@ export async function setUserVerificationStatus(
       },
       {
         candidates: [
-          'estado_verificacion',
           'verification_status',
+          'estado_verificacion',
           'estado_aprobacion',
           'approval_status',
           'estado_documentos',
@@ -6118,7 +6147,7 @@ export async function setUserVerificationStatus(
           'estado',
           'status',
         ],
-        value: exactVerificationStatus,
+        value: verificationStatusVal,
       },
       {
         candidates: [
@@ -6173,7 +6202,7 @@ export async function setUserVerificationStatus(
     ? (options?.reason || '').trim() || 'Rechazado por administración'
     : '';
 
-  const userGroups = buildGroupsForRow(rawRow);
+  const userGroups = buildGroupsForRow('usuarios');
   const userPatch: RawRow = {
     ...pickAllExistingColumnPatch(rawRow, userGroups),
     ...(isApproved ? buildFullApprovalPhotoPatch(rawRow) : {}),
@@ -6202,12 +6231,14 @@ export async function setUserVerificationStatus(
     }
   }
 
+  const docVerificationStatus = isApproved ? 'APROBADO' : exactVerificationStatus;
   for (const docRef of docRefs) {
-    const docGroups = buildGroupsForRow(docRef.rawRow);
+    const docGroups = buildGroupsForRow('vehiculos_documentos');
     const docPatch: RawRow = {
       ...pickAllExistingColumnPatch(docRef.rawRow, docGroups),
       ...(isApproved ? buildFullApprovalPhotoPatch(docRef.rawRow) : {}),
-      estado_verificacion: exactVerificationStatus,
+      verification_status: docVerificationStatus,
+      estado_verificacion: docVerificationStatus,
       account_status: exactAccountStatus,
       rejection_reason: reasonValue,
       ...(isApproved
@@ -6230,8 +6261,9 @@ export async function setUserVerificationStatus(
       Object.keys(docPatch).length > 0
         ? docPatch
         : {
+            verification_status: docVerificationStatus,
             account_status: exactAccountStatus,
-            estado_verificacion: exactVerificationStatus,
+            estado_verificacion: docVerificationStatus,
             motivo_rechazo: reasonValue,
             rejection_reason: reasonValue,
             ...(isApproved
@@ -7066,11 +7098,13 @@ export async function moveVehicleOrStorageToCategory(
     );
   } else if (options?.rootStorageFiles && options.rootStorageFiles.length > 0) {
     // No DB row yet — create/attach vehicle record in targetCategory
-    const fkCol = user.vehiculo_doc_filter_column || 'usuario_id';
+    const { uid: userUid } = resolveUsuarioFilter(user.id, userRefMap.get(user.id), user);
+    const fkCol = user.vehiculo_doc_filter_column || 'driver_uid';
+    const fkValue = fkCol === 'driver_uid' || fkCol === 'uid' ? userUid : user.id;
     const newRow: RawRow = {
-      [fkCol]: user.id,
+      [fkCol]: fkValue,
       tipo_vehiculo: targetCategory,
-      estado_verificacion: user.estado_verificacion || 'pendiente',
+      verification_status: user.estado_verificacion === 'aprobado' ? 'APROBADO' : (user.estado_verificacion || 'PENDIENTE').toUpperCase(),
       ...(movedUrlsBySlot.placa?.path ? { plate_photo_path: movedUrlsBySlot.placa.path } : {}),
       ...(movedUrlsBySlot.tarjeta_propiedad?.path
         ? { property_card_path: movedUrlsBySlot.tarjeta_propiedad.path }
