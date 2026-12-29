@@ -392,23 +392,23 @@ function extractPreloadedVehicleFields(
 
   const placa = (
     vehiclePlacaClean ||
-    pickFirstStringFromRows(rows, ['placa', 'plate', 'vehiculo_placa', 'placa_vehiculo', 'numero_placa', 'license_plate', 'matricula']) ||
+    pickFirstStringFromRows(rows, ['active_plate', 'placa', 'plate', 'vehiculo_placa', 'placa_vehiculo', 'numero_placa', 'license_plate', 'matricula']) ||
     userPlacaClean
   ).toUpperCase();
 
   const marca =
     (vehicle.marca || '').trim() ||
-    pickFirstStringFromRows(rows, ['marca', 'vehiculo_marca', 'marca_vehiculo', 'vehicle_make', 'brand', 'make']) ||
+    pickFirstStringFromRows(rows, ['marca', 'moto_brand', 'vehiculo_marca', 'marca_vehiculo', 'vehicle_make', 'brand', 'make']) ||
     (user.vehiculo_marca || '').trim();
 
   const modelo =
     (vehicle.modelo || '').trim() ||
-    pickFirstStringFromRows(rows, ['modelo', 'vehiculo_modelo', 'modelo_vehiculo', 'vehicle_model', 'model', 'linea']) ||
+    pickFirstStringFromRows(rows, ['modelo', 'moto_model', 'vehiculo_modelo', 'modelo_vehiculo', 'vehicle_model', 'model', 'linea']) ||
     (user.vehiculo_modelo || '').trim();
 
   const color =
     (vehicle.color || '').trim() ||
-    pickFirstStringFromRows(rows, ['color', 'vehiculo_color', 'color_vehiculo', 'vehicle_color']) ||
+    pickFirstStringFromRows(rows, ['color', 'moto_color', 'vehiculo_color', 'color_vehiculo', 'vehicle_color']) ||
     (user.vehiculo_color || '').trim();
 
   const soatKeys = [

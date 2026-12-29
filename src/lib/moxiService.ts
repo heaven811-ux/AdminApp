@@ -471,7 +471,8 @@ function extractAuthorizedRole(
 
 function normalizeVerification(row: RawRow): VerificationStatus {
   const raw = asString(
-    row.estado_verificacion ??
+    row.account_status ??
+      row.estado_verificacion ??
       row.verification_status ??
       row.estado_aprobacion ??
       row.approval_status ??
@@ -1513,8 +1514,9 @@ function extractCedulaNumber(row: RawRow): string {
 
 function extractPlateText(row: RawRow): string {
   const candidates = [
-    row.vehiculo_placa,
+    row.active_plate,
     row.placa,
+    row.vehiculo_placa,
     row.numero_placa,
     row.placa_vehiculo,
     row.license_plate,
@@ -1951,19 +1953,21 @@ export function normalizeMoxiUser(
         row.observaciones
     ),
     vehiculo_marca: asString(
-      row.vehiculo_marca ??
+      row.marca ??
+        row.moto_brand ??
+        row.vehiculo_marca ??
         row.marca_vehiculo ??
         row.vehicle_make ??
-        row.marca ??
         row.brand ??
         row.make,
       ''
     ),
     vehiculo_modelo: asString(
-      row.vehiculo_modelo ??
+      row.modelo ??
+        row.moto_model ??
+        row.vehiculo_modelo ??
         row.modelo_vehiculo ??
         row.vehicle_model ??
-        row.modelo ??
         row.model ??
         row.linea,
       ''
@@ -1971,10 +1975,11 @@ export function normalizeMoxiUser(
     vehiculo_placa: extractPlateText(row) || 'Sin placa',
     placas_registradas: extractPlateText(row) ? [extractPlateText(row)] : [],
     vehiculo_color: asString(
-      row.vehiculo_color ??
+      row.color ??
+        row.moto_color ??
+        row.vehiculo_color ??
         row.color_vehiculo ??
-        row.vehicle_color ??
-        row.color,
+        row.vehicle_color,
       ''
     ),
     vehiculo_tipo: asString(
@@ -2226,7 +2231,7 @@ export async function fetchUserProfileByAuth(
   const isRootAdmin = isPrimaryAdminEmail(cleanEmail);
 
   try {
-    const idCandidates = ['id', 'usuario_id', 'user_id'];
+    const idCandidates = ['uid', 'id', 'usuario_id', 'user_id'];
     for (const col of idCandidates) {
       const { data: row, error } = await withTimeout(
         supabase
@@ -4557,7 +4562,10 @@ async function insertVehicleDocRowResilient(
     }
   }
 
-  const fkCandidates = ['usuario_id', 'user_id', 'conductor_id', 'owner_id', 'propietario_id', 'driver_id'];
+  const ref = userRefMap.get(user.id);
+  const { filterVal: userUid } = resolveUsuarioFilter(user.id, ref, user);
+
+  const fkCandidates = ['usuario_id', 'uid', 'user_id', 'conductor_id', 'owner_id', 'propietario_id', 'driver_id'];
   const fkCol =
     (user.vehiculo_doc_filter_column &&
       (knownKeys.length === 0 || knownKeys.includes(user.vehiculo_doc_filter_column))
@@ -4570,9 +4578,12 @@ async function insertVehicleDocRowResilient(
   const typeCol = typeCandidates.find((c) => knownKeys.includes(c)) || 'tipo_vehiculo';
 
   const payload: RawRow = {
-    [fkCol]: user.id,
+    [fkCol]: fkCol === 'uid' ? userUid : user.id,
     [typeCol]: categoria,
   };
+  if (knownKeys.includes('uid') && fkCol !== 'uid') {
+    payload.uid = userUid;
+  }
 
   if (knownKeys.length > 0) {
     const matched = pickAllExistingColumnPatch(
@@ -4621,25 +4632,34 @@ async function insertVehicleDocRowResilient(
           const val = working[missingCol];
           // Fallback swap maps for common schema aliases
           const swapMap: Record<string, string[]> = {
-            usuario_id: ['user_id', 'conductor_id', 'owner_id'],
+            usuario_id: ['uid', 'user_id', 'conductor_id', 'owner_id'],
+            uid: ['usuario_id', 'user_id', 'conductor_id'],
             tecnomecanica_vencimiento: ['tecno_vencimiento', 'vencimiento_tecno', 'tecno_expiry'],
             tecno_vencimiento: ['tecnomecanica_vencimiento', 'vencimiento_tecno', 'tecno_expiry'],
             soat_vencimiento: ['vencimiento_soat', 'soat_expiry', 'fecha_vencimiento_soat'],
             vehiculo_placa: ['placa', 'plate'],
             placa: ['vehiculo_placa', 'plate'],
-            vehiculo_color: ['color'],
-            color: ['vehiculo_color'],
-            vehiculo_marca: ['marca'],
-            marca: ['vehiculo_marca'],
-            vehiculo_modelo: ['modelo'],
-            modelo: ['vehiculo_modelo'],
+            vehiculo_color: ['color', 'moto_color'],
+            color: ['moto_color', 'vehiculo_color'],
+            moto_color: ['color', 'vehiculo_color'],
+            vehiculo_marca: ['marca', 'moto_brand'],
+            marca: ['moto_brand', 'vehiculo_marca'],
+            moto_brand: ['marca', 'vehiculo_marca'],
+            vehiculo_modelo: ['modelo', 'moto_model'],
+            modelo: ['moto_model', 'vehiculo_modelo'],
+            moto_model: ['modelo', 'vehiculo_modelo'],
           };
           const fallbacks = swapMap[missingCol];
           delete working[missingCol];
           if (fallbacks) {
             const nextCol = fallbacks.find((c) => !(c in working));
             if (nextCol) {
-              working[nextCol] = missingCol === 'usuario_id' ? user.id : val;
+              working[nextCol] =
+                missingCol === 'usuario_id' || missingCol === 'uid'
+                  ? nextCol === 'uid'
+                    ? userUid
+                    : user.id
+                  : val;
             }
           }
           continue;
@@ -4666,9 +4686,29 @@ async function insertVehicleDocRowResilient(
  * single user so placa, marca, modelo, color, SOAT and Tecnomecánica dates
  * always reflect the latest non-null values persisted in either table.
  */
+/**
+ * Resolves the exact Supabase filter column/value for the `usuarios` table,
+ * strictly preferring `.eq('uid', user.uid)` whenever the row has a `uid`.
+ */
+function resolveUsuarioFilter(
+  userId: string,
+  ref?: { idColumn: string; idValue: string; rawRow: RawRow },
+  user?: MoxiUser
+): { filterCol: string; filterVal: string; uid: string } {
+  const raw = ref?.rawRow || user?.raw_usuario || {};
+  const rawUid = asString(raw.uid, '').trim();
+  if (rawUid) {
+    return { filterCol: 'uid', filterVal: rawUid, uid: rawUid };
+  }
+  const fallbackCol = ref?.idColumn || user?.id_column || 'id';
+  const fallbackVal = ref?.idValue || userId;
+  return { filterCol: fallbackCol, filterVal: fallbackVal, uid: fallbackVal };
+}
+
 async function fetchVehicleDocRowsForUser(
   userId: string,
-  preferredFk?: string | null
+  preferredFk?: string | null,
+  uidValue?: string | null
 ): Promise<Array<{ rowId: string; filterColumn: string; filterValue: string; rawRow: RawRow }>> {
   const supabase = getSupabaseClient();
   const fkCandidates = Array.from(
@@ -4676,6 +4716,7 @@ async function fetchVehicleDocRowsForUser(
       [
         preferredFk,
         'usuario_id',
+        'uid',
         'user_id',
         'conductor_id',
         'owner_id',
@@ -4684,30 +4725,40 @@ async function fetchVehicleDocRowsForUser(
       ].filter((c): c is string => Boolean(c))
     )
   );
+  const matchValues = Array.from(
+    new Set(
+      [uidValue, userId]
+        .map((v) => String(v ?? '').trim())
+        .filter(Boolean)
+    )
+  );
 
   for (const fkCol of fkCandidates) {
-    try {
-      const { data, error } = await withTimeout(
-        supabase.from(VEHICLE_DOCS_TABLE).select('*').eq(fkCol, userId),
-        8000,
-        `Lectura de ${VEHICLE_DOCS_TABLE}`
-      );
-      if (error) {
-        if (isTableNotFoundError(error)) return [];
-        if (isMissingColumnError(error)) continue;
-        return [];
+    for (const targetVal of matchValues) {
+      try {
+        const { data, error } = await withTimeout(
+          supabase.from(VEHICLE_DOCS_TABLE).select('*').eq(fkCol, targetVal),
+          8000,
+          `Lectura de ${VEHICLE_DOCS_TABLE}`
+        );
+        if (error) {
+          if (isTableNotFoundError(error)) return [];
+          if (isMissingColumnError(error)) break;
+          continue;
+        }
+        const rows = Array.isArray(data) ? (data as RawRow[]) : [];
+        const matched = rows
+          .filter((r) => String(r[fkCol] ?? '').trim() === targetVal)
+          .map((rawRow, idx) => ({
+            rowId: getVehicleRowUniqueId(rawRow, idx),
+            filterColumn: fkCol,
+            filterValue: targetVal,
+            rawRow,
+          }));
+        if (matched.length > 0) return matched;
+      } catch {
+        continue;
       }
-      const rows = Array.isArray(data) ? (data as RawRow[]) : [];
-      return rows
-        .filter((r) => String(r[fkCol] ?? '').trim() === String(userId).trim())
-        .map((rawRow, idx) => ({
-          rowId: getVehicleRowUniqueId(rawRow, idx),
-          filterColumn: fkCol,
-          filterValue: userId,
-          rawRow,
-        }));
-    } catch {
-      continue;
     }
   }
   return [];
@@ -4722,8 +4773,11 @@ export async function fetchFreshUserVehicleData(
 }> {
   const supabase = getSupabaseClient();
   const ref = userRefMap.get(user.id);
-  const idCol = ref?.idColumn || user.id_column || 'id';
-  const idVal = ref?.idValue || user.id;
+  const { filterCol: idCol, filterVal: idVal, uid: userUid } = resolveUsuarioFilter(
+    user.id,
+    ref,
+    user
+  );
 
   let freshUsuario: RawRow = { ...(ref?.rawRow || user.raw_usuario || {}) };
   try {
@@ -4750,7 +4804,8 @@ export async function fetchFreshUserVehicleData(
 
   const freshDocRefs = await fetchVehicleDocRowsForUser(
     user.id,
-    user.vehiculo_doc_filter_column
+    user.vehiculo_doc_filter_column,
+    userUid
   );
   if (freshDocRefs.length > 0) {
     vehicleDocRefMap.set(user.id, freshDocRefs);
@@ -5002,8 +5057,11 @@ export async function updateVehicleHeaderDetails(
       : undefined;
 
   const ref = userRefMap.get(user.id);
-  const idCol = ref?.idColumn || user.id_column || 'id';
-  const idVal = ref?.idValue || user.id;
+  const { filterCol: idCol, filterVal: idVal, uid: userUid } = resolveUsuarioFilter(
+    user.id,
+    ref,
+    user
+  );
   const rawUsuario = ref?.rawRow || user.raw_usuario || {};
   let allDocRefs = vehicleDocRefMap.get(user.id) || [];
 
@@ -5023,7 +5081,8 @@ export async function updateVehicleHeaderDetails(
   if (allDocRefs.length === 0) {
     const liveDocRefs = await fetchVehicleDocRowsForUser(
       user.id,
-      user.vehiculo_doc_filter_column
+      user.vehiculo_doc_filter_column,
+      userUid
     );
     if (liveDocRefs.length > 0) {
       allDocRefs = liveDocRefs;
@@ -5043,13 +5102,20 @@ export async function updateVehicleHeaderDetails(
   const updatedTables: string[] = [];
   let persisted = false;
 
-  const fieldGroups: Array<{
+  // Separate explicit field groups for vehiculos_documentos vs usuarios to write every exact column
+  const docFieldGroups: Array<{
     candidates: string[];
     value: unknown;
     fallbacks: string[];
   }> = [];
+  const userFieldGroups: Array<{
+    candidates: string[];
+    value: unknown;
+    fallbacks: string[];
+  }> = [];
+
   if (cleanPlaca !== undefined) {
-    fieldGroups.push({
+    docFieldGroups.push({
       candidates: [
         'placa',
         'plate',
@@ -5059,11 +5125,37 @@ export async function updateVehicleHeaderDetails(
         'license_plate',
       ],
       value: cleanPlaca,
-      fallbacks: ['placa', 'vehiculo_placa'],
+      fallbacks: ['placa'],
+    });
+    userFieldGroups.push({
+      candidates: [
+        'active_plate',
+        'placa',
+        'plate',
+        'vehiculo_placa',
+        'placa_vehiculo',
+        'numero_placa',
+        'license_plate',
+      ],
+      value: cleanPlaca,
+      fallbacks: ['active_plate', 'placa'],
     });
   }
   if (cleanMarca !== undefined) {
-    fieldGroups.push({
+    docFieldGroups.push({
+      candidates: [
+        'marca',
+        'moto_brand',
+        'vehiculo_marca',
+        'marca_vehiculo',
+        'vehicle_make',
+        'brand',
+        'make',
+      ],
+      value: cleanMarca,
+      fallbacks: ['marca', 'moto_brand'],
+    });
+    userFieldGroups.push({
       candidates: [
         'marca',
         'vehiculo_marca',
@@ -5073,11 +5165,24 @@ export async function updateVehicleHeaderDetails(
         'make',
       ],
       value: cleanMarca,
-      fallbacks: ['marca', 'vehiculo_marca'],
+      fallbacks: ['marca'],
     });
   }
   if (cleanModelo !== undefined) {
-    fieldGroups.push({
+    docFieldGroups.push({
+      candidates: [
+        'modelo',
+        'moto_model',
+        'vehiculo_modelo',
+        'modelo_vehiculo',
+        'vehicle_model',
+        'model',
+        'linea',
+      ],
+      value: cleanModelo,
+      fallbacks: ['modelo', 'moto_model'],
+    });
+    userFieldGroups.push({
       candidates: [
         'modelo',
         'vehiculo_modelo',
@@ -5087,43 +5192,67 @@ export async function updateVehicleHeaderDetails(
         'linea',
       ],
       value: cleanModelo,
-      fallbacks: ['modelo', 'vehiculo_modelo'],
+      fallbacks: ['modelo'],
     });
   }
   if (cleanColor !== undefined) {
-    fieldGroups.push({
+    docFieldGroups.push({
+      candidates: [
+        'color',
+        'moto_color',
+        'vehiculo_color',
+        'color_vehiculo',
+        'vehicle_color',
+      ],
+      value: cleanColor,
+      fallbacks: ['color', 'moto_color'],
+    });
+    userFieldGroups.push({
       candidates: ['color', 'vehiculo_color', 'color_vehiculo', 'vehicle_color'],
       value: cleanColor,
-      fallbacks: ['color', 'vehiculo_color'],
+      fallbacks: ['color'],
     });
   }
   if (cleanSoat !== undefined) {
-    fieldGroups.push({
+    docFieldGroups.push({
       candidates: SOAT_EXPIRY_COLUMN_CANDIDATES,
       value: cleanSoat,
-      fallbacks: ['soat_vencimiento', 'soat_expiry', 'vencimiento_soat'],
+      fallbacks: ['soat_vencimiento'],
+    });
+    userFieldGroups.push({
+      candidates: SOAT_EXPIRY_COLUMN_CANDIDATES,
+      value: cleanSoat,
+      fallbacks: ['soat_vencimiento'],
     });
   }
   if (cleanTecno !== undefined) {
-    fieldGroups.push({
+    docFieldGroups.push({
       candidates: TECNOMECANICA_EXPIRY_COLUMN_CANDIDATES,
       value: cleanTecno,
-      fallbacks: [
-        'tecno_vencimiento',
-        'tecnomecanica_vencimiento',
-        'tecno_expiry',
-        'vencimiento_tecno',
-      ],
+      fallbacks: ['tecno_vencimiento', 'tecnomecanica_vencimiento'],
+    });
+    userFieldGroups.push({
+      candidates: TECNOMECANICA_EXPIRY_COLUMN_CANDIDATES,
+      value: cleanTecno,
+      fallbacks: ['tecno_vencimiento', 'tecnomecanica_vencimiento'],
     });
   }
 
   let createdRawRow: RawRow | null = null;
   let createdRowId: string | null = null;
 
-  // 1. Update existing vehiculos_documentos row(s), or INSERT a new one linked by usuario_id
+  // 1. Update existing vehiculos_documentos row(s), or INSERT a new one linked to uid/usuario_id
   if (scopedDocRefs.length > 0) {
     for (const docRef of scopedDocRefs) {
-      const docPatch = buildAllVehiclePatchForRow(docRef.rawRow, fieldGroups);
+      const docPatch: RawRow = {
+        ...buildAllVehiclePatchForRow(docRef.rawRow, docFieldGroups),
+        ...(cleanPlaca !== undefined ? { placa: cleanPlaca } : {}),
+        ...(cleanMarca !== undefined ? { marca: cleanMarca, moto_brand: cleanMarca } : {}),
+        ...(cleanModelo !== undefined ? { modelo: cleanModelo, moto_model: cleanModelo } : {}),
+        ...(cleanColor !== undefined ? { color: cleanColor, moto_color: cleanColor } : {}),
+        ...(cleanSoat !== undefined ? { soat_vencimiento: cleanSoat } : {}),
+        ...(cleanTecno !== undefined ? { tecno_vencimiento: cleanTecno } : {}),
+      };
       if (Object.keys(docPatch).length > 0) {
         const rowIdCol =
           docRef.rawRow.id !== undefined && docRef.rawRow.id !== null
@@ -5150,13 +5279,14 @@ export async function updateVehicleHeaderDetails(
   } else {
     createdRawRow = await insertVehicleDocRowResilient(
       user,
-      fieldGroups,
+      docFieldGroups,
       targetCategoria
     );
     if (createdRawRow) {
       const fkCol =
         [
           'usuario_id',
+          'uid',
           'user_id',
           'conductor_id',
           'owner_id',
@@ -5174,7 +5304,7 @@ export async function updateVehicleHeaderDetails(
         {
           rowId: createdRowId,
           filterColumn: fkCol,
-          filterValue: user.id,
+          filterValue: fkCol === 'uid' ? userUid : user.id,
           rawRow: createdRawRow,
         },
       ];
@@ -5186,8 +5316,17 @@ export async function updateVehicleHeaderDetails(
     }
   }
 
-  // 2. Always persist all 6 fields to usuarios table as well
-  const userPatch = buildAllVehiclePatchForRow(rawUsuario, fieldGroups);
+  // 2. Always persist active_plate, placa, marca, modelo, color, soat_vencimiento, tecno_vencimiento and es_conductor: true in usuarios (filtered by uid)
+  const userPatch: RawRow = {
+    ...buildAllVehiclePatchForRow(rawUsuario, userFieldGroups),
+    ...(cleanPlaca !== undefined ? { active_plate: cleanPlaca, placa: cleanPlaca } : {}),
+    ...(cleanMarca !== undefined ? { marca: cleanMarca } : {}),
+    ...(cleanModelo !== undefined ? { modelo: cleanModelo } : {}),
+    ...(cleanColor !== undefined ? { color: cleanColor } : {}),
+    ...(cleanSoat !== undefined ? { soat_vencimiento: cleanSoat } : {}),
+    ...(cleanTecno !== undefined ? { tecno_vencimiento: cleanTecno } : {}),
+    es_conductor: true,
+  };
   let appliedUserPatch: RawRow = {};
   if (Object.keys(userPatch).length > 0) {
     const res = await applyResilientRowUpdate(
@@ -5528,19 +5667,23 @@ export async function sendMoxiNotification(payload: {
 export async function setUserVerificationStatus(
   userId: string,
   status: VerificationStatus,
-  options?: { reason?: string | null; user?: MoxiUser }
+  options?: { reason?: string | null; user?: MoxiUser; enableDriver?: boolean }
 ): Promise<{
   updatedTables: string[];
   patch: Partial<MoxiUser>;
 }> {
   const ref = userRefMap.get(userId);
-  const idCol = ref?.idColumn || 'id';
-  const idVal = ref?.idValue || userId;
+  const { filterCol: idCol, filterVal: idVal } = resolveUsuarioFilter(
+    userId,
+    ref,
+    options?.user
+  );
   const rawRow = ref?.rawRow || options?.user?.raw_usuario || {};
   const docRefs = vehicleDocRefMap.get(userId) || [];
   const updatedTables: string[] = [];
 
   const statusCandidates = [
+    'account_status',
     'estado_verificacion',
     'verification_status',
     'estado_aprobacion',
@@ -5558,22 +5701,62 @@ export async function setUserVerificationStatus(
   const isWithoutPermission = status === 'pendiente_sin_permiso';
   const canWork = isApproved || isWithPermission;
 
-  const formatStatusForRow = (row: RawRow): string => {
-    const existingKey = statusCandidates.find(
-      (c) => typeof row[c] === 'string' && row[c].trim().length > 0
-    );
-    const sample = existingKey ? String(row[existingKey]) : '';
-    const useUpper = sample.length > 0 && sample === sample.toUpperCase();
-    return useUpper ? status.toUpperCase() : status;
-  };
+  const shouldEnableDriver =
+    options?.enableDriver ??
+    (isWithPermission
+      ? true
+      : isApproved
+      ? Boolean(
+          !options?.user ||
+            options.user.rol !== 'pasajero' ||
+            options.user.has_vehiculo_doc ||
+            (options.user.vehiculos_registrados &&
+              options.user.vehiculos_registrados.length > 0) ||
+            isTruthyFlag(rawRow.es_conductor)
+        )
+      : false);
+
+  const exactAccountStatus = isApproved
+    ? 'APROBADO'
+    : isWithPermission
+    ? 'PENDIENTE_CON_PERMISO'
+    : isWithoutPermission
+    ? 'PENDIENTE_SIN_PERMISO'
+    : isRejected
+    ? 'RECHAZADO'
+    : status.toUpperCase();
+
+  const exactVerificationStatus = isApproved
+    ? 'VERIFICADO'
+    : isWithPermission
+    ? 'PENDIENTE_CON_PERMISO'
+    : isWithoutPermission
+    ? 'PENDIENTE_SIN_PERMISO'
+    : isRejected
+    ? 'RECHAZADO'
+    : status.toUpperCase();
 
   const buildGroupsForRow = (
-    row: RawRow
+    _row: RawRow
   ): Array<{ candidates: string[]; value: unknown }> => {
     const groups: Array<{ candidates: string[]; value: unknown }> = [
       {
-        candidates: statusCandidates,
-        value: formatStatusForRow(row),
+        candidates: ['account_status'],
+        value: exactAccountStatus,
+      },
+      {
+        candidates: [
+          'estado_verificacion',
+          'verification_status',
+          'estado_aprobacion',
+          'approval_status',
+          'estado_documentos',
+          'document_status',
+          'estado_docs',
+          'estado',
+          'status',
+        ],
+        value: exactVerificationStatus,
       },
       {
         candidates: [
@@ -5632,11 +5815,12 @@ export async function setUserVerificationStatus(
   const userPatch: RawRow = {
     ...pickAllExistingColumnPatch(rawRow, userGroups),
     ...(isApproved ? buildFullApprovalPhotoPatch(rawRow) : {}),
+    account_status: exactAccountStatus,
+    estado_verificacion: exactVerificationStatus,
     rejection_reason: reasonValue,
+    ...(isApproved ? { documentos_rechazados: [] } : {}),
+    ...(shouldEnableDriver ? { es_conductor: true } : {}),
   };
-  if (!Object.keys(userPatch).some((k) => statusCandidates.includes(k))) {
-    userPatch.estado_verificacion = formatStatusForRow(rawRow);
-  }
   if (Object.keys(userPatch).length > 0 || docRefs.length === 0) {
     const res = await applyResilientRowUpdate(
       USERS_TABLE,
@@ -5656,6 +5840,10 @@ export async function setUserVerificationStatus(
     const docPatch: RawRow = {
       ...pickAllExistingColumnPatch(docRef.rawRow, docGroups),
       ...(isApproved ? buildFullApprovalPhotoPatch(docRef.rawRow) : {}),
+      estado_verificacion: exactVerificationStatus,
+      account_status: exactAccountStatus,
+      rejection_reason: reasonValue,
+      ...(isApproved ? { documentos_rechazados: [] } : {}),
     };
     const rowIdCol =
       docRef.rawRow.id !== undefined && docRef.rawRow.id !== null
@@ -5670,9 +5858,11 @@ export async function setUserVerificationStatus(
       Object.keys(docPatch).length > 0
         ? docPatch
         : {
-            estado_verificacion: formatStatusForRow(docRef.rawRow),
+            account_status: exactAccountStatus,
+            estado_verificacion: exactVerificationStatus,
             motivo_rechazo: reasonValue,
             rejection_reason: reasonValue,
+            ...(isApproved ? { documentos_rechazados: [] } : {}),
           },
       `Actualización de estado (${status}) en ${VEHICLE_DOCS_TABLE}`
     );
