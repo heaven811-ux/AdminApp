@@ -294,13 +294,6 @@ export function getDocumentChecklistSummary(
         return true;
       }
       if (
-        slot === 'soat' &&
-        (Boolean(user.soat_url) ||
-          (user.vehiculos_registrados || []).some((v) => Boolean(v.soat_url)))
-      ) {
-        return true;
-      }
-      if (
         slot === 'tarjeta_propiedad' &&
         (user.vehiculos_registrados || []).some((v) => Boolean(v.tarjeta_propiedad_url))
       ) {
@@ -332,7 +325,6 @@ export function getDocumentChecklistSummary(
           { slot: 'vehiculo' as const, label: 'Foto del vehículo / moto', accepts: ['vehiculo'] as KycDocumentSlotKey[] },
           { slot: 'placa' as const, label: 'Foto de placa en vivo', accepts: ['placa'] as KycDocumentSlotKey[] },
           { slot: 'tarjeta_propiedad' as const, label: 'Tarjeta / Licencia de tránsito', accepts: ['tarjeta_propiedad'] as KycDocumentSlotKey[] },
-          { slot: 'soat' as const, label: 'SOAT / Seguro vigente', accepts: ['soat'] as KycDocumentSlotKey[] },
           { slot: 'licencia_frente' as const, label: 'Licencia de conducción', accepts: ['licencia_frente', 'licencia_reverso'] as KycDocumentSlotKey[] },
         ];
 

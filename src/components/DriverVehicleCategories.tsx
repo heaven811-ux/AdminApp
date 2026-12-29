@@ -33,7 +33,6 @@ import {
   updateDriverLicenseExpiry,
   updateIndividualDocumentStatus,
   updateVehicleHeaderDetails,
-  updateVehicleSoatExpiry,
   uploadDriverPlatePhoto,
   uploadDriverVehiclePhoto,
   type ResolvedCanonicalKycFile,
@@ -427,7 +426,7 @@ function extractPreloadedVehicleFields(
   };
 }
 
-function buildFiveCardsForVehicle(
+function buildVehicleCardsForTab(
   vehicle: DriverVehicleRecord,
   user: MoxiUser,
   categoryStorageFiles: Partial<Record<KycDocumentSlotKey, ResolvedCanonicalKycFile>>,
@@ -475,12 +474,11 @@ function buildFiveCardsForVehicle(
     };
   };
 
-  // Exactly the 5 complete cards per vehicle tab:
+  // Exactly the 4 vehicle document photo cards per vehicle tab (SOAT is validated by expiry date + RUNT plate):
   // 1. Foto del vehículo / moto (fotografía completa del vehículo)
   // 2. Foto de placa en vivo
   // 3. Tarjeta de propiedad / Licencia de tránsito
-  // 4. SOAT / Seguro vigente (con su fecha de vencimiento)
-  // 5. Licencia de conducción / Pase (con su fecha de vencimiento)
+  // 4. Licencia de conducción / Pase (con su fecha de vencimiento)
   return [
     makeSlotCard(
       'vehiculo',
@@ -506,15 +504,8 @@ function buildFiveCardsForVehicle(
       'tarjeta_propiedad_url'
     ),
     makeSlotCard(
-      'soat',
-      '4. SOAT / Seguro vigente',
-      `Póliza de seguro obligatorio para ${vehicle.tipoLabel.toLowerCase()}`,
-      vehicle.soat_url,
-      'soat_url'
-    ),
-    makeSlotCard(
       'licencia_frente',
-      '5. Licencia de conducción (Pase)',
+      '4. Licencia de conducción (Pase)',
       'Vigencia, categoría y número del pase del conductor',
       vehicle.licencia_url || user.licencia_url,
       'licencia_url',
@@ -590,9 +581,7 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
     text: string;
   } | null>(null);
 
-  // Per-card editable expiry inputs (SOAT and Driver License)
-  const [soatExpiryByVehicle, setSoatExpiryByVehicle] = useState<Record<string, string>>({});
-  const [savingSoatId, setSavingSoatId] = useState<string | null>(null);
+  // Editable expiry input inside Driver License card
   const [licenseExpiryInput, setLicenseExpiryInput] = useState(
     user.licencia_vencimiento || ''
   );
@@ -633,14 +622,10 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
   // Sync editable header & expiry inputs from vehiculos_documentos and usuarios
   useEffect(() => {
     setLicenseExpiryInput(user.licencia_vencimiento || '');
-    const initialSoat: Record<string, string> = {};
     const initialHeaders: Record<string, VehicleHeaderFormState> = {};
     (user.vehiculos_registrados || []).forEach((v) => {
-      const preloaded = extractPreloadedVehicleFields(v, user);
-      initialSoat[v.id] = preloaded.soat_vencimiento;
-      initialHeaders[v.id] = preloaded;
+      initialHeaders[v.id] = extractPreloadedVehicleFields(v, user);
     });
-    setSoatExpiryByVehicle(initialSoat);
     setVehicleHeaderData(initialHeaders);
   }, [
     user.id,
@@ -829,7 +814,7 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
   useEffect(() => {
     const cardsToSign = activeVehicles
       .flatMap((v) =>
-        buildFiveCardsForVehicle(
+        buildVehicleCardsForTab(
           v,
           user,
           activeCategoryStorage,
@@ -1030,51 +1015,6 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
     }
   };
 
-  const handleSaveSoatExpiry = async (vehicleId: string) => {
-    setFeedback(null);
-    setSavingSoatId(vehicleId);
-    try {
-      const isRealRow =
-        !vehicleId.startsWith('storage_') && !vehicleId.startsWith('usuarios_');
-      const cleanDate = (soatExpiryByVehicle[vehicleId] || '').trim() || null;
-      const result = await updateVehicleSoatExpiry(
-        user,
-        isRealRow ? vehicleId : undefined,
-        cleanDate
-      );
-      if (onUserPatched) {
-        onUserPatched(user.id, result.updatedUserPatch);
-      }
-      setVehicleHeaderData((prev) => {
-        const cur = prev[vehicleId];
-        if (!cur) return prev;
-        return {
-          ...prev,
-          [vehicleId]: {
-            ...cur,
-            soat_vencimiento: cleanDate || '',
-          },
-        };
-      });
-      setFeedback({
-        type: 'success',
-        text: result.persisted
-          ? `Fecha de vencimiento del SOAT guardada en ${result.updatedTables.join(' y ')}.`
-          : 'Fecha de vencimiento del SOAT actualizada en pantalla.',
-      });
-    } catch (err) {
-      setFeedback({
-        type: 'error',
-        text:
-          err instanceof Error
-            ? `No se pudo guardar el vencimiento del SOAT: ${err.message}`
-            : 'Error al guardar fecha del SOAT.',
-      });
-    } finally {
-      setSavingSoatId(null);
-    }
-  };
-
   const handleSaveLicenseExpiry = async () => {
     setFeedback(null);
     setSavingLicenseExpiry(true);
@@ -1191,12 +1131,6 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
         },
       };
     });
-    if (field === 'soat_vencimiento') {
-      setSoatExpiryByVehicle((prev) => ({
-        ...prev,
-        [vehicle.id]: value,
-      }));
-    }
     if (field === 'licencia_vencimiento') {
       setLicenseExpiryInput(value);
     }
@@ -1236,14 +1170,10 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
       }
       setLicenseExpiryInput(nextPatchedUser.licencia_vencimiento || cleanLicenseDate || '');
       const nextHeaders: Record<string, VehicleHeaderFormState> = {};
-      const nextSoat: Record<string, string> = {};
       (nextPatchedUser.vehiculos_registrados || []).forEach((v) => {
-        const preloaded = extractPreloadedVehicleFields(v, nextPatchedUser);
-        nextHeaders[v.id] = preloaded;
-        nextSoat[v.id] = preloaded.soat_vencimiento;
+        nextHeaders[v.id] = extractPreloadedVehicleFields(v, nextPatchedUser);
       });
       setVehicleHeaderData(nextHeaders);
-      setSoatExpiryByVehicle(nextSoat);
 
       const successText =
         res.updatedTables.length > 0
@@ -1655,7 +1585,7 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
             <div className="space-y-5">
               {activeVehicles.map((vehicle) => {
                 const statusMeta = getVehicleStatusMeta(vehicle.estado_verificacion);
-                const cards = buildFiveCardsForVehicle(
+                const cards = buildVehicleCardsForTab(
                   vehicle,
                   user,
                   activeCategoryStorage,
@@ -1664,11 +1594,6 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
                 const currentHeader =
                   vehicleHeaderData[vehicle.id] ||
                   extractPreloadedVehicleFields(vehicle, user);
-                const soatInputVal =
-                  currentHeader.soat_vencimiento ||
-                  soatExpiryByVehicle[vehicle.id] ||
-                  '';
-                const soatValidity = evaluateDateValidity(soatInputVal, 'soat');
                 const headerSoatValidity = evaluateDateValidity(
                   currentHeader.soat_vencimiento,
                   'soat'
@@ -2054,8 +1979,8 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
                       </div>
                     </div>
 
-                    {/* Exact 5 Vehicle Documents Grid */}
-                    <div className="grid grid-cols-1 gap-4 p-4 sm:grid-cols-2 lg:grid-cols-3">
+                    {/* Exact 4 Vehicle Documents Grid */}
+                    <div className="grid grid-cols-1 gap-4 p-4 sm:grid-cols-2 xl:grid-cols-4">
                       {cards.map((card) => {
                         const displayUrl = resolvedUrls[card.id] || card.url;
                         const isSigning = Boolean(signingIds[card.id]);
@@ -2073,9 +1998,6 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
                             className={`flex flex-col overflow-hidden rounded-xl border bg-[#0E1629] ${
                               card.slotKey === 'licencia_frente' &&
                               licenseValidity.state === 'vencida'
-                                ? 'border-red-500/45'
-                                : card.slotKey === 'soat' &&
-                                  soatValidity.state === 'vencida'
                                 ? 'border-red-500/45'
                                 : card.estado === 'aprobado'
                                 ? 'border-emerald-500/30'
@@ -2238,54 +2160,6 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
                                     </>
                                   )}
                                 </button>
-                              </div>
-                            )}
-
-                            {/* Editable Expiration Date inside SOAT card */}
-                            {card.slotKey === 'soat' && (
-                              <div className="border-t border-white/10 bg-[#0B1120] px-3 py-2.5 space-y-2">
-                                <div className="flex flex-wrap items-center justify-between gap-2">
-                                  <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#CBD5E1]">
-                                    <CalendarClock className="h-3.5 w-3.5 text-[#FACC15]" />
-                                    Vigencia SOAT
-                                  </span>
-                                  <span
-                                    className={`inline-flex items-center rounded border px-2 py-0.5 text-[10px] font-semibold ${soatValidity.badgeClass}`}
-                                  >
-                                    {soatValidity.label}
-                                  </span>
-                                </div>
-
-                                <div className="flex items-center gap-2">
-                                  <input
-                                    type="date"
-                                    aria-label="Fecha de vencimiento del SOAT"
-                                    value={soatInputVal}
-                                    onChange={(e) =>
-                                      setSoatExpiryByVehicle((prev) => ({
-                                        ...prev,
-                                        [vehicle.id]: e.target.value,
-                                      }))
-                                    }
-                                    className="flex-1 min-w-0 rounded-lg border border-white/10 bg-[#151E32] px-2.5 py-1 font-mono text-xs text-white outline-none focus:border-[#FACC15]"
-                                  />
-                                  <button
-                                    type="button"
-                                    disabled={savingSoatId === vehicle.id}
-                                    onClick={() => void handleSaveSoatExpiry(vehicle.id)}
-                                    className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[#FACC15] px-2.5 py-1 text-xs font-semibold text-[#0B1120] transition hover:bg-[#FDE047] disabled:opacity-50 cursor-pointer"
-                                  >
-                                    {savingSoatId === vehicle.id ? (
-                                      <Loader2 className="h-3 w-3 animate-spin" />
-                                    ) : (
-                                      <Save className="h-3 w-3" />
-                                    )}
-                                    Guardar
-                                  </button>
-                                </div>
-                                <p className="text-[10px] text-[#94A3B8]">
-                                  {soatValidity.detail}
-                                </p>
                               </div>
                             )}
 
