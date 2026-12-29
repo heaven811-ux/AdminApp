@@ -6218,33 +6218,36 @@ export async function setUserVerificationStatus(
     ? (options?.reason || '').trim() || 'Rechazado por administración'
     : '';
 
-  const userGroups = buildGroupsForRow('usuarios');
-  const userPatch: RawRow = {
-    ...pickAllExistingColumnPatch(rawRow, userGroups),
-    ...(isApproved ? buildFullApprovalPhotoPatch(rawRow) : {}),
-    account_status: exactAccountStatus,
-    estado_documentos: exactEstadoDocumentos,
-    estado_verificacion: exactVerificationStatus,
-    rejection_reason: reasonValue,
-    ...(isApproved || isWithPermission
-      ? {
-          documentos_rechazados: [],
-          foto_en_revision: false,
-        }
-      : {}),
-    ...(isApproved || isWithPermission ? { es_conductor: true } : {}),
-  };
-  if (Object.keys(userPatch).length > 0 || docRefs.length === 0) {
-    const res = await applyResilientRowUpdate(
-      USERS_TABLE,
-      idCol,
-      idVal,
-      userPatch,
-      `Actualización de estado (${status}) en ${USERS_TABLE}`
-    );
-    if (res.ok) {
-      updatedTables.push(USERS_TABLE);
-      if (ref?.rawRow) Object.assign(ref.rawRow, res.appliedPatch);
+  const targetUid =
+    asString((options?.user as any)?.uid, '') ||
+    asString(rawRow.uid, '') ||
+    idVal ||
+    userId;
+
+  const supabase = getSupabaseClient();
+  const { error: rpcError } = await withTimeout(
+    supabase.rpc('admin_cambiar_estado_usuario', {
+      p_uid: targetUid,
+      p_estado: exactAccountStatus,
+      p_motivo: reasonValue,
+    }),
+    10000,
+    `RPC admin_cambiar_estado_usuario`
+  );
+
+  if (rpcError) {
+    throw new Error(formatPostgrestError(USERS_TABLE, rpcError));
+  }
+  updatedTables.push(USERS_TABLE);
+  if (ref?.rawRow) {
+    ref.rawRow.account_status = exactAccountStatus;
+    ref.rawRow.estado_documentos = exactEstadoDocumentos;
+    ref.rawRow.estado_verificacion = exactVerificationStatus;
+    ref.rawRow.rejection_reason = reasonValue;
+    if (isApproved || isWithPermission) {
+      ref.rawRow.es_conductor = true;
+      ref.rawRow.documentos_rechazados = [];
+      ref.rawRow.foto_en_revision = false;
     }
   }
 
