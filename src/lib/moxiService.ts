@@ -4876,14 +4876,16 @@ function resolveUsuarioFilter(
   ref?: { idColumn: string; idValue: string; rawRow: RawRow },
   user?: MoxiUser
 ): { filterCol: string; filterVal: string; uid: string } {
-  const raw = ref?.rawRow || user?.raw_usuario || {};
-  const rawUid = asString(raw.uid, '').trim();
-  if (rawUid) {
-    return { filterCol: 'uid', filterVal: rawUid, uid: rawUid };
-  }
-  const fallbackCol = ref?.idColumn || user?.id_column || 'id';
-  const fallbackVal = ref?.idValue || userId;
-  return { filterCol: fallbackCol, filterVal: fallbackVal, uid: fallbackVal };
+  const uAny = user as any;
+  const raw = ref?.rawRow || uAny?.raw_row || uAny?.raw_usuario || {};
+  const rawUid =
+    asString(raw.uid, '').trim() ||
+    asString(uAny?.uid, '').trim() ||
+    (userId && !userId.startsWith('storage_') && !userId.startsWith('empty_') && !userId.startsWith('usuarios_')
+      ? userId
+      : '');
+  const targetUid = rawUid || userId;
+  return { filterCol: 'uid', filterVal: targetUid, uid: targetUid };
 }
 
 async function fetchVehicleDocRowsForUser(
@@ -6113,6 +6115,8 @@ export async function setUserVerificationStatus(
     ? 'RECHAZADO'
     : status.toUpperCase();
 
+  const exactEstadoDocumentos = exactAccountStatus;
+
   const exactVerificationStatus = isApproved
     ? 'VERIFICADO'
     : isWithPermission
@@ -6136,14 +6140,15 @@ export async function setUserVerificationStatus(
         value: exactAccountStatus,
       },
       {
+        candidates: ['estado_documentos', 'document_status', 'estado_docs'],
+        value: exactEstadoDocumentos,
+      },
+      {
         candidates: [
           'verification_status',
           'estado_verificacion',
           'estado_aprobacion',
           'approval_status',
-          'estado_documentos',
-          'document_status',
-          'estado_docs',
           'estado',
           'status',
         ],
@@ -6207,15 +6212,16 @@ export async function setUserVerificationStatus(
     ...pickAllExistingColumnPatch(rawRow, userGroups),
     ...(isApproved ? buildFullApprovalPhotoPatch(rawRow) : {}),
     account_status: exactAccountStatus,
+    estado_documentos: exactEstadoDocumentos,
     estado_verificacion: exactVerificationStatus,
     rejection_reason: reasonValue,
-    ...(isApproved
+    ...(isApproved || isWithPermission
       ? {
           documentos_rechazados: [],
           foto_en_revision: false,
         }
       : {}),
-    ...(shouldEnableDriver ? { es_conductor: true } : {}),
+    ...(isApproved || isWithPermission ? { es_conductor: true } : {}),
   };
   if (Object.keys(userPatch).length > 0 || docRefs.length === 0) {
     const res = await applyResilientRowUpdate(
