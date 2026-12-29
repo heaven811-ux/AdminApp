@@ -1351,7 +1351,7 @@ function extractLicenseExpiryDate(row: RawRow): string | null {
       if (normalized) return normalized;
     }
   }
-  return null;
+  return extractDateByRegex(row, /(licencia|license|pase)/i);
 }
 
 const SOAT_EXPIRY_COLUMN_CANDIDATES = [
@@ -4529,53 +4529,66 @@ export async function updateDriverLicenseExpiry(
 ): Promise<{ updatedTables: string[]; persisted: boolean }> {
   const cleanDate = normalizeDateInputValue(expiryDate);
   const ref = userRefMap.get(user.id);
-  const idCol = ref?.idColumn || user.id_column || 'id';
-  const idVal = ref?.idValue || user.id;
+  const { filterCol: idCol, filterVal: idVal } = resolveUsuarioFilter(
+    user.id,
+    ref,
+    user
+  );
   const rawUsuario = ref?.rawRow || user.raw_usuario || {};
   const docRefs = vehicleDocRefMap.get(user.id) || [];
   const updatedTables: string[] = [];
   let persisted = false;
 
   const groups = [
-    { candidates: LICENSE_EXPIRY_COLUMN_CANDIDATES, value: cleanDate },
+    {
+      candidates: LICENSE_EXPIRY_COLUMN_CANDIDATES,
+      value: cleanDate,
+      fallbacks: ['licencia_vencimiento'],
+    },
   ];
 
   for (const docRef of docRefs) {
-    const patch = pickExistingColumnPatch(docRef.rawRow, groups);
-    if (Object.keys(patch).length > 0) {
-      const ok = await applySafeRowUpdate(
-        VEHICLE_DOCS_TABLE,
-        docRef.filterColumn,
-        docRef.filterValue,
-        docRef.rawRow,
-        groups,
-        patch,
-        `Actualización de vigencia de licencia en ${VEHICLE_DOCS_TABLE}`
-      );
-      if (ok) {
-        Object.assign(docRef.rawRow, patch);
+    const patch: RawRow = {
+      ...buildAllVehiclePatchForRow(docRef.rawRow, groups),
+      licencia_vencimiento: cleanDate,
+    };
+    const rowIdCol =
+      docRef.rawRow.id !== undefined && docRef.rawRow.id !== null
+        ? 'id'
+        : docRef.filterColumn;
+    const rowIdVal =
+      rowIdCol === 'id' ? String(docRef.rawRow.id) : docRef.filterValue;
+    const res = await applyResilientRowUpdate(
+      VEHICLE_DOCS_TABLE,
+      rowIdCol,
+      rowIdVal,
+      patch,
+      `Actualización de vigencia de licencia en ${VEHICLE_DOCS_TABLE}`
+    );
+    if (res.ok) {
+      Object.assign(docRef.rawRow, res.appliedPatch);
+      if (!updatedTables.includes(VEHICLE_DOCS_TABLE)) {
         updatedTables.push(VEHICLE_DOCS_TABLE);
-        persisted = true;
       }
+      persisted = true;
     }
   }
 
-  const userPatch = pickExistingColumnPatch(rawUsuario, groups);
-  if (Object.keys(userPatch).length > 0) {
-    const ok = await applySafeRowUpdate(
-      USERS_TABLE,
-      idCol,
-      idVal,
-      rawUsuario,
-      groups,
-      userPatch,
-      `Actualización de vigencia de licencia en ${USERS_TABLE}`
-    );
-    if (ok) {
-      if (ref?.rawRow) Object.assign(ref.rawRow, userPatch);
-      updatedTables.push(USERS_TABLE);
-      persisted = true;
-    }
+  const userPatch: RawRow = {
+    ...buildAllVehiclePatchForRow(rawUsuario, groups),
+    licencia_vencimiento: cleanDate,
+  };
+  const res = await applyResilientRowUpdate(
+    USERS_TABLE,
+    idCol,
+    idVal,
+    userPatch,
+    `Actualización de vigencia de licencia en ${USERS_TABLE}`
+  );
+  if (res.ok) {
+    if (ref?.rawRow) Object.assign(ref.rawRow, res.appliedPatch);
+    if (!updatedTables.includes(USERS_TABLE)) updatedTables.push(USERS_TABLE);
+    persisted = true;
   }
 
   return { updatedTables, persisted };
@@ -4787,6 +4800,7 @@ async function insertVehicleDocRowResilient(
             tecnomecanica_vencimiento: ['tecno_vencimiento', 'vencimiento_tecno', 'tecno_expiry'],
             tecno_vencimiento: ['tecnomecanica_vencimiento', 'vencimiento_tecno', 'tecno_expiry'],
             soat_vencimiento: ['vencimiento_soat', 'soat_expiry', 'fecha_vencimiento_soat'],
+            licencia_vencimiento: ['vencimiento_licencia', 'license_expiry', 'fecha_vencimiento_licencia'],
             vehiculo_placa: ['placa', 'plate'],
             placa: ['vehiculo_placa', 'plate'],
             vehiculo_color: ['color', 'moto_color'],
@@ -5250,6 +5264,17 @@ export async function fetchFreshUserVehicleData(
     if (v.placa && v.placa !== 'Sin placa') nextPlacas.add(v.placa);
   });
 
+  const unifiedLicencia =
+    extractLicenseExpiryDate(effectiveDocRefs[0]?.rawRow || {}) ||
+    extractLicenseExpiryDate(freshUsuario) ||
+    effectiveDocRefs
+      .map((d) => extractLicenseExpiryDate(d.rawRow))
+      .find((d): d is string => Boolean(d)) ||
+    uNorm.licencia_vencimiento ||
+    firstDocNorm?.licencia_vencimiento ||
+    user.licencia_vencimiento ||
+    null;
+
   return {
     rawUsuario: freshUsuario,
     docRows: effectiveDocRefs.map((d) => d.rawRow),
@@ -5260,11 +5285,7 @@ export async function fetchFreshUserVehicleData(
       vehiculo_color: unifiedColor,
       soat_vencimiento: unifiedSoat,
       tecnomecanica_vencimiento: unifiedTecno,
-      licencia_vencimiento:
-        uNorm.licencia_vencimiento ||
-        firstDocNorm?.licencia_vencimiento ||
-        user.licencia_vencimiento ||
-        null,
+      licencia_vencimiento: unifiedLicencia,
       has_vehiculo_doc: effectiveDocRefs.length > 0 || user.has_vehiculo_doc,
       ...(effectiveDocRefs.length > 0
         ? {
@@ -5315,6 +5336,7 @@ export async function updateVehicleHeaderDetails(
     color?: string;
     soat_vencimiento?: string | null;
     tecnomecanica_vencimiento?: string | null;
+    licencia_vencimiento?: string | null;
     categoria?: VehicleCategory;
   }
 ): Promise<{
@@ -5342,6 +5364,13 @@ export async function updateVehicleHeaderDetails(
       ? details.tecnomecanica_vencimiento &&
         String(details.tecnomecanica_vencimiento).trim() !== ''
         ? normalizeDateInputValue(details.tecnomecanica_vencimiento)
+        : null
+      : undefined;
+  const cleanLicencia: string | null | undefined =
+    details.licencia_vencimiento !== undefined
+      ? details.licencia_vencimiento &&
+        String(details.licencia_vencimiento).trim() !== ''
+        ? normalizeDateInputValue(details.licencia_vencimiento)
         : null
       : undefined;
 
@@ -5545,6 +5574,18 @@ export async function updateVehicleHeaderDetails(
       fallbacks: ['tecno_vencimiento', 'tecnomecanica_vencimiento'],
     });
   }
+  if (cleanLicencia !== undefined) {
+    docFieldGroups.push({
+      candidates: LICENSE_EXPIRY_COLUMN_CANDIDATES,
+      value: cleanLicencia,
+      fallbacks: ['licencia_vencimiento'],
+    });
+    userFieldGroups.push({
+      candidates: LICENSE_EXPIRY_COLUMN_CANDIDATES,
+      value: cleanLicencia,
+      fallbacks: ['licencia_vencimiento'],
+    });
+  }
 
   let createdRawRow: RawRow | null = null;
   let createdRowId: string | null = null;
@@ -5560,6 +5601,7 @@ export async function updateVehicleHeaderDetails(
         ...(cleanColor !== undefined ? { color: cleanColor, moto_color: cleanColor } : {}),
         ...(cleanSoat !== undefined ? { soat_vencimiento: cleanSoat } : {}),
         ...(cleanTecno !== undefined ? { tecno_vencimiento: cleanTecno } : {}),
+        ...(cleanLicencia !== undefined ? { licencia_vencimiento: cleanLicencia } : {}),
       };
       if (Object.keys(docPatch).length > 0) {
         const rowIdCol =
@@ -5624,7 +5666,7 @@ export async function updateVehicleHeaderDetails(
     }
   }
 
-  // 2. Always persist active_plate, placa, marca, modelo, color, soat_vencimiento, tecno_vencimiento and es_conductor: true in usuarios (filtered by uid)
+  // 2. Always persist active_plate, placa, marca, modelo, color, soat_vencimiento, tecno_vencimiento, licencia_vencimiento and es_conductor: true in usuarios (filtered by uid)
   const userPatch: RawRow = {
     ...buildAllVehiclePatchForRow(rawUsuario, userFieldGroups),
     ...(cleanPlaca !== undefined ? { active_plate: cleanPlaca, placa: cleanPlaca } : {}),
@@ -5633,6 +5675,7 @@ export async function updateVehicleHeaderDetails(
     ...(cleanColor !== undefined ? { color: cleanColor } : {}),
     ...(cleanSoat !== undefined ? { soat_vencimiento: cleanSoat } : {}),
     ...(cleanTecno !== undefined ? { tecno_vencimiento: cleanTecno } : {}),
+    ...(cleanLicencia !== undefined ? { licencia_vencimiento: cleanLicencia } : {}),
     es_conductor: true,
   };
   let appliedUserPatch: RawRow = {};

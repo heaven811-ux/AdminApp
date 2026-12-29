@@ -6,7 +6,6 @@ import {
   Car,
   CarTaxiFront,
   CheckCircle2,
-  Database,
   ImageOff,
   Loader2,
   Maximize2,
@@ -117,96 +116,6 @@ const VEHICLE_TABS: Array<{
   },
 ];
 
-const PHOTO_COLUMN_KEY_RE =
-  /(url|path|foto|photo|img|image|placa|plate|tarjeta|propiedad|transito|soat|licencia|pase|vehiculo|vehicle|moto|carro|selfie|cedula|avatar)/i;
-
-function extractRawRowSummary(row: Record<string, unknown>, index: number): {
-  key: string;
-  rowId: string;
-  ownerBinding: string;
-  placa: string;
-  tipoRaw: string;
-  detectedCategory: VehicleCategory;
-  photoRoutes: Array<{ column: string; value: string | null }>;
-} {
-  const rowId = String(row.id ?? row.vehiculo_id ?? `fila-${index + 1}`);
-  const ownerCol = [
-    'usuario_id',
-    'user_id',
-    'conductor_id',
-    'propietario_id',
-    'owner_id',
-    'driver_id',
-  ].find((c) => row[c] !== undefined && row[c] !== null && String(row[c]).trim() !== '');
-  const ownerBinding = ownerCol ? `${ownerCol}: ${String(row[cSafe(ownerCol)])}` : 'Sin FK explícita';
-
-  function cSafe(c: string): string {
-    return c;
-  }
-
-  const placaRaw =
-    row.active_plate ??
-    row.placa ??
-    row.vehiculo_placa ??
-    row.placa_vehiculo ??
-    row.plate ??
-    row.matricula ??
-    '';
-  const placa = String(placaRaw || '').trim().toUpperCase() || 'Sin placa';
-
-  const tipoVal =
-    row.tipo_vehiculo ??
-    row.vehiculo_tipo ??
-    row.categoria ??
-    row.categoria_vehiculo ??
-    row.vehicle_type ??
-    row.vehicle_category ??
-    row.tipo ??
-    '';
-  const tipoRaw = String(tipoVal || '').trim() || 'No especificado';
-
-  const detectedCategory = detectVehicleCategoryFromRow(row, placa);
-
-  const photoRoutes: Array<{ column: string; value: string | null }> = [];
-  for (const [col, val] of Object.entries(row)) {
-    if (!PHOTO_COLUMN_KEY_RE.test(col)) continue;
-    if (
-      col === 'placa' ||
-      col === 'vehiculo_placa' ||
-      col === 'placa_vehiculo' ||
-      col === 'plate' ||
-      col === 'tipo_vehiculo' ||
-      col === 'vehiculo_tipo' ||
-      col === 'vehiculo_marca' ||
-      col === 'vehiculo_modelo' ||
-      col === 'vehiculo_color' ||
-      col === 'vehiculo_anio'
-    ) {
-      continue;
-    }
-    const cleanVal =
-      val === null || val === undefined || String(val).trim() === ''
-        ? null
-        : String(val).trim();
-    if (
-      cleanVal !== null ||
-      /(?:_url|_path|placa|plate|tarjeta|propiedad|soat|licencia|vehiculo)/i.test(col)
-    ) {
-      photoRoutes.push({ column: col, value: cleanVal });
-    }
-  }
-
-  return {
-    key: `${rowId}-${index}`,
-    rowId,
-    ownerBinding,
-    placa,
-    tipoRaw,
-    detectedCategory,
-    photoRoutes,
-  };
-}
-
 function getVehicleStatusMeta(status: VerificationStatus): {
   label: string;
   className: string;
@@ -298,6 +207,7 @@ interface VehicleHeaderFormState {
   color: string;
   soat_vencimiento: string;
   tecnomecanica_vencimiento: string;
+  licencia_vencimiento: string;
 }
 
 function normalizeDateForInput(raw: unknown): string {
@@ -470,6 +380,22 @@ function extractPreloadedVehicleFields(
     'tecno_vence',
   ];
 
+  const licenseKeys = [
+    'licencia_vencimiento',
+    'fecha_vencimiento_licencia',
+    'vencimiento_licencia',
+    'licencia_fecha_vencimiento',
+    'licencia_expiracion',
+    'pase_vencimiento',
+    'fecha_vencimiento_pase',
+    'license_expiry',
+    'license_expiration',
+    'license_exp_date',
+    'licencia_vigencia',
+    'vigencia_licencia',
+    'licencia_vence',
+  ];
+
   const soatRaw =
     vehicle.soat_vencimiento ||
     pickFirstStringFromRows(rows, soatKeys) ||
@@ -484,6 +410,12 @@ function extractPreloadedVehicleFields(
     user.tecnomecanica_vencimiento ||
     '';
 
+  const licenciaRaw =
+    pickFirstStringFromRows(rows, licenseKeys) ||
+    pickFirstDateByRegex(rows, /(licencia|license|pase)/i) ||
+    user.licencia_vencimiento ||
+    '';
+
   return {
     placa,
     marca,
@@ -491,6 +423,7 @@ function extractPreloadedVehicleFields(
     color,
     soat_vencimiento: normalizeDateForInput(soatRaw),
     tecnomecanica_vencimiento: normalizeDateForInput(tecnoRaw),
+    licencia_vencimiento: normalizeDateForInput(licenciaRaw),
   };
 }
 
@@ -599,11 +532,6 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
   const vehicles = useMemo(
     () => user.vehiculos_registrados || [],
     [user.vehiculos_registrados]
-  );
-
-  const rawRowsSummary = useMemo(
-    () => (user.raw_vehiculo_docs || []).map(extractRawRowSummary),
-    [user.raw_vehiculo_docs]
   );
 
   const groupedByCategory = useMemo(() => {
@@ -1087,6 +1015,17 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
       if (onUserPatched) {
         onUserPatched(user.id, result.updatedUserPatch);
       }
+      setVehicleHeaderData((prev) => {
+        const cur = prev[vehicleId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [vehicleId]: {
+            ...cur,
+            soat_vencimiento: cleanDate || '',
+          },
+        };
+      });
       setFeedback({
         type: 'success',
         text: result.persisted
@@ -1115,6 +1054,13 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
       if (onUserPatched) {
         onUserPatched(user.id, { licencia_vencimiento: cleanDate });
       }
+      setVehicleHeaderData((prev) => {
+        const next: Record<string, VehicleHeaderFormState> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          next[k] = { ...v, licencia_vencimiento: cleanDate || '' };
+        }
+        return next;
+      });
       setFeedback({
         type: 'success',
         text: result.persisted
@@ -1221,6 +1167,9 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
         [vehicle.id]: value,
       }));
     }
+    if (field === 'licencia_vencimiento') {
+      setLicenseExpiryInput(value);
+    }
   };
 
   const handleSaveVehicleHeader = async (vehicle: DriverVehicleRecord) => {
@@ -1234,6 +1183,9 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
       return next;
     });
     try {
+      const cleanLicenseDate = current.licencia_vencimiento?.trim()
+        ? current.licencia_vencimiento.trim()
+        : null;
       const res = await updateVehicleHeaderDetails(user, vehicle.id, {
         placa: current.placa,
         marca: current.marca,
@@ -1245,12 +1197,14 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
         tecnomecanica_vencimiento: current.tecnomecanica_vencimiento?.trim()
           ? current.tecnomecanica_vencimiento.trim()
           : null,
+        licencia_vencimiento: cleanLicenseDate,
         categoria: vehicle.categoria,
       });
       const nextPatchedUser: MoxiUser = { ...user, ...res.updatedUserPatch };
       if (onUserPatched) {
         onUserPatched(user.id, res.updatedUserPatch);
       }
+      setLicenseExpiryInput(nextPatchedUser.licencia_vencimiento || cleanLicenseDate || '');
       const nextHeaders: Record<string, VehicleHeaderFormState> = {};
       const nextSoat: Record<string, string> = {};
       (nextPatchedUser.vehiculos_registrados || []).forEach((v) => {
@@ -1263,8 +1217,8 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
 
       const successText =
         res.updatedTables.length > 0
-          ? `Datos del vehículo guardados y verificados (${res.updatedTables.join(' y ')}).`
-          : 'Datos del vehículo guardados correctamente.';
+          ? `Datos y vigencias guardados en ${res.updatedTables.join(' y ')}.`
+          : 'Datos y vigencias guardados correctamente.';
       const targetKey = res.createdVehicleRow?.id || vehicle.id;
       setHeaderFeedbackByVehicle((prev) => ({
         ...prev,
@@ -1279,7 +1233,7 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
       const errorText =
         err instanceof Error
           ? err.message
-          : 'No se pudieron guardar los datos del vehículo.';
+          : 'No se pudieron guardar los datos y vigencias.';
       setHeaderFeedbackByVehicle((prev) => ({
         ...prev,
         [vehicle.id]: { type: 'error', text: errorText },
@@ -1580,81 +1534,6 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
         </div>
       ) : (
         <div className="space-y-4">
-          {/* Real vehiculos_documentos Rows Summary (only shown when linked rows exist) */}
-          {rawRowsSummary.length > 0 && (
-            <div className="rounded-xl border border-white/10 bg-[#0B1120] p-4 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Database className="h-4 w-4 text-[#FACC15]" />
-                  <h4 className="text-xs font-bold uppercase tracking-wide text-white">
-                    Filas reales en vehiculos_documentos
-                  </h4>
-                </div>
-                <span className="rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-300">
-                  {rawRowsSummary.length} fila(s) vinculada(s) al ID {user.id}
-                </span>
-              </div>
-
-              <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-                {rawRowsSummary.map((item) => (
-                  <div
-                    key={item.key}
-                    className="rounded-lg border border-white/10 bg-[#11192B] p-3 space-y-2"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span
-                          className={`rounded border px-2 py-0.5 font-mono text-xs font-bold uppercase ${
-                            item.placa !== 'Sin placa'
-                              ? 'border-[#0B1120] bg-[#FACC15] text-[#0B1120]'
-                              : 'border-white/15 bg-white/5 text-[#94A3B8]'
-                          }`}
-                        >
-                          {item.placa}
-                        </span>
-                        <span className="rounded border border-white/10 bg-[#0B1120] px-2 py-0.5 text-[11px] font-semibold text-white">
-                          tipo_vehiculo: {item.tipoRaw} ({formatVehicleCategoryLabel(item.detectedCategory)})
-                        </span>
-                      </div>
-                      <span className="font-mono text-[10px] text-[#94A3B8]">
-                        {item.ownerBinding}
-                      </span>
-                    </div>
-
-                    <div className="space-y-1 border-t border-white/[0.06] pt-2">
-                      <p className="text-[10px] font-semibold uppercase tracking-wide text-[#94A3B8]">
-                        Rutas de fotos guardadas en esta fila:
-                      </p>
-                      {item.photoRoutes.length === 0 ? (
-                        <p className="font-mono text-[10px] text-[#64748B]">
-                          Sin columnas de foto registradas en esta fila
-                        </p>
-                      ) : (
-                        <div className="max-h-24 overflow-y-auto space-y-0.5 pr-1">
-                          {item.photoRoutes.map((pr) => (
-                            <p
-                              key={`${item.key}-${pr.column}`}
-                              className="font-mono text-[10px] break-all leading-relaxed"
-                            >
-                              <span className="text-[#CBD5E1]">{pr.column}:</span>{' '}
-                              <span
-                                className={
-                                  pr.value ? 'text-emerald-300' : 'text-[#64748B]'
-                                }
-                              >
-                                {pr.value ? pr.value : 'null'}
-                              </span>
-                            </p>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
           {activeVehicles.length === 0 && activeTabMeta ? (
             <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-white/15 bg-[#0B1120] px-6 py-8 text-center">
               <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-white/10 bg-[#151E32] text-[#FACC15]">
@@ -1768,6 +1647,35 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
                   currentHeader.tecnomecanica_vencimiento,
                   'tecnomecanica'
                 );
+                const headerLicenseValidity = evaluateDateValidity(
+                  currentHeader.licencia_vencimiento || user.licencia_vencimiento,
+                  'licencia'
+                );
+
+                const renderValidityBadge = (
+                  validity: ReturnType<typeof evaluateDateValidity>,
+                  expiredWord: string
+                ) => {
+                  if (validity.state === 'vigente') {
+                    return (
+                      <span className="inline-flex w-fit items-center gap-1 rounded-md border border-emerald-500/45 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                        ✅ Vigente · {validity.detail}
+                      </span>
+                    );
+                  }
+                  if (validity.state === 'vencida') {
+                    return (
+                      <span className="inline-flex w-fit items-center gap-1 rounded-md border border-red-500/45 bg-red-500/15 px-2 py-0.5 text-[10px] font-semibold text-red-300">
+                        ⚠️ {expiredWord} · {validity.detail}
+                      </span>
+                    );
+                  }
+                  return (
+                    <span className="inline-flex w-fit items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
+                      ⚠️ Sin fecha registrada
+                    </span>
+                  );
+                };
 
                 return (
                   <div
@@ -1849,29 +1757,46 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
                         </div>
                       </div>
 
-                      {/* 3. Datos del vehículo editables: Placa, Marca, Modelo, Color, SOAT y Tecnomecánica */}
-                      <div className="rounded-xl border border-white/[0.08] bg-[#0B1120]/90 p-4 space-y-3.5">
+                      {/* 2. Panel unificado: Datos del Vehículo y 3 Vigencias (SOAT, Tecnomecánica y Licencia) */}
+                      <div className="rounded-xl border border-white/[0.08] bg-[#0B1120]/90 p-4 space-y-4">
                         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] pb-2.5">
                           <span className="text-xs font-bold uppercase tracking-wider text-[#FACC15]">
-                            Datos y vigencias del vehículo
+                            Datos del vehículo y vigencias del conductor
                           </span>
                           <div className="flex flex-wrap items-center gap-2">
                             <span
-                              className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[10px] font-semibold ${headerSoatValidity.badgeClass}`}
+                              className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[10px] font-semibold ${
+                                headerSoatValidity.state === 'sin_fecha'
+                                  ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                                  : headerSoatValidity.badgeClass
+                              }`}
                             >
-                              SOAT: {headerSoatValidity.label}
+                              SOAT: {headerSoatValidity.state === 'vigente' ? '✅ Vigente' : headerSoatValidity.state === 'vencida' ? '⚠️ Vencido' : '⚠️ Sin fecha'}
                             </span>
                             <span
-                              className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[10px] font-semibold ${headerTecnoValidity.badgeClass}`}
+                              className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[10px] font-semibold ${
+                                headerTecnoValidity.state === 'sin_fecha'
+                                  ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                                  : headerTecnoValidity.badgeClass
+                              }`}
                             >
-                              Tecnomecánica: {headerTecnoValidity.label}
+                              Tecnomecánica: {headerTecnoValidity.state === 'vigente' ? '✅ Vigente' : headerTecnoValidity.state === 'vencida' ? '⚠️ Vencida' : '⚠️ Sin fecha'}
+                            </span>
+                            <span
+                              className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[10px] font-semibold ${
+                                headerLicenseValidity.state === 'sin_fecha'
+                                  ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                                  : headerLicenseValidity.badgeClass
+                              }`}
+                            >
+                              Licencia: {headerLicenseValidity.state === 'vigente' ? '✅ Vigente' : headerLicenseValidity.state === 'vencida' ? '⚠️ Vencida' : '⚠️ Sin fecha'}
                             </span>
                           </div>
                         </div>
 
-                        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
-                          {/* Placa */}
-                          <div className="flex flex-col gap-1">
+                        {/* Fila 1 (3 columnas): Placa, Marca, Modelo / Línea */}
+                        <div className="grid grid-cols-1 gap-3.5 md:grid-cols-3">
+                          <div className="flex flex-col gap-1.5">
                             <label className="text-[11px] font-semibold text-[#CBD5E1]">
                               Placa del vehículo
                             </label>
@@ -1890,8 +1815,7 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
                             />
                           </div>
 
-                          {/* Marca */}
-                          <div className="flex flex-col gap-1">
+                          <div className="flex flex-col gap-1.5">
                             <label className="text-[11px] font-semibold text-[#CBD5E1]">
                               Marca
                             </label>
@@ -1901,13 +1825,12 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
                               onChange={(e) =>
                                 handleVehicleHeaderChange(vehicle, 'marca', e.target.value)
                               }
-                              placeholder="Ej: Yamaha, Bajaj, Chevrolet"
+                              placeholder="Ej: Akt"
                               className="w-full rounded-lg border border-white/15 bg-[#151E32] px-3 py-2 text-xs text-white outline-none focus:border-[#FACC15]"
                             />
                           </div>
 
-                          {/* Modelo */}
-                          <div className="flex flex-col gap-1">
+                          <div className="flex flex-col gap-1.5">
                             <label className="text-[11px] font-semibold text-[#CBD5E1]">
                               Modelo / Línea
                             </label>
@@ -1917,83 +1840,127 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
                               onChange={(e) =>
                                 handleVehicleHeaderChange(vehicle, 'modelo', e.target.value)
                               }
-                              placeholder="Ej: NMAX 155, Pulsar 200"
+                              placeholder="Ej: Nkd 125"
                               className="w-full rounded-lg border border-white/15 bg-[#151E32] px-3 py-2 text-xs text-white outline-none focus:border-[#FACC15]"
                             />
                           </div>
+                        </div>
 
-                          {/* Color */}
-                          <div className="flex flex-col gap-1">
-                            <label className="text-[11px] font-semibold text-[#CBD5E1]">
-                              Color del vehículo
-                            </label>
+                        {/* Fila 2: Color a la izquierda + fila dedicada de 3 tarjetas de vigencia a la derecha */}
+                        <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-12 items-stretch">
+                          <div className="flex flex-col justify-between rounded-lg border border-white/10 bg-[#11192B]/70 p-3 lg:col-span-3">
+                            <div className="flex flex-col gap-1.5">
+                              <label className="text-[11px] font-semibold text-[#CBD5E1]">
+                                Color del vehículo
+                              </label>
+                              <p className="text-[10px] text-[#94A3B8]">
+                                Color principal registrado
+                              </p>
+                            </div>
                             <input
                               type="text"
                               value={currentHeader.color}
                               onChange={(e) =>
                                 handleVehicleHeaderChange(vehicle, 'color', e.target.value)
                               }
-                              placeholder="Ej: Negro, Blanco, Rojo"
-                              className="w-full rounded-lg border border-white/15 bg-[#151E32] px-3 py-2 text-xs text-white outline-none focus:border-[#FACC15]"
+                              placeholder="Ej: Negro"
+                              className="mt-2 w-full rounded-lg border border-white/15 bg-[#151E32] px-3 py-2 text-xs text-white outline-none focus:border-[#FACC15]"
                             />
                           </div>
 
-                          {/* Vencimiento SOAT (apilado verticalmente: título -> estado -> input) */}
-                          <div className="flex flex-col gap-1.5">
-                            <label className="text-[11px] font-semibold text-[#CBD5E1] leading-tight">
-                              Vencimiento SOAT
-                            </label>
-                            <span
-                              className={`inline-flex w-fit items-center rounded border px-2 py-0.5 text-[10px] font-semibold ${headerSoatValidity.badgeClass}`}
+                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 lg:col-span-9">
+                            {/* Tarjeta 1: Vencimiento SOAT */}
+                            <div
+                              className={`flex flex-col justify-between gap-2 rounded-lg border p-3 ${
+                                headerSoatValidity.state === 'vigente'
+                                  ? 'border-emerald-500/30 bg-emerald-500/[0.04]'
+                                  : headerSoatValidity.state === 'vencida'
+                                  ? 'border-red-500/35 bg-red-500/[0.05]'
+                                  : 'border-amber-500/25 bg-[#11192B]/70'
+                              }`}
                             >
-                              {headerSoatValidity.state === 'vigente'
-                                ? '✓ Vigente'
-                                : headerSoatValidity.state === 'vencida'
-                                ? '✗ Vencido'
-                                : 'Sin fecha registrada'}
-                            </span>
-                            <input
-                              type="date"
-                              aria-label="Vencimiento SOAT"
-                              value={currentHeader.soat_vencimiento}
-                              onChange={(e) =>
-                                handleVehicleHeaderChange(
-                                  vehicle,
-                                  'soat_vencimiento',
-                                  e.target.value
-                                )
-                              }
-                              className="w-full rounded-lg border border-white/15 bg-[#151E32] px-2.5 py-2 font-mono text-xs text-white outline-none focus:border-[#FACC15]"
-                            />
-                          </div>
+                              <div className="flex flex-col gap-1.5">
+                                <label className="text-[11px] font-semibold text-[#CBD5E1] leading-tight">
+                                  Vencimiento SOAT
+                                </label>
+                                {renderValidityBadge(headerSoatValidity, 'Vencido')}
+                              </div>
+                              <input
+                                type="date"
+                                aria-label="Vencimiento SOAT"
+                                value={currentHeader.soat_vencimiento}
+                                onChange={(e) =>
+                                  handleVehicleHeaderChange(
+                                    vehicle,
+                                    'soat_vencimiento',
+                                    e.target.value
+                                  )
+                                }
+                                className="w-full rounded-lg border border-white/15 bg-[#151E32] px-2.5 py-2 font-mono text-xs text-white outline-none focus:border-[#FACC15]"
+                              />
+                            </div>
 
-                          {/* Vencimiento Tecnomecánica (apilado verticalmente: título -> estado -> input) */}
-                          <div className="flex flex-col gap-1.5">
-                            <label className="text-[11px] font-semibold text-[#CBD5E1] leading-tight">
-                              Vencimiento Tecnomecánica
-                            </label>
-                            <span
-                              className={`inline-flex w-fit items-center rounded border px-2 py-0.5 text-[10px] font-semibold ${headerTecnoValidity.badgeClass}`}
+                            {/* Tarjeta 2: Vencimiento Tecnomecánica */}
+                            <div
+                              className={`flex flex-col justify-between gap-2 rounded-lg border p-3 ${
+                                headerTecnoValidity.state === 'vigente'
+                                  ? 'border-emerald-500/30 bg-emerald-500/[0.04]'
+                                  : headerTecnoValidity.state === 'vencida'
+                                  ? 'border-red-500/35 bg-red-500/[0.05]'
+                                  : 'border-amber-500/25 bg-[#11192B]/70'
+                              }`}
                             >
-                              {headerTecnoValidity.state === 'vigente'
-                                ? '✓ Vigente'
-                                : headerTecnoValidity.state === 'vencida'
-                                ? '✗ Vencido'
-                                : 'Sin fecha registrada'}
-                            </span>
-                            <input
-                              type="date"
-                              aria-label="Vencimiento Tecnomecánica"
-                              value={currentHeader.tecnomecanica_vencimiento}
-                              onChange={(e) =>
-                                handleVehicleHeaderChange(
-                                  vehicle,
-                                  'tecnomecanica_vencimiento',
-                                  e.target.value
-                                )
-                              }
-                              className="w-full rounded-lg border border-white/15 bg-[#151E32] px-2.5 py-2 font-mono text-xs text-white outline-none focus:border-[#FACC15]"
-                            />
+                              <div className="flex flex-col gap-1.5">
+                                <label className="text-[11px] font-semibold text-[#CBD5E1] leading-tight">
+                                  Vencimiento Tecnomecánica
+                                </label>
+                                {renderValidityBadge(headerTecnoValidity, 'Vencida')}
+                              </div>
+                              <input
+                                type="date"
+                                aria-label="Vencimiento Tecnomecánica"
+                                value={currentHeader.tecnomecanica_vencimiento}
+                                onChange={(e) =>
+                                  handleVehicleHeaderChange(
+                                    vehicle,
+                                    'tecnomecanica_vencimiento',
+                                    e.target.value
+                                  )
+                                }
+                                className="w-full rounded-lg border border-white/15 bg-[#151E32] px-2.5 py-2 font-mono text-xs text-white outline-none focus:border-[#FACC15]"
+                              />
+                            </div>
+
+                            {/* Tarjeta 3: Vigencia Licencia de Conducción */}
+                            <div
+                              className={`flex flex-col justify-between gap-2 rounded-lg border p-3 ${
+                                headerLicenseValidity.state === 'vigente'
+                                  ? 'border-emerald-500/30 bg-emerald-500/[0.04]'
+                                  : headerLicenseValidity.state === 'vencida'
+                                  ? 'border-red-500/35 bg-red-500/[0.05]'
+                                  : 'border-amber-500/25 bg-[#11192B]/70'
+                              }`}
+                            >
+                              <div className="flex flex-col gap-1.5">
+                                <label className="text-[11px] font-semibold text-[#CBD5E1] leading-tight">
+                                  Vigencia Licencia de Conducción
+                                </label>
+                                {renderValidityBadge(headerLicenseValidity, 'Vencida')}
+                              </div>
+                              <input
+                                type="date"
+                                aria-label="Vigencia Licencia de Conducción"
+                                value={currentHeader.licencia_vencimiento}
+                                onChange={(e) =>
+                                  handleVehicleHeaderChange(
+                                    vehicle,
+                                    'licencia_vencimiento',
+                                    e.target.value
+                                  )
+                                }
+                                className="w-full rounded-lg border border-white/15 bg-[#151E32] px-2.5 py-2 font-mono text-xs text-white outline-none focus:border-[#FACC15]"
+                              />
+                            </div>
                           </div>
                         </div>
 
@@ -2043,12 +2010,12 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
                               {savingHeaderVehicleId === vehicle.id ? (
                                 <>
                                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                  Guardando datos...
+                                  Guardando datos y vigencias...
                                 </>
                               ) : (
                                 <>
                                   <Save className="h-3.5 w-3.5" />
-                                  Guardar datos del vehículo
+                                  Guardar datos y vigencias
                                 </>
                               )}
                             </button>
