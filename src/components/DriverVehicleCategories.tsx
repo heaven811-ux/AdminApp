@@ -145,6 +145,7 @@ function extractRawRowSummary(row: Record<string, unknown>, index: number): {
   }
 
   const placaRaw =
+    row.active_plate ??
     row.placa ??
     row.vehiculo_placa ??
     row.placa_vehiculo ??
@@ -384,9 +385,11 @@ function extractPreloadedVehicleFields(
   ];
 
   const vehiclePlacaClean =
-    vehicle.placa && vehicle.placa !== 'Sin placa' ? vehicle.placa.trim() : '';
+    vehicle.placa && vehicle.placa.trim().toLowerCase() !== 'sin placa'
+      ? vehicle.placa.trim()
+      : '';
   const userPlacaClean =
-    user.vehiculo_placa && user.vehiculo_placa !== 'Sin placa'
+    user.vehiculo_placa && user.vehiculo_placa.trim().toLowerCase() !== 'sin placa'
       ? user.vehiculo_placa.trim()
       : '';
 

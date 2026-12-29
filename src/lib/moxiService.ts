@@ -2415,32 +2415,37 @@ export async function fetchAllUsers(): Promise<{
       .toUpperCase()
       .replace(/[^A-Z0-9]/g, '');
 
-  // STRICT ISOLATION BY EXACT USER ID:
-  // Only link vehiculos_documentos rows whose owner FK column strictly equals the user's exact ID.
-  // Never link by name, phone, plate, email, JSON substring, or single-row orphan fallback.
+  // Match vehiculos_documentos rows against ANY possible user identifier,
+  // email match (row.email === user.email), or normalized plate match (row.placa === user.active_plate).
   const DOC_OWNER_ID_COLS = [
     'usuario_id',
     'user_id',
+    'uid',
     'conductor_id',
-    'propietario_id',
     'owner_id',
     'driver_id',
+    'propietario_id',
     'id_usuario',
     'id_conductor',
     'dueno_id',
     'profile_id',
     'auth_id',
-    'uid',
   ];
 
   const USER_EXACT_ID_COLS = [
+    'uid',
     'id',
     'usuario_id',
     'user_id',
     'id_usuario',
     'auth_id',
-    'uid',
+    'uuid',
   ];
+
+  const isSafePrimaryIdMatch = (val: string): boolean => {
+    // Allow UUIDs or alphanumeric IDs; avoid matching short pure-numeric autoincrement PKs like "1"
+    return !/^\d{1,7}$/.test(val);
+  };
 
   interface DocIndexEntry {
     index: number;
@@ -2448,7 +2453,17 @@ export async function fetchAllUsers(): Promise<{
     filterColumn: string;
     filterValue: string;
     row: RawRow;
+    email: string;
+    plateKey: string;
   }
+
+  const normalizeEmailKey = (row: RawRow): string =>
+    asString(
+      row.email ?? row.correo ?? row.correo_electronico ?? row.user_email ?? row.mail,
+      ''
+    )
+      .trim()
+      .toLowerCase();
 
   const docEntries: DocIndexEntry[] = docRows.map((dRow, index) => {
     const ownerCol =
@@ -2465,27 +2480,47 @@ export async function fetchAllUsers(): Promise<{
       filterColumn: ownerCol,
       filterValue: filterVal,
       row: dRow,
+      email: normalizeEmailKey(dRow),
+      plateKey: normalizePlateKey(extractPlateText(dRow)),
     };
   });
 
   const docsByExactOwnerId = new Map<string, DocIndexEntry[]>();
+  const docsByEmail = new Map<string, DocIndexEntry[]>();
+  const docsByPlate = new Map<string, DocIndexEntry[]>();
+
+  const pushToMap = (
+    map: Map<string, DocIndexEntry[]>,
+    key: string,
+    entry: DocIndexEntry
+  ) => {
+    if (!key) return;
+    const list = map.get(key) || [];
+    if (!list.some((item) => item.index === entry.index)) {
+      list.push(entry);
+      map.set(key, list);
+    }
+  };
+
   for (const entry of docEntries) {
     const dRow = entry.row;
-    const ownerValues = new Set<string>();
     DOC_OWNER_ID_COLS.forEach((col) => {
       const rawVal = dRow[col];
       if (rawVal !== undefined && rawVal !== null) {
         const v = String(rawVal).trim().toLowerCase();
-        if (v) ownerValues.add(v);
+        if (v) pushToMap(docsByExactOwnerId, v, entry);
       }
     });
-    ownerValues.forEach((ownerId) => {
-      const list = docsByExactOwnerId.get(ownerId) || [];
-      if (!list.some((item) => item.index === entry.index)) {
-        list.push(entry);
-        docsByExactOwnerId.set(ownerId, list);
-      }
-    });
+    const rawDocId = asString(dRow.id, '').trim().toLowerCase();
+    if (rawDocId && isSafePrimaryIdMatch(rawDocId)) {
+      pushToMap(docsByExactOwnerId, rawDocId, entry);
+    }
+    if (entry.email) {
+      pushToMap(docsByEmail, entry.email, entry);
+    }
+    if (entry.plateKey && entry.plateKey !== 'SINPLACA') {
+      pushToMap(docsByPlate, entry.plateKey, entry);
+    }
   }
 
   vehicleDocRefMap.clear();
@@ -2504,6 +2539,7 @@ export async function fetchAllUsers(): Promise<{
   const matchedEntriesByUserId = new Map<string, DocIndexEntry[]>();
   const matchedDocIndices = new Set<number>();
 
+  // Pass 1: Match by any exact user ID / UID column
   userRows.forEach((row, idx) => {
     const user = users[idx];
     const exactIds = new Set<string>();
@@ -2533,10 +2569,42 @@ export async function fetchAllUsers(): Promise<{
     }
   });
 
+  // Pass 2: Link remaining unmatched rows by email (row.email === user.email)
+  // or by normalized plate (row.placa === user.active_plate / vehiculo_placa)
+  userRows.forEach((row, idx) => {
+    const user = users[idx];
+    const hits = matchedEntriesByUserId.get(user.id) || [];
+    const userEmail = (user.email || normalizeEmailKey(row)).trim().toLowerCase();
+    const userPlateKey = normalizePlateKey(
+      row.active_plate ?? row.placa ?? user.vehiculo_placa
+    );
+
+    const addUniqueUnclaimed = (candidates: DocIndexEntry[]) => {
+      for (const entry of candidates) {
+        if (matchedDocIndices.has(entry.index)) continue;
+        if (!hits.some((h) => h.index === entry.index)) {
+          hits.push(entry);
+          matchedDocIndices.add(entry.index);
+        }
+      }
+    };
+
+    if (userEmail) {
+      addUniqueUnclaimed(docsByEmail.get(userEmail) || []);
+    }
+    if (userPlateKey && userPlateKey !== 'SINPLACA') {
+      addUniqueUnclaimed(docsByPlate.get(userPlateKey) || []);
+    }
+
+    if (hits.length > 0) {
+      matchedEntriesByUserId.set(user.id, hits);
+    }
+  });
+
   const unmatchedDocs = docEntries.filter((e) => !matchedDocIndices.has(e.index));
   if (unmatchedDocs.length > 0) {
     console.info(
-      `[Moxi KYC Isolation] ${unmatchedDocs.length} fila(s) en ${VEHICLE_DOCS_TABLE} ignoradas por no coincidir exactamente con ningún usuario_id / user_id.`
+      `[Moxi KYC Linking] ${unmatchedDocs.length} fila(s) en ${VEHICLE_DOCS_TABLE} sin coincidencia por ID, correo ni placa.`
     );
   }
 
@@ -2803,34 +2871,51 @@ export async function fetchAllUsers(): Promise<{
         user.motivo_rechazo =
           docNormalized.motivo_rechazo ?? user.motivo_rechazo;
       }
-    } else if (user.rol === 'pasajero') {
-      // Strictly strip any stray vehicle metadata on a passenger with no vehiculos_documentos rows
-      user.vehiculo_placa = 'Sin placa';
-      user.vehiculo_marca = '';
-      user.vehiculo_modelo = '';
-      user.vehiculo_color = '';
-      user.vehiculo_tipo = '';
-      user.vehiculo_anio = '';
-      user.placa_url = null;
-      user.tarjeta_propiedad_url = null;
-      user.soat_url = null;
-      user.soat_vencimiento = null;
-      user.tecnomecanica_vencimiento = null;
-      user.vehiculo_url = null;
-      user.licencia_url = null;
-      user.licencia_reverso_url = null;
-    } else if (user.vehiculo_placa && user.vehiculo_placa !== 'Sin placa') {
-      platesSet.add(user.vehiculo_placa);
+    }
+
+    const hasUserVehicleFields = Boolean(
+      (user.vehiculo_placa && user.vehiculo_placa.trim() !== '' && user.vehiculo_placa.toLowerCase() !== 'sin placa') ||
+        (user.vehiculo_marca && user.vehiculo_marca.trim() !== '') ||
+        (user.vehiculo_modelo && user.vehiculo_modelo.trim() !== '') ||
+        (user.vehiculo_color && user.vehiculo_color.trim() !== '') ||
+        Boolean(user.soat_vencimiento) ||
+        Boolean(user.tecnomecanica_vencimiento)
+    );
+
+    if (matchedEntries.length === 0) {
+      if (user.rol === 'pasajero' && !hasUserVehicleFields) {
+        // Strictly strip any stray vehicle metadata on a passenger with no vehicle data in either table
+        user.vehiculo_placa = 'Sin placa';
+        user.vehiculo_marca = '';
+        user.vehiculo_modelo = '';
+        user.vehiculo_color = '';
+        user.vehiculo_tipo = '';
+        user.vehiculo_anio = '';
+        user.placa_url = null;
+        user.tarjeta_propiedad_url = null;
+        user.soat_url = null;
+        user.soat_vencimiento = null;
+        user.tecnomecanica_vencimiento = null;
+        user.vehiculo_url = null;
+        user.licencia_url = null;
+        user.licencia_reverso_url = null;
+      } else if (
+        user.vehiculo_placa &&
+        user.vehiculo_placa.toLowerCase() !== 'sin placa'
+      ) {
+        platesSet.add(user.vehiculo_placa);
+      }
     }
 
     if (
       matchedEntries.length === 0 &&
-      user.rol !== 'pasajero' &&
-      (user.vehiculo_placa !== 'Sin placa' ||
-        Boolean(user.placa_url) ||
-        Boolean(user.tarjeta_propiedad_url) ||
-        Boolean(user.soat_url) ||
-        Boolean(user.vehiculo_url))
+      (hasUserVehicleFields ||
+        (user.rol !== 'pasajero' &&
+          (user.vehiculo_placa !== 'Sin placa' ||
+            Boolean(user.placa_url) ||
+            Boolean(user.tarjeta_propiedad_url) ||
+            Boolean(user.soat_url) ||
+            Boolean(user.vehiculo_url))))
     ) {
       const fallbackCat = detectVehicleCategoryFromRow(row, user.vehiculo_placa, [
         user.placa_url,
@@ -4143,14 +4228,20 @@ export async function updateIndividualDocumentStatus(
 }> {
   const cleanReason = (reason || '').trim();
   const ref = userRefMap.get(user.id);
-  const idCol = ref?.idColumn || user.id_column || 'id';
-  const idVal = ref?.idValue || user.id;
+  const { filterCol: idCol, filterVal: idVal } = resolveUsuarioFilter(
+    user.id,
+    ref,
+    user
+  );
   const rawUsuario = ref?.rawRow || user.raw_usuario || {};
   const allDocRefs = vehicleDocRefMap.get(user.id) || [];
   // Scope strictly to the target vehicle row when approving/denying a document inside Moto, Carro, or Taxi
   const scopedDocRefs = photo.vehicleRowId
     ? allDocRefs.filter((r) => r.rowId === photo.vehicleRowId)
     : allDocRefs;
+
+  const isPlateApproval =
+    status === 'aprobado' && photo.slotKey === 'placa';
 
   const statusCols = getSlotStatusAliases(photo.slotKey, photo.fieldKey);
   const reasonCols = getSlotReasonAliases(photo.slotKey, photo.fieldKey);
@@ -4224,30 +4315,84 @@ export async function updateIndividualDocumentStatus(
   };
 
   for (const docRef of scopedDocRefs) {
-    const patch = tryBuildPatchForRow(docRef.rawRow);
+    const patch: RawRow = {
+      ...tryBuildPatchForRow(docRef.rawRow),
+      ...(isPlateApproval
+        ? {
+            account_status: 'APROBADO',
+            estado_verificacion: 'VERIFICADO',
+            rejection_reason: '',
+            documentos_rechazados: [],
+          }
+        : {}),
+    };
     const rowIdCol =
       docRef.rawRow.id !== undefined && docRef.rawRow.id !== null
         ? 'id'
         : docRef.filterColumn;
     const rowIdVal =
       rowIdCol === 'id' ? String(docRef.rawRow.id) : docRef.filterValue;
-    await applyPatchToRow(
-      VEHICLE_DOCS_TABLE,
-      rowIdCol,
-      rowIdVal,
-      docRef.rawRow,
-      patch
-    );
-  }
-
-  // Only update usuarios table if not scoped to a single specific vehicle row
-  if (!photo.vehicleRowId) {
-    const userPatch = tryBuildPatchForRow(rawUsuario);
-    await applyPatchToRow(USERS_TABLE, idCol, idVal, rawUsuario, userPatch);
+    if (isPlateApproval) {
+      const res = await applyResilientRowUpdate(
+        VEHICLE_DOCS_TABLE,
+        rowIdCol,
+        rowIdVal,
+        patch,
+        `Aprobación de foto de placa en ${VEHICLE_DOCS_TABLE}`
+      );
+      if (res.ok) {
+        Object.assign(docRef.rawRow, res.appliedPatch);
+        if (!updatedTables.includes(VEHICLE_DOCS_TABLE)) {
+          updatedTables.push(VEHICLE_DOCS_TABLE);
+        }
+        persistedPerPhoto = true;
+      }
+    } else {
+      await applyPatchToRow(
+        VEHICLE_DOCS_TABLE,
+        rowIdCol,
+        rowIdVal,
+        docRef.rawRow,
+        patch
+      );
+    }
   }
 
   let nextEstadoVerificacion = user.estado_verificacion;
   let nextMotivo = user.motivo_rechazo;
+
+  // When approving the live plate photo, also update usuarios immediately so the mobile app clears 'FOTO EN REVISIÓN'
+  if (isPlateApproval) {
+    const plateUserPatch: RawRow = {
+      ...tryBuildPatchForRow(rawUsuario),
+      ...buildFullApprovalPhotoPatch(rawUsuario),
+      account_status: 'APROBADO',
+      estado_verificacion: 'VERIFICADO',
+      es_conductor: true,
+      rejection_reason: '',
+      documentos_rechazados: [],
+    };
+    const res = await applyResilientRowUpdate(
+      USERS_TABLE,
+      idCol,
+      idVal,
+      plateUserPatch,
+      `Aprobación de conductor por foto de placa en ${USERS_TABLE}`
+    );
+    if (res.ok) {
+      Object.assign(rawUsuario, res.appliedPatch);
+      if (ref?.rawRow && ref.rawRow !== rawUsuario) {
+        Object.assign(ref.rawRow, res.appliedPatch);
+      }
+      if (!updatedTables.includes(USERS_TABLE)) updatedTables.push(USERS_TABLE);
+      persistedPerPhoto = true;
+    }
+    nextEstadoVerificacion = 'aprobado';
+    nextMotivo = '';
+  } else if (!photo.vehicleRowId) {
+    const userPatch = tryBuildPatchForRow(rawUsuario);
+    await applyPatchToRow(USERS_TABLE, idCol, idVal, rawUsuario, userPatch);
+  }
 
   if (!persistedPerPhoto && status === 'rechazado') {
     const note = cleanReason
@@ -4339,7 +4484,8 @@ export async function updateIndividualDocumentStatus(
     const nextVehicleStatus: VerificationStatus =
       status === 'rechazado'
         ? 'rechazado'
-        : nextDocs.length > 0 && nextDocs.every((d) => d.estado === 'aprobado')
+        : isPlateApproval ||
+          (nextDocs.length > 0 && nextDocs.every((d) => d.estado === 'aprobado'))
         ? 'aprobado'
         : vehicle.estado_verificacion;
     return {
@@ -4350,7 +4496,7 @@ export async function updateIndividualDocumentStatus(
         status === 'rechazado'
           ? `${photo.label}: ${cleanReason || 'Foto rechazada'}`
           : nextVehicleStatus === 'aprobado'
-          ? null
+          ? ''
           : vehicle.motivo_rechazo,
     };
   });
@@ -4363,8 +4509,12 @@ export async function updateIndividualDocumentStatus(
       vehiculos_registrados: updatedVehicles,
       estado_verificacion: nextEstadoVerificacion,
       motivo_rechazo: nextMotivo,
+      ...(isPlateApproval && user.rol === 'pasajero'
+        ? { rol: 'conductor' as MoxiUser['rol'] }
+        : {}),
       raw_usuario: { ...rawUsuario },
       raw_vehiculo_doc: allDocRefs[0]?.rawRow ? { ...allDocRefs[0].rawRow } : user.raw_vehiculo_doc,
+      raw_vehiculo_docs: allDocRefs.map((d) => ({ ...d.rawRow })),
     },
   };
 }
@@ -4708,7 +4858,12 @@ function resolveUsuarioFilter(
 async function fetchVehicleDocRowsForUser(
   userId: string,
   preferredFk?: string | null,
-  uidValue?: string | null
+  uidValue?: string | null,
+  extraMatch?: {
+    allUserIds?: string[];
+    email?: string | null;
+    plate?: string | null;
+  }
 ): Promise<Array<{ rowId: string; filterColumn: string; filterValue: string; rawRow: RawRow }>> {
   const supabase = getSupabaseClient();
   const fkCandidates = Array.from(
@@ -4716,23 +4871,51 @@ async function fetchVehicleDocRowsForUser(
       [
         preferredFk,
         'usuario_id',
-        'uid',
         'user_id',
+        'uid',
         'conductor_id',
         'owner_id',
-        'propietario_id',
         'driver_id',
+        'propietario_id',
+        'id_usuario',
+        'id_conductor',
+        'auth_id',
       ].filter((c): c is string => Boolean(c))
     )
   );
   const matchValues = Array.from(
     new Set(
-      [uidValue, userId]
+      [uidValue, userId, ...(extraMatch?.allUserIds || [])]
         .map((v) => String(v ?? '').trim())
         .filter(Boolean)
     )
   );
+  const matchValuesLower = new Set(matchValues.map((v) => v.toLowerCase()));
+  const targetEmail = String(extraMatch?.email ?? '').trim().toLowerCase();
+  const normalizePlate = (val: unknown): string =>
+    asString(val, '')
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '');
+  const targetPlateKey = normalizePlate(extraMatch?.plate);
+  const hasValidPlate = Boolean(targetPlateKey && targetPlateKey !== 'SINPLACA');
 
+  const collected = new Map<
+    string,
+    { rowId: string; filterColumn: string; filterValue: string; rawRow: RawRow }
+  >();
+  const addRow = (rawRow: RawRow, idx: number, filterCol: string, filterVal: string) => {
+    const rowId = getVehicleRowUniqueId(rawRow, idx);
+    if (!collected.has(rowId)) {
+      collected.set(rowId, {
+        rowId,
+        filterColumn: filterCol,
+        filterValue: filterVal,
+        rawRow,
+      });
+    }
+  };
+
+  // 1. Direct query against all owner ID columns
   for (const fkCol of fkCandidates) {
     for (const targetVal of matchValues) {
       try {
@@ -4747,21 +4930,94 @@ async function fetchVehicleDocRowsForUser(
           continue;
         }
         const rows = Array.isArray(data) ? (data as RawRow[]) : [];
-        const matched = rows
-          .filter((r) => String(r[fkCol] ?? '').trim() === targetVal)
-          .map((rawRow, idx) => ({
-            rowId: getVehicleRowUniqueId(rawRow, idx),
-            filterColumn: fkCol,
-            filterValue: targetVal,
-            rawRow,
-          }));
-        if (matched.length > 0) return matched;
+        rows.forEach((rawRow, idx) => {
+          if (String(rawRow[fkCol] ?? '').trim().toLowerCase() === targetVal.toLowerCase()) {
+            addRow(rawRow, idx, fkCol, targetVal);
+          }
+        });
       } catch {
         continue;
       }
     }
   }
-  return [];
+  if (collected.size > 0) return Array.from(collected.values());
+
+  // 2. Email match (row.email === user.email)
+  if (targetEmail) {
+    const emailCols = ['email', 'correo', 'correo_electronico', 'user_email'];
+    for (const eCol of emailCols) {
+      try {
+        const { data, error } = await withTimeout(
+          supabase.from(VEHICLE_DOCS_TABLE).select('*').ilike(eCol, targetEmail),
+          8000,
+          `Lectura por correo de ${VEHICLE_DOCS_TABLE}`
+        );
+        if (error) {
+          if (isTableNotFoundError(error)) return [];
+          if (isMissingColumnError(error)) continue;
+          continue;
+        }
+        const rows = Array.isArray(data) ? (data as RawRow[]) : [];
+        rows.forEach((rawRow, idx) => {
+          if (String(rawRow[eCol] ?? '').trim().toLowerCase() === targetEmail) {
+            addRow(rawRow, idx, eCol, targetEmail);
+          }
+        });
+        if (collected.size > 0) return Array.from(collected.values());
+      } catch {
+        continue;
+      }
+    }
+  }
+
+  // 3. Fallback full-scan match for case/dash-insensitive plate (TUL-63E vs TUL63E) or any ID/email mismatch
+  try {
+    const { data, error } = await withTimeout(
+      supabase.from(VEHICLE_DOCS_TABLE).select('*').limit(500),
+      8000,
+      `Vinculación amplia de ${VEHICLE_DOCS_TABLE}`
+    );
+    if (!error && Array.isArray(data)) {
+      const rows = data as RawRow[];
+      rows.forEach((rawRow, idx) => {
+        for (const fkCol of fkCandidates) {
+          const val = String(rawRow[fkCol] ?? '').trim();
+          if (val && matchValuesLower.has(val.toLowerCase())) {
+            addRow(rawRow, idx, fkCol, val);
+            return;
+          }
+        }
+        const rawDocId = String(rawRow.id ?? '').trim();
+        if (rawDocId && !/^\d{1,7}$/.test(rawDocId) && matchValuesLower.has(rawDocId.toLowerCase())) {
+          addRow(rawRow, idx, 'id', rawDocId);
+          return;
+        }
+        if (targetEmail) {
+          const docEmail = asString(
+            rawRow.email ?? rawRow.correo ?? rawRow.correo_electronico ?? rawRow.user_email,
+            ''
+          )
+            .trim()
+            .toLowerCase();
+          if (docEmail && docEmail === targetEmail) {
+            addRow(rawRow, idx, 'email', docEmail);
+            return;
+          }
+        }
+        if (hasValidPlate) {
+          const docPlateKey = normalizePlate(extractPlateText(rawRow));
+          if (docPlateKey && docPlateKey === targetPlateKey) {
+            addRow(rawRow, idx, 'placa', extractPlateText(rawRow));
+            return;
+          }
+        }
+      });
+    }
+  } catch {
+    // Ignore transient scan error
+  }
+
+  return Array.from(collected.values());
 }
 
 export async function fetchFreshUserVehicleData(
@@ -4802,10 +5058,34 @@ export async function fetchFreshUserVehicleData(
     // Keep cached usuarios row on transient failure
   }
 
+  const allUserIds = [
+    user.id,
+    userUid,
+    asString(freshUsuario.uid, ''),
+    asString(freshUsuario.id, ''),
+    asString(freshUsuario.usuario_id, ''),
+    asString(freshUsuario.user_id, ''),
+    asString(freshUsuario.auth_id, ''),
+    asString(freshUsuario.uuid, ''),
+  ].filter(Boolean);
+  const userEmail =
+    asString(
+      freshUsuario.email ?? freshUsuario.correo ?? freshUsuario.correo_electronico,
+      ''
+    ).trim() ||
+    user.email ||
+    '';
+  const userPlate =
+    extractPlateText(freshUsuario) ||
+    (user.vehiculo_placa && user.vehiculo_placa.toLowerCase() !== 'sin placa'
+      ? user.vehiculo_placa
+      : '');
+
   const freshDocRefs = await fetchVehicleDocRowsForUser(
     user.id,
     user.vehiculo_doc_filter_column,
-    userUid
+    userUid,
+    { allUserIds, email: userEmail, plate: userPlate }
   );
   if (freshDocRefs.length > 0) {
     vehicleDocRefMap.set(user.id, freshDocRefs);
@@ -4986,6 +5266,15 @@ export async function fetchFreshUserVehicleData(
         user.licencia_vencimiento ||
         null,
       has_vehiculo_doc: effectiveDocRefs.length > 0 || user.has_vehiculo_doc,
+      ...(effectiveDocRefs.length > 0
+        ? {
+            vehiculo_doc_filter_column: effectiveDocRefs[0].filterColumn,
+            vehiculo_doc_filter_value: effectiveDocRefs[0].filterValue,
+            ...(user.rol === 'pasajero'
+              ? { rol: 'conductor' as MoxiUser['rol'] }
+              : {}),
+          }
+        : {}),
       raw_usuario: freshUsuario,
       raw_vehiculo_doc: effectiveDocRefs[0]?.rawRow || user.raw_vehiculo_doc || null,
       raw_vehiculo_docs: effectiveDocRefs.map((d) => d.rawRow),
@@ -5079,10 +5368,29 @@ export async function updateVehicleHeaderDetails(
 
   // If cache has no rows for this user, verify directly in Supabase before inserting
   if (allDocRefs.length === 0) {
+    const allUserIds = [
+      user.id,
+      userUid,
+      asString(rawUsuario.uid, ''),
+      asString(rawUsuario.id, ''),
+      asString(rawUsuario.usuario_id, ''),
+      asString(rawUsuario.user_id, ''),
+      asString(rawUsuario.auth_id, ''),
+      asString(rawUsuario.uuid, ''),
+    ].filter(Boolean);
     const liveDocRefs = await fetchVehicleDocRowsForUser(
       user.id,
       user.vehiculo_doc_filter_column,
-      userUid
+      userUid,
+      {
+        allUserIds,
+        email:
+          asString(
+            rawUsuario.email ?? rawUsuario.correo ?? rawUsuario.correo_electronico,
+            ''
+          ).trim() || user.email,
+        plate: cleanPlaca || extractPlateText(rawUsuario) || user.vehiculo_placa,
+      }
     );
     if (liveDocRefs.length > 0) {
       allDocRefs = liveDocRefs;
@@ -5712,6 +6020,9 @@ export async function setUserVerificationStatus(
             options.user.has_vehiculo_doc ||
             (options.user.vehiculos_registrados &&
               options.user.vehiculos_registrados.length > 0) ||
+            (options.user.vehiculo_placa &&
+              options.user.vehiculo_placa.trim().toLowerCase() !== 'sin placa') ||
+            Boolean(extractPlateText(rawRow)) ||
             isTruthyFlag(rawRow.es_conductor)
         )
       : false);
