@@ -3473,16 +3473,22 @@ async function applyResilientRowUpdate(
   const supabase = getSupabaseClient();
   const maxAttempts = Math.min(Object.keys(working).length + 2, 16);
 
+  const effectiveCol = table === USERS_TABLE ? 'uid' : filterCol;
+  const effectiveVal = filterVal;
+
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (Object.keys(working).length === 0) {
       return { ok: false, appliedPatch: {} };
     }
-    const { error } = await withTimeout(
-      supabase.from(table).update(working).eq(filterCol, filterVal),
+    const { data, error } = await withTimeout(
+      supabase.from(table).update(working).eq(effectiveCol, effectiveVal).select(),
       10000,
       label
     );
     if (!error) {
+      if (table === USERS_TABLE && Array.isArray(data) && data.length === 0) {
+        throw new Error(`Error en Supabase: No se encontró ningún usuario con uid = '${effectiveVal}' (0 filas actualizadas).`);
+      }
       return { ok: true, appliedPatch: working };
     }
     if (isTableNotFoundError(error)) {
@@ -3515,8 +3521,10 @@ async function applySafeRowUpdate(
 
   if (Object.keys(patchToSend).length === 0) return false;
 
-  const { error } = await withTimeout(
-    supabase.from(table).update(patchToSend).eq(filterCol, filterVal),
+  const effectiveCol = table === USERS_TABLE ? 'uid' : filterCol;
+
+  const { data, error } = await withTimeout(
+    supabase.from(table).update(patchToSend).eq(effectiveCol, filterVal).select(),
     10000,
     label
   );
@@ -3524,6 +3532,9 @@ async function applySafeRowUpdate(
   if (error) {
     if (isTableNotFoundError(error)) return false;
     throw new Error(formatPostgrestError(table, error));
+  }
+  if (table === USERS_TABLE && Array.isArray(data) && data.length === 0) {
+    throw new Error(`Error en Supabase: No se encontró ningún usuario con uid = '${filterVal}' (0 filas actualizadas).`);
   }
   return true;
 }
