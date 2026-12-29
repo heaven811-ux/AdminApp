@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   Bike,
@@ -27,7 +27,9 @@ import {
 } from 'lucide-react';
 import {
   deleteUserCompletely,
+  extractKycStoragePath,
   isProtectedSuperAdminAccount,
+  resolveKycPhotoUrl,
   saveUserAndDocsChanges,
   sendMoxiNotification,
   setUserVerificationStatus,
@@ -171,10 +173,33 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
   }, [drivers, statusFilter, searchQuery]);
 
   const selectedDriver = useMemo(() => {
-    if (filteredDrivers.length === 0) return null;
-    const found = filteredDrivers.find((d) => d.id === selectedDriverId);
-    return found || filteredDrivers[0];
+    if (!selectedDriverId) return null;
+    return filteredDrivers.find((d) => d.id === selectedDriverId) || null;
   }, [filteredDrivers, selectedDriverId]);
+
+  const [resolvedHeaderAvatar, setResolvedHeaderAvatar] = useState<string | null>(null);
+  const rawHeaderAvatar = selectedDriver?.avatar_url || selectedDriver?.selfie_url || '';
+
+  useEffect(() => {
+    let active = true;
+    if (!selectedDriver || !rawHeaderAvatar) {
+      setResolvedHeaderAvatar(null);
+      return;
+    }
+    if (!extractKycStoragePath(rawHeaderAvatar) || /^data:image\//i.test(rawHeaderAvatar)) {
+      setResolvedHeaderAvatar(rawHeaderAvatar);
+      return;
+    }
+    setResolvedHeaderAvatar(rawHeaderAvatar);
+    void resolveKycPhotoUrl(rawHeaderAvatar).then((res) => {
+      if (active && res.url) {
+        setResolvedHeaderAvatar(res.url);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [selectedDriver?.id, rawHeaderAvatar]);
 
   const uploadedPhotosCount = useMemo(() => {
     if (!selectedDriver) return 0;
@@ -207,7 +232,15 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
       const { patch, updatedTables } = await setUserVerificationStatus(
         selectedDriver.id,
         nextStatus,
-        { reason, user: selectedDriver }
+        {
+          reason,
+          user: selectedDriver,
+          enableDriver:
+            isDriverTab &&
+            (nextStatus === 'aprobado' || nextStatus === 'pendiente_con_permiso')
+              ? true
+              : undefined,
+        }
       );
       onDriverUpdated(selectedDriver.id, patch);
       setPhotoStatusResetKey((k) => k + 1);
@@ -272,7 +305,14 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
       const { patch, updatedTables } = await setUserVerificationStatus(
         driver.id,
         nextStatus,
-        { user: driver }
+        {
+          user: driver,
+          enableDriver:
+            isDriverTab &&
+            (nextStatus === 'aprobado' || nextStatus === 'pendiente_con_permiso')
+              ? true
+              : undefined,
+        }
       );
       onDriverUpdated(driver.id, patch);
       setPhotoStatusResetKey((k) => k + 1);
@@ -871,9 +911,10 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
               <div className="space-y-5 border-b border-white/10 pb-5">
                 <div className="flex flex-wrap items-start justify-between gap-4">
                   <div className="flex items-start gap-4 min-w-0">
-                    {(selectedDriver.avatar_url || selectedDriver.selfie_url) && (
+                    {(resolvedHeaderAvatar || selectedDriver.avatar_url || selectedDriver.selfie_url) && (
                       <img
                         src={
+                          resolvedHeaderAvatar ||
                           selectedDriver.avatar_url ||
                           selectedDriver.selfie_url ||
                           ''

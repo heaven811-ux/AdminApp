@@ -636,6 +636,7 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
   >({});
   const [uploadingPlatePhoto, setUploadingPlatePhoto] = useState(false);
   const plateFileInputRef = useRef<HTMLInputElement | null>(null);
+  const signedCandidatesRef = useRef<Record<string, string>>({});
 
   // All storage files inside kyc-documentos/{userId}/ (including /moto, /carro, /taxi)
   const [allStorageFiles, setAllStorageFiles] = useState<ExtraStorageFile[]>([]);
@@ -644,8 +645,10 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
   const [extraZoom, setExtraZoom] = useState(1);
   const [extraRotation, setExtraRotation] = useState(0);
 
-  // Reset transient state when switching user
+  // Reset transient state strictly when switching user
   useEffect(() => {
+    signedCandidatesRef.current = {};
+    setResolvedUrls({});
     setLightboxIndex(null);
     setLightboxRejectOpen(false);
     setLightboxReason('');
@@ -657,12 +660,15 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
     setPhotoStatuses({});
     setRetriedIds({});
     setBrokenImages({});
-    setLicenseExpiryInput(user.licencia_vencimiento || '');
     setStorageKycFiles({});
     setAllStorageFiles([]);
     setExtraLightboxFile(null);
     setExtraZoom(1);
     setExtraRotation(0);
+  }, [user.id]);
+
+  useEffect(() => {
+    setLicenseExpiryInput(user.licencia_vencimiento || '');
   }, [user.id, user.licencia_vencimiento]);
 
   // Clear local per-photo status overrides when the user undergoes a global status update (e.g. Aprobado completo)
@@ -766,20 +772,23 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
     }
   };
 
-  // Sign any internal kyc-documentos storage paths automatically when opening expediente
+  // Sign any internal kyc-documentos storage paths automatically when opening expediente (guarded against re-signing loops)
   useEffect(() => {
     let active = true;
     const toSign = rawCards.filter((card) => {
       const candidate = card.rawPath || card.url || '';
       if (!candidate) return false;
       if (/^data:image\//i.test(candidate)) return false;
-      return Boolean(extractKycStoragePath(candidate));
+      if (!extractKycStoragePath(candidate)) return false;
+      return signedCandidatesRef.current[card.id] !== candidate;
     });
 
     if (toSign.length === 0) return;
 
     const pendingFlags: Record<string, boolean> = {};
     toSign.forEach((c) => {
+      const candidate = c.rawPath || c.url || '';
+      signedCandidatesRef.current[c.id] = candidate;
       pendingFlags[c.id] = true;
     });
     setSigningIds((prev) => ({ ...prev, ...pendingFlags }));
@@ -790,10 +799,14 @@ export const UserDocumentsGallery: React.FC<UserDocumentsGalleryProps> = ({
         const res = await resolveKycPhotoUrl(candidate);
         if (!active) return;
         if (res.url) {
-          setResolvedUrls((prev) => ({ ...prev, [card.id]: res.url }));
+          setResolvedUrls((prev) =>
+            prev[card.id] === res.url ? prev : { ...prev, [card.id]: res.url }
+          );
           setBrokenImages((prev) => {
+            const bk = `${user.id}-${card.id}`;
+            if (!prev[bk]) return prev;
             const next = { ...prev };
-            delete next[`${user.id}-${card.id}`];
+            delete next[bk];
             return next;
           });
         }

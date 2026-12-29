@@ -524,6 +524,10 @@ function buildFiveCardsForVehicle(
   ];
 }
 
+const EMPTY_CATEGORY_STORAGE: Partial<
+  Record<KycDocumentSlotKey, ResolvedCanonicalKycFile>
+> = {};
+
 export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = ({
   user,
   mode = 'conductor',
@@ -608,9 +612,11 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
   const [rotation, setRotation] = useState(0);
 
   const fileInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  const signedCandidatesRef = useRef<Record<string, string>>({});
 
   // Reset transient UI state strictly when switching user
   useEffect(() => {
+    signedCandidatesRef.current = {};
     setActiveModality(getDefaultModality());
     setResolvedUrls({});
     setBrokenImages({});
@@ -694,7 +700,20 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
       setCategoryStorageFiles(nextMap);
     });
 
-    // Also resolve driver's canonical license (`driver_license.jpg`) & loose unassigned root files
+    return () => {
+      active = false;
+    };
+  }, [
+    user.id,
+    groupedByCategory.moto.length,
+    groupedByCategory.carro.length,
+    groupedByCategory.taxi.length,
+  ]);
+
+  // Also resolve driver's canonical license (`driver_license.jpg`) & loose unassigned root files strictly per selected user
+  useEffect(() => {
+    let active = true;
+
     void resolveUserStorageKycFiles(user).then((found) => {
       if (!active) return;
       if (found.licencia_frente) {
@@ -710,7 +729,8 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
     return () => {
       active = false;
     };
-  }, [user.id, groupedByCategory.moto.length, groupedByCategory.carro.length, groupedByCategory.taxi.length]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user.id]);
 
   // Show unassigned root files alert ONLY when there are loose files in `{userId}/` AND no real vehicle row in `vehiculos_documentos` claims them
   const showUnassignedRootBanner =
@@ -752,9 +772,13 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
   const activeVehicleCategory: VehicleCategory | null =
     activeModality === 'pasajero' ? null : activeModality;
 
-  const activeCategoryStorage = activeVehicleCategory
-    ? categoryStorageFiles[activeVehicleCategory] || {}
-    : {};
+  const activeCategoryStorage = useMemo(
+    () =>
+      activeVehicleCategory
+        ? categoryStorageFiles[activeVehicleCategory] ?? EMPTY_CATEGORY_STORAGE
+        : EMPTY_CATEGORY_STORAGE,
+    [activeVehicleCategory, categoryStorageFiles]
+  );
   const hasCategoryStorageFiles = Object.keys(activeCategoryStorage).length > 0;
 
   const activeVehicles = useMemo(() => {
@@ -801,7 +825,7 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
     ? VEHICLE_TABS.find((t) => t.id === activeVehicleCategory) || VEHICLE_TABS[0]
     : null;
 
-  // Auto-sign internal kyc-documentos paths for all cards in active vehicle tab
+  // Auto-sign internal kyc-documentos paths for all cards in active vehicle tab (guarded against re-signing loops)
   useEffect(() => {
     const cardsToSign = activeVehicles
       .flatMap((v) =>
@@ -815,7 +839,8 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
       .filter((c) => {
         const candidate = c.rawPath || c.url || '';
         if (!candidate || /^data:image\//i.test(candidate)) return false;
-        return Boolean(extractKycStoragePath(candidate));
+        if (!extractKycStoragePath(candidate)) return false;
+        return signedCandidatesRef.current[c.id] !== candidate;
       });
 
     if (cardsToSign.length === 0) return;
@@ -823,6 +848,8 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
     let active = true;
     const pending: Record<string, boolean> = {};
     cardsToSign.forEach((c) => {
+      const candidate = c.rawPath || c.url || '';
+      signedCandidatesRef.current[c.id] = candidate;
       pending[c.id] = true;
     });
     setSigningIds((prev) => ({ ...prev, ...pending }));
@@ -833,8 +860,11 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
         const res = await resolveKycPhotoUrl(candidate);
         if (!active) return;
         if (res.url) {
-          setResolvedUrls((prev) => ({ ...prev, [card.id]: res.url }));
+          setResolvedUrls((prev) =>
+            prev[card.id] === res.url ? prev : { ...prev, [card.id]: res.url }
+          );
           setBrokenImages((prev) => {
+            if (!prev[card.id]) return prev;
             const next = { ...prev };
             delete next[card.id];
             return next;

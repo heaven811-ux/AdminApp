@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   Camera,
@@ -16,7 +16,9 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
+  extractKycStoragePath,
   isProtectedSuperAdminAccount,
+  resolveKycPhotoUrl,
   saveUserAndDocsChanges,
   setUserVerificationStatus,
   unblockUserWithResetRating,
@@ -75,6 +77,30 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
     () => users.find((u) => u.id === selectedUserId) || null,
     [users, selectedUserId]
   );
+
+  const [resolvedHeaderAvatar, setResolvedHeaderAvatar] = useState<string | null>(null);
+  const rawHeaderAvatar = selectedUser?.avatar_url || selectedUser?.selfie_url || '';
+
+  useEffect(() => {
+    let active = true;
+    if (!selectedUser || !rawHeaderAvatar) {
+      setResolvedHeaderAvatar(null);
+      return;
+    }
+    if (!extractKycStoragePath(rawHeaderAvatar) || /^data:image\//i.test(rawHeaderAvatar)) {
+      setResolvedHeaderAvatar(rawHeaderAvatar);
+      return;
+    }
+    setResolvedHeaderAvatar(rawHeaderAvatar);
+    void resolveKycPhotoUrl(rawHeaderAvatar).then((res) => {
+      if (active && res.url) {
+        setResolvedHeaderAvatar(res.url);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [selectedUser?.id, rawHeaderAvatar]);
 
   // Include ALL users returned from Supabase usuarios (never hide rows by default)
   const tierCounts = useMemo(() => {
@@ -697,10 +723,13 @@ export const ModerationModule: React.FC<ModerationModuleProps> = ({
             {/* Modal Header */}
             <div className="flex flex-wrap items-start justify-between gap-4 border-b border-white/10 bg-[#0E1629] px-6 py-5">
               <div className="flex items-start gap-4">
-                {selectedUser.avatar_url || selectedUser.selfie_url ? (
+                {resolvedHeaderAvatar || selectedUser.avatar_url || selectedUser.selfie_url ? (
                   <img
                     src={
-                      selectedUser.avatar_url || selectedUser.selfie_url || ''
+                      resolvedHeaderAvatar ||
+                      selectedUser.avatar_url ||
+                      selectedUser.selfie_url ||
+                      ''
                     }
                     alt={selectedUser.nombre}
                     referrerPolicy="no-referrer"

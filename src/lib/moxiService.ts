@@ -33,8 +33,153 @@ interface SignedUrlCacheEntry {
 
 const SIGNED_URL_TTL_MS = 50 * 60 * 1000;
 const MISSING_FILE_CACHE_TTL_MS = 60 * 1000;
+const STORAGE_LIST_CACHE_TTL_MS = 5 * 60 * 1000;
+
+interface StorageListItem {
+  name: string;
+  id?: string | null;
+  updated_at?: string | null;
+  created_at?: string | null;
+}
+
+type ResolveKycUrlResult = {
+  url: string;
+  source: 'direct' | 'signed' | 'public' | 'failed';
+  storagePath: string | null;
+};
+
 const signedUrlCache = new Map<string, SignedUrlCacheEntry>();
 const missingStoragePathCache = new Map<string, number>();
+const inFlightResolveUrlMap = new Map<string, Promise<ResolveKycUrlResult>>();
+const inFlightCreateSignedMap = new Map<string, Promise<string | null>>();
+
+const storageListCache = new Map<
+  string,
+  { ok: boolean; items: StorageListItem[]; expiresAt: number }
+>();
+const inFlightStorageListMap = new Map<
+  string,
+  Promise<{ ok: boolean; items: StorageListItem[] }>
+>();
+
+const userStorageKycCache = new Map<
+  string,
+  {
+    data: Partial<Record<KycDocumentSlotKey, ResolvedCanonicalKycFile>>;
+    expiresAt: number;
+  }
+>();
+const inFlightUserStorageKycMap = new Map<
+  string,
+  Promise<Partial<Record<KycDocumentSlotKey, ResolvedCanonicalKycFile>>>
+>();
+
+const vehicleCategoryStorageCache = new Map<
+  string,
+  {
+    data: Partial<Record<KycDocumentSlotKey, ResolvedCanonicalKycFile>>;
+    expiresAt: number;
+  }
+>();
+const inFlightVehicleCategoryStorageMap = new Map<
+  string,
+  Promise<Partial<Record<KycDocumentSlotKey, ResolvedCanonicalKycFile>>>
+>();
+
+const unassignedRootFilesCache = new Map<
+  string,
+  { data: ResolvedCanonicalKycFile[]; expiresAt: number }
+>();
+const inFlightUnassignedRootFilesMap = new Map<
+  string,
+  Promise<ResolvedCanonicalKycFile[]>
+>();
+
+const allUserStorageFilesCache = new Map<
+  string,
+  { data: ExtraStorageFile[]; expiresAt: number }
+>();
+const inFlightAllUserStorageFilesMap = new Map<
+  string,
+  Promise<ExtraStorageFile[]>
+>();
+
+function invalidateUserStorageCaches(userId: string): void {
+  const cleanId = (userId || '').trim().replace(/^\/+|\/+$/g, '').toLowerCase();
+  if (!cleanId) return;
+
+  for (const key of Array.from(storageListCache.keys())) {
+    if (key.toLowerCase() === cleanId || key.toLowerCase().startsWith(`${cleanId}/`)) {
+      storageListCache.delete(key);
+    }
+  }
+  for (const key of Array.from(userStorageKycCache.keys())) {
+    if (key.toLowerCase().startsWith(`${cleanId}:`)) {
+      userStorageKycCache.delete(key);
+    }
+  }
+  for (const key of Array.from(vehicleCategoryStorageCache.keys())) {
+    if (key.toLowerCase().startsWith(`${cleanId}:`)) {
+      vehicleCategoryStorageCache.delete(key);
+    }
+  }
+  unassignedRootFilesCache.delete(cleanId);
+  allUserStorageFilesCache.delete(cleanId);
+}
+
+async function listStorageFolderCached(
+  folder: string,
+  options?: { forceRefresh?: boolean }
+): Promise<{ ok: boolean; items: StorageListItem[] }> {
+  const cleanFolder = folder.trim().replace(/^\/+|\/+$/g, '');
+  if (!cleanFolder) return { ok: false, items: [] };
+
+  if (!options?.forceRefresh) {
+    const cached = storageListCache.get(cleanFolder);
+    if (cached && cached.expiresAt > Date.now()) {
+      return { ok: cached.ok, items: cached.items };
+    }
+    const inFlight = inFlightStorageListMap.get(cleanFolder);
+    if (inFlight) return inFlight;
+  }
+
+  const supabase = getSupabaseClient();
+  const task = (async (): Promise<{ ok: boolean; items: StorageListItem[] }> => {
+    try {
+      const { data, error } = await withTimeout(
+        supabase.storage
+          .from(KYC_STORAGE_BUCKET)
+          .list(cleanFolder, { limit: 100 }),
+        8000,
+        `Listado de ${KYC_STORAGE_BUCKET}/${cleanFolder}`
+      );
+      if (error || !Array.isArray(data)) {
+        return { ok: false, items: [] };
+      }
+      const items: StorageListItem[] = data.map((item) => ({
+        name: item.name,
+        id: item.id,
+        updated_at: item.updated_at,
+        created_at: item.created_at,
+      }));
+      storageListCache.set(cleanFolder, {
+        ok: true,
+        items,
+        expiresAt: Date.now() + STORAGE_LIST_CACHE_TTL_MS,
+      });
+      return { ok: true, items };
+    } catch {
+      return { ok: false, items: [] };
+    } finally {
+      inFlightStorageListMap.delete(cleanFolder);
+    }
+  })();
+
+  if (!options?.forceRefresh) {
+    inFlightStorageListMap.set(cleanFolder, task);
+  }
+  return task;
+}
 
 interface PostgrestLikeError {
   message?: string;
@@ -644,66 +789,76 @@ export async function resolveKycPhotoUrl(
         storagePath: cached.storagePath,
       };
     }
+    const inFlight = inFlightResolveUrlMap.get(cacheKey);
+    if (inFlight) return inFlight;
   }
 
   const supabase = getSupabaseClient();
+  const task = (async (): Promise<ResolveKycUrlResult> => {
+    try {
+      const { data, error } = await withTimeout(
+        supabase.storage
+          .from(KYC_STORAGE_BUCKET)
+          .createSignedUrl(storagePath, 3600),
+        8000,
+        `Firma temporal de ${storagePath}`
+      );
 
-  try {
-    const { data, error } = await withTimeout(
-      supabase.storage
+      if (!error && data?.signedUrl) {
+        const entry: SignedUrlCacheEntry = {
+          url: data.signedUrl,
+          source: 'signed',
+          storagePath,
+          expiresAt: Date.now() + SIGNED_URL_TTL_MS,
+        };
+        signedUrlCache.set(cacheKey, entry);
+        return { url: entry.url, source: entry.source, storagePath };
+      }
+    } catch (err) {
+      console.warn(`[Moxi Storage] createSignedUrl falló para "${storagePath}":`, err);
+    }
+
+    // Fallback to getPublicUrl
+    try {
+      const { data: publicData } = supabase.storage
         .from(KYC_STORAGE_BUCKET)
-        .createSignedUrl(storagePath, 3600),
-      8000,
-      `Firma temporal de ${storagePath}`
-    );
+        .getPublicUrl(storagePath);
 
-    if (!error && data?.signedUrl) {
-      const entry: SignedUrlCacheEntry = {
-        url: data.signedUrl,
-        source: 'signed',
-        storagePath,
-        expiresAt: Date.now() + SIGNED_URL_TTL_MS,
-      };
-      signedUrlCache.set(cacheKey, entry);
-      return { url: entry.url, source: entry.source, storagePath };
+      if (publicData?.publicUrl) {
+        const entry: SignedUrlCacheEntry = {
+          url: publicData.publicUrl,
+          source: 'public',
+          storagePath,
+          expiresAt: Date.now() + SIGNED_URL_TTL_MS,
+        };
+        signedUrlCache.set(cacheKey, entry);
+        return { url: entry.url, source: entry.source, storagePath };
+      }
+    } catch (err) {
+      console.warn(`[Moxi Storage] getPublicUrl falló para "${storagePath}":`, err);
     }
-  } catch (err) {
-    console.warn(`[Moxi Storage] createSignedUrl falló para "${storagePath}":`, err);
-  }
 
-  // Fallback to getPublicUrl
-  try {
-    const { data: publicData } = supabase.storage
-      .from(KYC_STORAGE_BUCKET)
-      .getPublicUrl(storagePath);
-
-    if (publicData?.publicUrl) {
-      const entry: SignedUrlCacheEntry = {
-        url: publicData.publicUrl,
-        source: 'public',
-        storagePath,
-        expiresAt: Date.now() + SIGNED_URL_TTL_MS,
-      };
-      signedUrlCache.set(cacheKey, entry);
-      return { url: entry.url, source: entry.source, storagePath };
+    if (/^https?:\/\//i.test(trimmed)) {
+      return { url: trimmed, source: 'direct', storagePath };
     }
-  } catch (err) {
-    console.warn(`[Moxi Storage] getPublicUrl falló para "${storagePath}":`, err);
-  }
 
-  if (/^https?:\/\//i.test(trimmed)) {
-    return { url: trimmed, source: 'direct', storagePath };
-  }
+    const baseUrl = getSupabasePublicBase();
+    const manualFallback = baseUrl
+      ? `${baseUrl}/storage/v1/object/public/${KYC_STORAGE_BUCKET}/${storagePath}`
+      : '';
+    return {
+      url: manualFallback,
+      source: manualFallback ? 'public' : 'failed',
+      storagePath,
+    };
+  })().finally(() => {
+    inFlightResolveUrlMap.delete(cacheKey);
+  });
 
-  const baseUrl = getSupabasePublicBase();
-  const manualFallback = baseUrl
-    ? `${baseUrl}/storage/v1/object/public/${KYC_STORAGE_BUCKET}/${storagePath}`
-    : '';
-  return {
-    url: manualFallback,
-    source: manualFallback ? 'public' : 'failed',
-    storagePath,
-  };
+  if (!options?.forceSign) {
+    inFlightResolveUrlMap.set(cacheKey, task);
+  }
+  return task;
 }
 
 const DATE_ONLY_VALUE_RE = /^\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[T\s].*)?$/;
@@ -3022,170 +3177,8 @@ export async function fetchAllUsers(): Promise<{
     }
   });
 
-  // Pre-resolve signed URLs strictly for each user's photos and vehicle records
-  await Promise.allSettled(
-    users.flatMap((u) => {
-      const tasks: Promise<void>[] = [];
-      const resolveField = (
-        raw: string | null,
-        apply: (resolved: string) => void
-      ) => {
-        if (!raw || /^data:image\//i.test(raw)) return;
-        if (!extractKycStoragePath(raw)) return;
-        tasks.push(
-          resolveKycPhotoUrl(raw).then((res) => {
-            if (res.url) apply(res.url);
-          })
-        );
-      };
-
-      u.documentos_galeria.forEach((doc) => {
-        const candidate = doc.rawPath || doc.url;
-        if (!candidate || /^data:image\//i.test(candidate)) return;
-        if (!extractKycStoragePath(candidate)) return;
-        tasks.push(
-          resolveKycPhotoUrl(candidate).then((res) => {
-            if (res.url) doc.url = res.url;
-          })
-        );
-      });
-
-      (u.vehiculos_registrados || []).forEach((v) => {
-        v.documentos.forEach((doc) => {
-          const candidate = doc.rawPath || doc.url;
-          if (!candidate || /^data:image\//i.test(candidate)) return;
-          if (!extractKycStoragePath(candidate)) return;
-          tasks.push(
-            resolveKycPhotoUrl(candidate).then((res) => {
-              if (res.url) doc.url = res.url;
-            })
-          );
-        });
-        resolveField(v.placa_url, (url) => {
-          v.placa_url = url;
-        });
-        resolveField(v.tarjeta_propiedad_url, (url) => {
-          v.tarjeta_propiedad_url = url;
-        });
-        resolveField(v.soat_url, (url) => {
-          v.soat_url = url;
-        });
-        resolveField(v.vehiculo_url, (url) => {
-          v.vehiculo_url = url;
-        });
-      });
-
-      resolveField(u.avatar_url, (url) => {
-        u.avatar_url = url;
-      });
-      resolveField(u.selfie_url, (url) => {
-        u.selfie_url = url;
-      });
-      resolveField(u.licencia_url, (url) => {
-        u.licencia_url = url;
-      });
-      resolveField(u.licencia_reverso_url, (url) => {
-        u.licencia_reverso_url = url;
-      });
-      resolveField(u.soat_url, (url) => {
-        u.soat_url = url;
-      });
-      resolveField(u.tarjeta_propiedad_url, (url) => {
-        u.tarjeta_propiedad_url = url;
-      });
-      resolveField(u.placa_url, (url) => {
-        u.placa_url = url;
-      });
-      resolveField(u.vehiculo_url, (url) => {
-        u.vehiculo_url = url;
-      });
-      resolveField(u.cedula_url, (url) => {
-        u.cedula_url = url;
-      });
-      resolveField(u.cedula_reverso_url, (url) => {
-        u.cedula_reverso_url = url;
-      });
-
-      return tasks;
-    })
-  );
-
-  // Auto-map confirmed canonical files strictly inside kyc-documentos/{user.id}/ via createSignedUrl.
-  // Passengers without vehiculos_documentos ONLY probe personal identity files.
-  await Promise.allSettled(
-    users.map(async (u) => {
-      const isPlainPassenger = u.rol === 'pasajero' && !u.has_vehiculo_doc;
-      const canonicalMap = await resolveUserStorageKycFiles(u);
-      const entries = Object.values(canonicalMap);
-      if (entries.length === 0) return;
-
-      const addedDocs: UserDocumentPhoto[] = [];
-      for (const entry of entries) {
-        if (
-          isPlainPassenger &&
-          entry.slotKey !== 'avatar' &&
-          entry.slotKey !== 'selfie' &&
-          entry.slotKey !== 'cedula_frente' &&
-          entry.slotKey !== 'cedula_reverso'
-        ) {
-          continue;
-        }
-
-        if (entry.slotKey === 'avatar' && !u.avatar_url) {
-          u.avatar_url = entry.url;
-        } else if (entry.slotKey === 'cedula_frente' && !u.cedula_url) {
-          u.cedula_url = entry.url;
-        } else if (entry.slotKey === 'cedula_reverso' && !u.cedula_reverso_url) {
-          u.cedula_reverso_url = entry.url;
-        } else if (entry.slotKey === 'licencia_frente' && !u.licencia_url) {
-          u.licencia_url = entry.url;
-        } else if (
-          entry.slotKey === 'tarjeta_propiedad' &&
-          !u.tarjeta_propiedad_url
-        ) {
-          u.tarjeta_propiedad_url = entry.url;
-        } else if (entry.slotKey === 'placa' && !u.placa_url) {
-          u.placa_url = entry.url;
-        }
-
-        const alreadyHasSlot = u.documentos_galeria.some(
-          (doc) =>
-            doc.slotKey === entry.slotKey ||
-            canonicalizePhotoIdentity(doc.rawPath || doc.url) ===
-              canonicalizePhotoIdentity(entry.storagePath)
-        );
-        if (!alreadyHasSlot) {
-          const fallbackStatus: DocumentPhotoStatus =
-            u.estado_verificacion === 'aprobado'
-              ? 'aprobado'
-              : u.estado_verificacion === 'rechazado'
-              ? 'rechazado'
-              : 'pendiente';
-          addedDocs.push({
-            id: `storage:${entry.slotKey}:${u.id}`,
-            fieldKey: entry.filename,
-            sourceTable: KYC_STORAGE_BUCKET,
-            category: entry.category,
-            slotKey: entry.slotKey,
-            label: entry.label,
-            subtitle: entry.subtitle,
-            url: entry.url,
-            rawPath: entry.storagePath,
-            estado: fallbackStatus,
-            motivo_rechazo: null,
-          });
-        }
-      }
-
-      if (addedDocs.length > 0) {
-        u.documentos_galeria = deduplicateGalleryPhotos([
-          ...u.documentos_galeria,
-          ...addedDocs,
-        ]);
-      }
-    })
-  );
-
+  // Storage files and signed URLs are loaded strictly on demand when selecting a user
+  // so opening Panel General never lists or signs files across all users.
   return {
     users: sortByDateDesc(users),
     warnings,
@@ -3380,12 +3373,14 @@ function buildFullApprovalPhotoPatch(rawRow: RawRow): RawRow {
               : {};
           merged[k] = {
             ...prevEntry,
-            estado: 'aprobado',
+            estado: 'APROBADO',
+            status: 'APROBADO',
             motivo: '',
+            motivo_rechazo: '',
             updated_at: nowIso,
           };
         } else {
-          merged[k] = 'aprobado';
+          merged[k] = 'APROBADO';
         }
       }
       patch[col] = merged;
@@ -3403,32 +3398,37 @@ function buildFullApprovalPhotoPatch(rawRow: RawRow): RawRow {
       const isBoolCol =
         /_(aprobado|aprobada|verificado|verificada)$/i.test(lower) ||
         typeof currentVal === 'boolean';
-      if (isBoolCol) {
-        patch[col] = true;
-      } else {
-        const useUpper =
-          typeof currentVal === 'string' &&
-          currentVal.trim().length > 0 &&
-          currentVal === currentVal.toUpperCase();
-        patch[col] = useUpper ? 'APROBADO' : 'aprobado';
-      }
+      patch[col] = isBoolCol ? true : 'APROBADO';
       continue;
     }
 
-    // 4. Preventive photo-review / pending-change flags
+    // 4. Preventive photo-review / pending-change flags (always clear to false even if currently null)
     if (
       /(cambio_foto_en_revision|foto_en_revision|pending_photo_review|photo_review_pending|foto_pendiente|revision_pendiente|cambio_pendiente|bloqueo_preventivo|preventive_block|en_revision)/i.test(
         lower
-      ) &&
-      typeof currentVal === 'boolean'
+      )
     ) {
       patch[col] = false;
       continue;
     }
 
-    // 5. Fallback heuristic for any remaining per-document status/approval column
+    // 4b. Rejected / pending document arrays & counters
+    if (
+      /(documentos_rechazados|fotos_rechazadas|rejected_documents|rejected_photos|fotos_pendientes|documentos_pendientes|pending_docs|pending_documents|pending_photos)/i.test(
+        lower
+      )
+    ) {
+      if (typeof currentVal === 'number') {
+        patch[col] = 0;
+      } else {
+        patch[col] = [];
+      }
+      continue;
+    }
+
+    // 5. Fallback heuristic for any remaining per-document status/approval column (including nullable columns)
     const looksLikeDocOrPhoto =
-      /(foto|photo|doc|documento|selfie|avatar|cedula|licencia|pase|soat|tarjeta|placa|vehiculo|moto|carro|taxi|perfil|rostro|dni|matricula|poliza|seguro)/i.test(
+      /(foto|photo|doc|documento|selfie|avatar|cedula|licencia|pase|soat|tarjeta|placa|vehiculo|moto|carro|taxi|perfil|rostro|dni|matricula|poliza|seguro|profile_live|driver_license|property_card|plate_photo|vehicle_photo|selfie_with_id|id_front|id_back)/i.test(
         lower
       );
     const looksExcluded =
@@ -3442,11 +3442,8 @@ function buildFullApprovalPhotoPatch(rawRow: RawRow): RawRow {
         } else if (/(aprobad|verific|approved|verified)/i.test(lower)) {
           patch[col] = true;
         }
-      } else if (/(estado|status)/i.test(lower) && typeof currentVal === 'string') {
-        const useUpper =
-          currentVal.trim().length > 0 &&
-          currentVal === currentVal.toUpperCase();
-        patch[col] = useUpper ? 'APROBADO' : 'aprobado';
+      } else if (/(estado|status)/i.test(lower)) {
+        patch[col] = 'APROBADO';
       }
     }
   }
@@ -4371,6 +4368,7 @@ export async function updateIndividualDocumentStatus(
       es_conductor: true,
       rejection_reason: '',
       documentos_rechazados: [],
+      foto_en_revision: false,
     };
     const res = await applyResilientRowUpdate(
       USERS_TABLE,
@@ -6030,21 +6028,30 @@ export async function setUserVerificationStatus(
     options?.user
   );
   const rawRow = ref?.rawRow || options?.user?.raw_usuario || {};
-  const docRefs = vehicleDocRefMap.get(userId) || [];
+  let docRefs = vehicleDocRefMap.get(userId) || [];
+  if (docRefs.length === 0) {
+    const freshDocRefs = await fetchVehicleDocRowsForUser(
+      userId,
+      options?.user?.vehiculo_doc_filter_column,
+      idVal,
+      {
+        allUserIds: [
+          userId,
+          idVal,
+          asString(rawRow.id, ''),
+          asString(rawRow.user_id, ''),
+          asString(rawRow.usuario_id, ''),
+        ],
+        email: options?.user?.email,
+        plate: options?.user?.vehiculo_placa,
+      }
+    );
+    if (freshDocRefs.length > 0) {
+      docRefs = freshDocRefs;
+      vehicleDocRefMap.set(userId, freshDocRefs);
+    }
+  }
   const updatedTables: string[] = [];
-
-  const statusCandidates = [
-    'account_status',
-    'estado_verificacion',
-    'verification_status',
-    'estado_aprobacion',
-    'approval_status',
-    'estado_documentos',
-    'document_status',
-    'estado_docs',
-    'estado',
-    'status',
-  ];
 
   const isApproved = status === 'aprobado';
   const isRejected = status === 'rechazado';
@@ -6061,6 +6068,7 @@ export async function setUserVerificationStatus(
           !options?.user ||
             options.user.rol !== 'pasajero' ||
             options.user.has_vehiculo_doc ||
+            docRefs.length > 0 ||
             (options.user.vehiculos_registrados &&
               options.user.vehiculos_registrados.length > 0) ||
             (options.user.vehiculo_placa &&
@@ -6172,7 +6180,12 @@ export async function setUserVerificationStatus(
     account_status: exactAccountStatus,
     estado_verificacion: exactVerificationStatus,
     rejection_reason: reasonValue,
-    ...(isApproved ? { documentos_rechazados: [] } : {}),
+    ...(isApproved
+      ? {
+          documentos_rechazados: [],
+          foto_en_revision: false,
+        }
+      : {}),
     ...(shouldEnableDriver ? { es_conductor: true } : {}),
   };
   if (Object.keys(userPatch).length > 0 || docRefs.length === 0) {
@@ -6197,7 +6210,12 @@ export async function setUserVerificationStatus(
       estado_verificacion: exactVerificationStatus,
       account_status: exactAccountStatus,
       rejection_reason: reasonValue,
-      ...(isApproved ? { documentos_rechazados: [] } : {}),
+      ...(isApproved
+        ? {
+            documentos_rechazados: [],
+            foto_en_revision: false,
+          }
+        : {}),
     };
     const rowIdCol =
       docRef.rawRow.id !== undefined && docRef.rawRow.id !== null
@@ -6216,7 +6234,12 @@ export async function setUserVerificationStatus(
             estado_verificacion: exactVerificationStatus,
             motivo_rechazo: reasonValue,
             rejection_reason: reasonValue,
-            ...(isApproved ? { documentos_rechazados: [] } : {}),
+            ...(isApproved
+              ? {
+                  documentos_rechazados: [],
+                  foto_en_revision: false,
+                }
+              : {}),
           },
       `Actualización de estado (${status}) en ${VEHICLE_DOCS_TABLE}`
     );
@@ -6492,43 +6515,53 @@ async function createSignedUrlIfExists(
     if (missingUntil && missingUntil > Date.now()) {
       return null;
     }
+    const inFlight = inFlightCreateSignedMap.get(cacheKey);
+    if (inFlight) return inFlight;
   }
 
   const supabase = getSupabaseClient();
-  try {
-    const { data, error } = await withTimeout(
-      supabase.storage
-        .from(KYC_STORAGE_BUCKET)
-        .createSignedUrl(cleanPath, 3600),
-      8000,
-      `Firma directa de ${cleanPath}`
-    );
+  const task = (async (): Promise<string | null> => {
+    try {
+      const { data, error } = await withTimeout(
+        supabase.storage
+          .from(KYC_STORAGE_BUCKET)
+          .createSignedUrl(cleanPath, 3600),
+        8000,
+        `Firma directa de ${cleanPath}`
+      );
 
-    if (!error && data?.signedUrl) {
-      missingStoragePathCache.delete(cacheKey);
-      signedUrlCache.set(cacheKey, {
-        url: data.signedUrl,
-        source: 'signed',
-        storagePath: cleanPath,
-        expiresAt: Date.now() + SIGNED_URL_TTL_MS,
-      });
-      return data.signedUrl;
+      if (!error && data?.signedUrl) {
+        missingStoragePathCache.delete(cacheKey);
+        signedUrlCache.set(cacheKey, {
+          url: data.signedUrl,
+          source: 'signed',
+          storagePath: cleanPath,
+          expiresAt: Date.now() + SIGNED_URL_TTL_MS,
+        });
+        return data.signedUrl;
+      }
+
+      missingStoragePathCache.set(
+        cacheKey,
+        Date.now() + MISSING_FILE_CACHE_TTL_MS
+      );
+      return null;
+    } catch {
+      return null;
+    } finally {
+      inFlightCreateSignedMap.delete(cacheKey);
     }
+  })();
 
-    missingStoragePathCache.set(
-      cacheKey,
-      Date.now() + MISSING_FILE_CACHE_TTL_MS
-    );
-    return null;
-  } catch {
-    return null;
+  if (!options?.forceSign) {
+    inFlightCreateSignedMap.set(cacheKey, task);
   }
+  return task;
 }
 
 /**
- * Resolves the real KYC files saved inside `kyc-documentos/{userId}/` directly
- * using `createSignedUrl("{userId}/{nombre_archivo}", 3600)` so every image loads
- * even when the corresponding column in `usuarios` or `vehiculos_documentos` is null.
+ * Resolves the real KYC files saved inside `kyc-documentos/{userId}/` on demand
+ * with in-memory Map caching and folder listing first so missing files never spam createSignedUrl.
  */
 export async function resolveUserStorageKycFiles(
   user: MoxiUser,
@@ -6537,104 +6570,121 @@ export async function resolveUserStorageKycFiles(
   const primaryFolder = (user.id || '').trim().replace(/^\/+|\/+$/g, '');
   if (!primaryFolder) return {};
 
-  // Strictly restrict passengers without vehiculos_documentos to personal identity files only
   const isPlainPassenger = user.rol === 'pasajero' && !user.has_vehiculo_doc;
-  const specsToCheck = isPlainPassenger
-    ? CANONICAL_KYC_STORAGE_FILES.filter(
-        (spec) =>
-          spec.slotKey === 'avatar' ||
-          spec.slotKey === 'cedula_frente' ||
-          spec.slotKey === 'cedula_reverso'
-      )
-    : CANONICAL_KYC_STORAGE_FILES;
+  const cacheKey = `${primaryFolder}:${isPlainPassenger ? 'p' : 'd'}`;
 
-  const candidateFolders = [
-    primaryFolder,
-    `${primaryFolder}/moto`,
-    `${primaryFolder}/carro`,
-    `${primaryFolder}/taxi`,
-  ];
-  const result: Partial<Record<KycDocumentSlotKey, ResolvedCanonicalKycFile>> = {};
+  if (!options?.forceSign) {
+    const cached = userStorageKycCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.data;
+    }
+    const inFlight = inFlightUserStorageKycMap.get(cacheKey);
+    if (inFlight) return inFlight;
+  }
 
-  // Check exact paths via createSignedUrl in parallel across root and category subfolders
-  await Promise.allSettled(
-    specsToCheck.map(async (spec) => {
-      for (const folder of candidateFolders) {
-        const storagePath = `${folder}/${spec.filename}`;
-        const signedUrl = await createSignedUrlIfExists(storagePath, options);
-        if (signedUrl) {
-          result[spec.slotKey] = {
-            slotKey: spec.slotKey,
-            category: spec.category,
-            label: spec.label,
-            subtitle: spec.subtitle,
-            filename: spec.filename,
-            storagePath,
-            url: signedUrl,
-          };
-          return;
-        }
-      }
-    })
-  );
+  const task = (async (): Promise<
+    Partial<Record<KycDocumentSlotKey, ResolvedCanonicalKycFile>>
+  > => {
+    const specsToCheck = isPlainPassenger
+      ? CANONICAL_KYC_STORAGE_FILES.filter(
+          (spec) =>
+            spec.slotKey === 'avatar' ||
+            spec.slotKey === 'cedula_frente' ||
+            spec.slotKey === 'cedula_reverso'
+        )
+      : CANONICAL_KYC_STORAGE_FILES;
 
-  // If any canonical slot wasn't found by exact .jpg name, inspect Storage folder listing once
-  const missingSpecs = specsToCheck.filter(
-    (spec) => !result[spec.slotKey]
-  );
-  if (missingSpecs.length > 0) {
-    const supabase = getSupabaseClient();
+    const candidateFolders = isPlainPassenger
+      ? [primaryFolder]
+      : [
+          primaryFolder,
+          `${primaryFolder}/moto`,
+          `${primaryFolder}/carro`,
+          `${primaryFolder}/taxi`,
+        ];
+
+    const result: Partial<Record<KycDocumentSlotKey, ResolvedCanonicalKycFile>> = {};
+
+    // List folders once (cached) instead of probing 40+ speculative signed URLs
+    const listResults = await Promise.all(
+      candidateFolders.map(async (folder) => ({
+        folder,
+        ...(await listStorageFolderCached(folder, { forceRefresh: options?.forceSign })),
+      }))
+    );
+
+    const anyListSucceeded = listResults.some((r) => r.ok);
     const listedPaths: string[] = [];
-
-    for (const folder of candidateFolders.slice(0, 3)) {
-      try {
-        const { data, error } = await withTimeout(
-          supabase.storage
-            .from(KYC_STORAGE_BUCKET)
-            .list(folder, { limit: 100 }),
-          8000,
-          `Listado de ${KYC_STORAGE_BUCKET}/${folder}`
-        );
-        if (error || !Array.isArray(data)) continue;
-        for (const item of data) {
-          if (!item?.name || item.name.startsWith('.')) continue;
-          if (item.id === null && !IMAGE_EXTENSION_RE.test(item.name)) continue;
-          listedPaths.push(`${folder}/${item.name}`);
-        }
-      } catch {
-        // Ignore unreachable folders silently
+    for (const r of listResults) {
+      if (!r.ok) continue;
+      for (const item of r.items) {
+        if (!item?.name || item.name.startsWith('.')) continue;
+        if (item.id === null && !IMAGE_EXTENSION_RE.test(item.name)) continue;
+        listedPaths.push(`${r.folder}/${item.name}`);
       }
     }
 
-    await Promise.allSettled(
-      missingSpecs.map(async (spec) => {
-        const matchPath = listedPaths.find((fullPath) => {
-          const base = (fullPath.split('/').pop() || '').toLowerCase();
-          const baseStem = base.replace(/\.[^.]+$/, '');
-          return (
-            base === spec.filename.toLowerCase() ||
-            baseStem === spec.stem ||
-            (spec.slotKey === 'placa' && /(placa|plate)/i.test(base))
-          );
-        });
-        if (!matchPath) return;
-        const signedUrl = await createSignedUrlIfExists(matchPath, options);
-        if (signedUrl) {
-          result[spec.slotKey] = {
-            slotKey: spec.slotKey,
-            category: spec.category,
-            label: spec.label,
-            subtitle: spec.subtitle,
-            filename: matchPath.split('/').pop() || spec.filename,
-            storagePath: matchPath,
-            url: signedUrl,
-          };
-        }
-      })
-    );
-  }
+    if (anyListSucceeded) {
+      await Promise.allSettled(
+        specsToCheck.map(async (spec) => {
+          const matchPath = listedPaths.find((fullPath) => {
+            const base = (fullPath.split('/').pop() || '').toLowerCase();
+            const baseStem = base.replace(/\.[^.]+$/, '');
+            return (
+              base === spec.filename.toLowerCase() ||
+              baseStem === spec.stem ||
+              (spec.slotKey === 'placa' && /(placa|plate)/i.test(base))
+            );
+          });
+          if (!matchPath) return;
+          const signedUrl = await createSignedUrlIfExists(matchPath, options);
+          if (signedUrl) {
+            result[spec.slotKey] = {
+              slotKey: spec.slotKey,
+              category: spec.category,
+              label: spec.label,
+              subtitle: spec.subtitle,
+              filename: matchPath.split('/').pop() || spec.filename,
+              storagePath: matchPath,
+              url: signedUrl,
+            };
+          }
+        })
+      );
+    } else {
+      // Fallback only if Storage.list() failed due to RLS — check root canonical files only
+      await Promise.allSettled(
+        specsToCheck.map(async (spec) => {
+          const storagePath = `${primaryFolder}/${spec.filename}`;
+          const signedUrl = await createSignedUrlIfExists(storagePath, options);
+          if (signedUrl) {
+            result[spec.slotKey] = {
+              slotKey: spec.slotKey,
+              category: spec.category,
+              label: spec.label,
+              subtitle: spec.subtitle,
+              filename: spec.filename,
+              storagePath,
+              url: signedUrl,
+            };
+          }
+        })
+      );
+    }
 
-  return result;
+    userStorageKycCache.set(cacheKey, {
+      data: result,
+      expiresAt: Date.now() + STORAGE_LIST_CACHE_TTL_MS,
+    });
+    return result;
+  })().finally(() => {
+    inFlightUserStorageKycMap.delete(cacheKey);
+  });
+
+  if (!options?.forceSign) {
+    inFlightUserStorageKycMap.set(cacheKey, task);
+  }
+  return task;
 }
 
 const VEHICLE_CATEGORY_STORAGE_SPECS: Array<{
@@ -6681,8 +6731,7 @@ const VEHICLE_CATEGORY_STORAGE_SPECS: Array<{
 
 /**
  * Probes Supabase Storage (`kyc-documentos`) strictly scoped to `{userId}/{category}/`
- * (and optional root `{userId}/plate_photo.jpg` fallback when `includeRootFallback` is true)
- * so each vehicle tab (Moto, Carro, Taxi) resolves its own Storage photos without cross-mixing.
+ * with Map caching and cached folder listing so switching tabs or users never freezes.
  */
 export async function resolveVehicleCategoryStorageFiles(
   userId: string,
@@ -6693,105 +6742,121 @@ export async function resolveVehicleCategoryStorageFiles(
   const primaryFolder = (userId || '').trim().replace(/^\/+|\/+$/g, '');
   if (!primaryFolder) return {};
 
-  const foldersToCheck = includeRootFallback
-    ? [`${primaryFolder}/${category}`, primaryFolder]
-    : [`${primaryFolder}/${category}`];
+  const cacheKey = `${primaryFolder}:${category}:${includeRootFallback ? '1' : '0'}`;
+  if (!options?.forceSign) {
+    const cached = vehicleCategoryStorageCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.data;
+    }
+    const inFlight = inFlightVehicleCategoryStorageMap.get(cacheKey);
+    if (inFlight) return inFlight;
+  }
 
-  const result: Partial<Record<KycDocumentSlotKey, ResolvedCanonicalKycFile>> = {};
+  const task = (async (): Promise<
+    Partial<Record<KycDocumentSlotKey, ResolvedCanonicalKycFile>>
+  > => {
+    const foldersToCheck = includeRootFallback
+      ? [`${primaryFolder}/${category}`, primaryFolder]
+      : [`${primaryFolder}/${category}`];
 
-  await Promise.allSettled(
-    VEHICLE_CATEGORY_STORAGE_SPECS.map(async (spec) => {
-      for (const folder of foldersToCheck) {
-        const storagePath = `${folder}/${spec.filename}`;
-        const signedUrl = await createSignedUrlIfExists(storagePath, options);
-        if (signedUrl) {
-          result[spec.slotKey] = {
-            slotKey: spec.slotKey,
-            category: spec.category,
-            label: spec.label,
-            subtitle: spec.subtitle,
-            filename: spec.filename,
-            storagePath,
-            url: signedUrl,
-          };
-          return;
-        }
-      }
-    })
-  );
+    const result: Partial<Record<KycDocumentSlotKey, ResolvedCanonicalKycFile>> = {};
 
-  // Also list `{userId}/{category}/` in case custom filenames (e.g. placa_tul63e.jpg) were stored
-  const missingSpecs = VEHICLE_CATEGORY_STORAGE_SPECS.filter(
-    (s) => !result[s.slotKey]
-  );
-  if (missingSpecs.length > 0) {
-    const supabase = getSupabaseClient();
+    const listResults = await Promise.all(
+      foldersToCheck.map(async (folder) => ({
+        folder,
+        ...(await listStorageFolderCached(folder, { forceRefresh: options?.forceSign })),
+      }))
+    );
+
+    const anyListSucceeded = listResults.some((r) => r.ok);
     const listedPaths: string[] = [];
-
-    for (const folder of foldersToCheck) {
-      try {
-        const { data, error } = await withTimeout(
-          supabase.storage
-            .from(KYC_STORAGE_BUCKET)
-            .list(folder, { limit: 100 }),
-          8000,
-          `Listado de ${KYC_STORAGE_BUCKET}/${folder}`
-        );
-        if (error || !Array.isArray(data)) continue;
-        for (const item of data) {
-          if (!item?.name || item.name.startsWith('.')) continue;
-          if (item.id === null && !IMAGE_EXTENSION_RE.test(item.name)) continue;
-          listedPaths.push(`${folder}/${item.name}`);
-        }
-      } catch {
-        // Ignore missing folders silently
+    for (const r of listResults) {
+      if (!r.ok) continue;
+      for (const item of r.items) {
+        if (!item?.name || item.name.startsWith('.')) continue;
+        if (item.id === null && !IMAGE_EXTENSION_RE.test(item.name)) continue;
+        listedPaths.push(`${r.folder}/${item.name}`);
       }
     }
 
-    await Promise.allSettled(
-      missingSpecs.map(async (spec) => {
-        const matchPath = listedPaths.find((fullPath) => {
-          const base = (fullPath.split('/').pop() || '').toLowerCase();
-          const baseStem = base.replace(/\.[^.]+$/, '');
-          if (base === spec.filename.toLowerCase() || baseStem === spec.stem) {
-            return true;
+    if (anyListSucceeded) {
+      await Promise.allSettled(
+        VEHICLE_CATEGORY_STORAGE_SPECS.map(async (spec) => {
+          const matchPath = listedPaths.find((fullPath) => {
+            const base = (fullPath.split('/').pop() || '').toLowerCase();
+            const baseStem = base.replace(/\.[^.]+$/, '');
+            if (base === spec.filename.toLowerCase() || baseStem === spec.stem) {
+              return true;
+            }
+            if (spec.slotKey === 'placa' && /(placa|plate)/i.test(base)) return true;
+            if (
+              spec.slotKey === 'tarjeta_propiedad' &&
+              /(property|tarjeta|propiedad|transito)/i.test(base)
+            ) {
+              return true;
+            }
+            if (
+              spec.slotKey === 'vehiculo' &&
+              /(vehiculo|vehicle|foto_vehiculo|foto_moto|foto_carro)/i.test(base)
+            ) {
+              return true;
+            }
+            if (spec.slotKey === 'soat' && /(soat|seguro|poliza)/i.test(base)) {
+              return true;
+            }
+            return false;
+          });
+          if (!matchPath) return;
+          const signedUrl = await createSignedUrlIfExists(matchPath, options);
+          if (signedUrl) {
+            result[spec.slotKey] = {
+              slotKey: spec.slotKey,
+              category: spec.category,
+              label: spec.label,
+              subtitle: spec.subtitle,
+              filename: matchPath.split('/').pop() || spec.filename,
+              storagePath: matchPath,
+              url: signedUrl,
+            };
           }
-          if (spec.slotKey === 'placa' && /(placa|plate)/i.test(base)) return true;
-          if (
-            spec.slotKey === 'tarjeta_propiedad' &&
-            /(property|tarjeta|propiedad|transito)/i.test(base)
-          ) {
-            return true;
+        })
+      );
+    } else {
+      await Promise.allSettled(
+        VEHICLE_CATEGORY_STORAGE_SPECS.map(async (spec) => {
+          for (const folder of foldersToCheck) {
+            const storagePath = `${folder}/${spec.filename}`;
+            const signedUrl = await createSignedUrlIfExists(storagePath, options);
+            if (signedUrl) {
+              result[spec.slotKey] = {
+                slotKey: spec.slotKey,
+                category: spec.category,
+                label: spec.label,
+                subtitle: spec.subtitle,
+                filename: spec.filename,
+                storagePath,
+                url: signedUrl,
+              };
+              return;
+            }
           }
-          if (
-            spec.slotKey === 'vehiculo' &&
-            /(vehiculo|vehicle|foto_vehiculo|foto_moto|foto_carro)/i.test(base)
-          ) {
-            return true;
-          }
-          if (spec.slotKey === 'soat' && /(soat|seguro|poliza)/i.test(base)) {
-            return true;
-          }
-          return false;
-        });
-        if (!matchPath) return;
-        const signedUrl = await createSignedUrlIfExists(matchPath, options);
-        if (signedUrl) {
-          result[spec.slotKey] = {
-            slotKey: spec.slotKey,
-            category: spec.category,
-            label: spec.label,
-            subtitle: spec.subtitle,
-            filename: matchPath.split('/').pop() || spec.filename,
-            storagePath: matchPath,
-            url: signedUrl,
-          };
-        }
-      })
-    );
-  }
+        })
+      );
+    }
 
-  return result;
+    vehicleCategoryStorageCache.set(cacheKey, {
+      data: result,
+      expiresAt: Date.now() + STORAGE_LIST_CACHE_TTL_MS,
+    });
+    return result;
+  })().finally(() => {
+    inFlightVehicleCategoryStorageMap.delete(cacheKey);
+  });
+
+  if (!options?.forceSign) {
+    inFlightVehicleCategoryStorageMap.set(cacheKey, task);
+  }
+  return task;
 }
 
 /**
@@ -6804,63 +6869,86 @@ export async function listUnassignedRootVehicleStorageFiles(
   const primaryFolder = (userId || '').trim().replace(/^\/+|\/+$/g, '');
   if (!primaryFolder) return [];
 
-  const supabase = getSupabaseClient();
-  const rootFiles: ResolvedCanonicalKycFile[] = [];
-
-  try {
-    const { data, error } = await withTimeout(
-      supabase.storage
-        .from(KYC_STORAGE_BUCKET)
-        .list(primaryFolder, { limit: 100 }),
-      8000,
-      `Listado raíz de ${KYC_STORAGE_BUCKET}/${primaryFolder}`
-    );
-    if (error || !Array.isArray(data)) return [];
-
-    for (const item of data) {
-      if (!item?.name || item.name.startsWith('.')) continue;
-      if (item.id === null && !IMAGE_EXTENSION_RE.test(item.name)) continue;
-
-      const lower = item.name.toLowerCase();
-      let matchedSpec = VEHICLE_CATEGORY_STORAGE_SPECS.find(
-        (s) =>
-          lower === s.filename ||
-          lower.replace(/\.[^.]+$/, '') === s.stem
-      );
-
-      if (!matchedSpec) {
-        if (/(placa|plate)/i.test(lower)) {
-          matchedSpec = VEHICLE_CATEGORY_STORAGE_SPECS.find((s) => s.slotKey === 'placa');
-        } else if (/(vehiculo|vehicle|foto_vehiculo|foto_moto|foto_carro)/i.test(lower)) {
-          matchedSpec = VEHICLE_CATEGORY_STORAGE_SPECS.find((s) => s.slotKey === 'vehiculo');
-        } else if (/(property|tarjeta|propiedad|transito)/i.test(lower)) {
-          matchedSpec = VEHICLE_CATEGORY_STORAGE_SPECS.find((s) => s.slotKey === 'tarjeta_propiedad');
-        } else if (/(soat|seguro|poliza)/i.test(lower)) {
-          matchedSpec = VEHICLE_CATEGORY_STORAGE_SPECS.find((s) => s.slotKey === 'soat');
-        }
-      }
-
-      if (!matchedSpec) continue;
-
-      const storagePath = `${primaryFolder}/${item.name}`;
-      const signedUrl = await createSignedUrlIfExists(storagePath);
-      if (signedUrl) {
-        rootFiles.push({
-          slotKey: matchedSpec.slotKey,
-          category: matchedSpec.category,
-          label: matchedSpec.label,
-          subtitle: `Archivo suelto en raíz: ${item.name}`,
-          filename: item.name,
-          storagePath,
-          url: signedUrl,
-        });
-      }
-    }
-  } catch {
-    // Ignore Storage list errors silently
+  const cacheKey = primaryFolder.toLowerCase();
+  const cached = unassignedRootFilesCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data;
   }
+  const inFlight = inFlightUnassignedRootFilesMap.get(cacheKey);
+  if (inFlight) return inFlight;
 
-  return rootFiles;
+  const task = (async (): Promise<ResolvedCanonicalKycFile[]> => {
+    const rootFiles: ResolvedCanonicalKycFile[] = [];
+    try {
+      const { ok, items } = await listStorageFolderCached(primaryFolder);
+      if (!ok || items.length === 0) {
+        unassignedRootFilesCache.set(cacheKey, {
+          data: [],
+          expiresAt: Date.now() + STORAGE_LIST_CACHE_TTL_MS,
+        });
+        return [];
+      }
+
+      const tasks: Promise<void>[] = [];
+      for (const item of items) {
+        if (!item?.name || item.name.startsWith('.')) continue;
+        if (item.id === null && !IMAGE_EXTENSION_RE.test(item.name)) continue;
+
+        const lower = item.name.toLowerCase();
+        let matchedSpec = VEHICLE_CATEGORY_STORAGE_SPECS.find(
+          (s) =>
+            lower === s.filename ||
+            lower.replace(/\.[^.]+$/, '') === s.stem
+        );
+
+        if (!matchedSpec) {
+          if (/(placa|plate)/i.test(lower)) {
+            matchedSpec = VEHICLE_CATEGORY_STORAGE_SPECS.find((s) => s.slotKey === 'placa');
+          } else if (/(vehiculo|vehicle|foto_vehiculo|foto_moto|foto_carro)/i.test(lower)) {
+            matchedSpec = VEHICLE_CATEGORY_STORAGE_SPECS.find((s) => s.slotKey === 'vehiculo');
+          } else if (/(property|tarjeta|propiedad|transito)/i.test(lower)) {
+            matchedSpec = VEHICLE_CATEGORY_STORAGE_SPECS.find((s) => s.slotKey === 'tarjeta_propiedad');
+          } else if (/(soat|seguro|poliza)/i.test(lower)) {
+            matchedSpec = VEHICLE_CATEGORY_STORAGE_SPECS.find((s) => s.slotKey === 'soat');
+          }
+        }
+
+        if (!matchedSpec) continue;
+
+        const spec = matchedSpec;
+        const storagePath = `${primaryFolder}/${item.name}`;
+        tasks.push(
+          createSignedUrlIfExists(storagePath).then((signedUrl) => {
+            if (signedUrl) {
+              rootFiles.push({
+                slotKey: spec.slotKey,
+                category: spec.category,
+                label: spec.label,
+                subtitle: `Archivo suelto en raíz: ${item.name}`,
+                filename: item.name,
+                storagePath,
+                url: signedUrl,
+              });
+            }
+          })
+        );
+      }
+
+      await Promise.allSettled(tasks);
+      unassignedRootFilesCache.set(cacheKey, {
+        data: rootFiles,
+        expiresAt: Date.now() + STORAGE_LIST_CACHE_TTL_MS,
+      });
+    } catch {
+      // Ignore Storage list errors silently
+    }
+    return rootFiles;
+  })().finally(() => {
+    inFlightUnassignedRootFilesMap.delete(cacheKey);
+  });
+
+  inFlightUnassignedRootFilesMap.set(cacheKey, task);
+  return task;
 }
 
 /**
@@ -7041,6 +7129,8 @@ export async function moveVehicleOrStorageToCategory(
     ];
   }
 
+  invalidateUserStorageCaches(user.id);
+
   return {
     updatedTables,
     movedStorageCount,
@@ -7211,6 +7301,7 @@ export async function uploadDriverPlatePhoto(
   const cacheKey = `${KYC_STORAGE_BUCKET}:${storagePath}`;
   signedUrlCache.delete(cacheKey);
   missingStoragePathCache.delete(cacheKey);
+  invalidateUserStorageCaches(user.id);
 
   const signed = await resolveKycPhotoUrl(storagePath, { forceSign: true });
   const finalUrl = signed.url || storagePath;
@@ -7375,6 +7466,7 @@ export async function uploadDriverVehiclePhoto(
   const cacheKey = `${KYC_STORAGE_BUCKET}:${storagePath}`;
   signedUrlCache.delete(cacheKey);
   missingStoragePathCache.delete(cacheKey);
+  invalidateUserStorageCaches(user.id);
 
   const signed = await resolveKycPhotoUrl(storagePath, { forceSign: true });
   const finalUrl = signed.url || storagePath;
@@ -7503,51 +7595,72 @@ export async function listAllUserStorageFiles(
   const primaryFolder = (userId || '').trim().replace(/^\/+|\/+$/g, '');
   if (!primaryFolder) return [];
 
-  const supabase = getSupabaseClient();
-  const foldersToScan = [
-    primaryFolder,
-    `${primaryFolder}/moto`,
-    `${primaryFolder}/carro`,
-    `${primaryFolder}/taxi`,
-  ];
-  const foundFiles: ExtraStorageFile[] = [];
-  const seenPaths = new Set<string>();
+  const cacheKey = primaryFolder.toLowerCase();
+  const cached = allUserStorageFilesCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data;
+  }
+  const inFlight = inFlightAllUserStorageFilesMap.get(cacheKey);
+  if (inFlight) return inFlight;
 
-  for (const folder of foldersToScan) {
-    try {
-      const { data, error } = await withTimeout(
-        supabase.storage
-          .from(KYC_STORAGE_BUCKET)
-          .list(folder, { limit: 100 }),
-        8000,
-        `Listado completo de ${KYC_STORAGE_BUCKET}/${folder}`
-      );
-      if (error || !Array.isArray(data)) continue;
-      for (const item of data) {
+  const task = (async (): Promise<ExtraStorageFile[]> => {
+    const foldersToScan = [
+      primaryFolder,
+      `${primaryFolder}/moto`,
+      `${primaryFolder}/carro`,
+      `${primaryFolder}/taxi`,
+    ];
+
+    const listResults = await Promise.all(
+      foldersToScan.map(async (folder) => ({
+        folder,
+        ...(await listStorageFolderCached(folder)),
+      }))
+    );
+
+    const foundFiles: ExtraStorageFile[] = [];
+    const seenPaths = new Set<string>();
+    const tasks: Promise<void>[] = [];
+
+    for (const r of listResults) {
+      if (!r.ok) continue;
+      for (const item of r.items) {
         if (!item?.name || item.name.startsWith('.')) continue;
         if (item.id === null && !IMAGE_EXTENSION_RE.test(item.name)) continue;
-        const storagePath = `${folder}/${item.name}`;
+        const storagePath = `${r.folder}/${item.name}`;
         const canon = storagePath.toLowerCase();
         if (seenPaths.has(canon)) continue;
         seenPaths.add(canon);
 
-        const signed = await createSignedUrlIfExists(storagePath);
-        if (signed) {
-          foundFiles.push({
-            name: item.name,
-            storagePath,
-            url: signed,
-            folder,
-            updated_at: item.updated_at || item.created_at || null,
-          });
-        }
+        const folder = r.folder;
+        tasks.push(
+          createSignedUrlIfExists(storagePath).then((signed) => {
+            if (signed) {
+              foundFiles.push({
+                name: item.name,
+                storagePath,
+                url: signed,
+                folder,
+                updated_at: item.updated_at || item.created_at || null,
+              });
+            }
+          })
+        );
       }
-    } catch {
-      // Ignore errors silently
     }
-  }
 
-  return foundFiles;
+    await Promise.allSettled(tasks);
+    allUserStorageFilesCache.set(cacheKey, {
+      data: foundFiles,
+      expiresAt: Date.now() + STORAGE_LIST_CACHE_TTL_MS,
+    });
+    return foundFiles;
+  })().finally(() => {
+    inFlightAllUserStorageFilesMap.delete(cacheKey);
+  });
+
+  inFlightAllUserStorageFilesMap.set(cacheKey, task);
+  return task;
 }
 
 export const supabaseService = {

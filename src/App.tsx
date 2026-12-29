@@ -249,14 +249,23 @@ export default function App() {
     const supabase = getSupabaseClient();
     void loadWorkspaceData();
 
+    let reloadTimer: number | null = null;
+    const scheduleRealtimeReload = () => {
+      if (reloadTimer !== null) {
+        window.clearTimeout(reloadTimer);
+      }
+      reloadTimer = window.setTimeout(() => {
+        reloadTimer = null;
+        void loadWorkspaceData();
+      }, 500);
+    };
+
     const usersChannel = supabase
       .channel('moxi-usuarios-realtime')
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: USERS_TABLE },
-        () => {
-          void loadWorkspaceData();
-        }
+        scheduleRealtimeReload
       )
       .subscribe();
 
@@ -265,9 +274,7 @@ export default function App() {
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: VEHICLE_DOCS_TABLE },
-        () => {
-          void loadWorkspaceData();
-        }
+        scheduleRealtimeReload
       )
       .subscribe();
 
@@ -303,6 +310,9 @@ export default function App() {
       .subscribe();
 
     return () => {
+      if (reloadTimer !== null) {
+        window.clearTimeout(reloadTimer);
+      }
       void supabase.removeChannel(usersChannel);
       void supabase.removeChannel(docsChannel);
       void supabase.removeChannel(tripChannel);
