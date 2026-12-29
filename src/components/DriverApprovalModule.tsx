@@ -115,13 +115,11 @@ export const DriverApprovalModule: React.FC<DriverApprovalModuleProps> = ({
     };
 
     const driversList: MoxiUser[] = [];
-    const passengersList: MoxiUser[] = [];
+    const passengersList: MoxiUser[] = [...users];
 
     users.forEach((u) => {
       if (isUserDriverCandidate(u)) {
         driversList.push(u);
-      } else {
-        passengersList.push(u);
       }
     });
 

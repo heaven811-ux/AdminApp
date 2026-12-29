@@ -725,7 +725,15 @@ export const DriverVehicleCategories: React.FC<DriverVehicleCategoriesProps> = (
     if (modality === 'pasajero') {
       if (user.pasajero_habilitado === true) return 'habilitado';
       if (user.pasajero_habilitado === false) return 'deshabilitado';
-      if (user.estado_verificacion === 'aprobado') return 'habilitado';
+      if (
+        user.estado_verificacion === 'aprobado' ||
+        user.estado_verificacion === 'pendiente_con_permiso' ||
+        (user as any).es_conductor === true ||
+        user.rol === 'conductor' ||
+        user.rol === 'admin'
+      ) {
+        return 'habilitado';
+      }
       if (
         user.estado_verificacion === 'rechazado' ||
         user.estado_verificacion === 'pendiente_sin_permiso'
